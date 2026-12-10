@@ -84,6 +84,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The migrator image no longer runs as root** (IMG-002). It executed `prisma migrate deploy` as uid 0 with the database-owner connection string; it now runs as uid 1001 through `prisma/migrate.sh`. The web runner's `HEALTHCHECK` probes `/api/health` instead of rendering `/` (IMG-009), and `apps/cna-web/.dockerignore` fences the build context.
 
 ### Fixed
+- **`.env.example` matches the variables the code actually reads, and a test keeps it that way**
+  (`TODO.md` → T-711). `CLAUDE.md` makes `.env.example` the authoritative inventory of the runtime
+  environment contract, so what it omits or misnames the appliances do not inject. Eight variables
+  the shipped code reads were undocumented: `CREDENTIAL_ENCRYPTION_KEY` (named in prose only — the
+  GitHub secret is `CNA_CREDENTIAL_ENCRYPTION_KEY`, the container variable is not prefixed),
+  `CNA_STORAGE_BUCKET` (the AWS half of the storage contract, read by `lib/storage.ts`),
+  `CNA_API_INTERNAL_URL` (documented only in `apps/cna-web/.env.example`), `LOCAL_ADMIN_PASSWORD`,
+  `CNA_AWS_ROLE_ARN`, `CNA_AWS_EXTERNAL_ID`, `CNA_DRAWIO_MCP_TIMEOUT` and `AWS_REGION`.
+  `AZURE_STORAGE_CONTAINER_ENGAGEMENTS` documented `engagements`, while the Azure appliance injects
+  and `lib/storage.ts` expects `raw-artifacts`. Two entries were not runtime variables at all and
+  became comments: `CNA_PUBLISH_BUCKET` (`cna publish --cloud aws` takes `--bucket`; the name is a
+  GitHub Actions secret for the AWS appliance's workflow 320) and `CNA_VERSION` (a Docker build
+  argument; the API reports package metadata). `APPLICATIONINSIGHTS_CONNECTION_STRING` stays
+  documented because the Azure appliance injects it, but no telemetry exporter in this repository
+  consumes it — a standing follow-up, now recorded in the guard. The web app's own `.env.example`
+  gains `CNA_API_TOKEN` and `CREDENTIAL_ENCRYPTION_KEY`. Every change documents a variable the
+  appliances already inject under the name they already use; nothing new has to be injected, so the
+  core ↔ appliance contract is unchanged. New `tests/unit/test_env_inventory.py` fails when the
+  code reads a variable the inventory omits, when the inventory documents one nothing reads, or
+  when the web file drifts from the root one. It scans shipped source only (no test files, vendored
+  agent directories, `node_modules` or build output) and resolves indirect reads — a name held in a
+  string constant, a helper that takes the name or the whole `Mapping`, a computed `process.env[x]`
+  — through short named lists; an indirection it cannot resolve is reported and fails the test
+  instead of being skipped. Its exceptions (runtime-supplied, dependency-read, injected-but-unread)
+  are commented allow-lists that are themselves checked for stale entries, and its own fixtures pin
+  both the forms it must catch and the forms it must report.
 - **Dependabot is configured to move the python base in one pull request across both Python Dockerfiles**
   (2026-11-12; unverified until its next docker run). PRs #122 and #123 bumped the python digest one directory
   at a time, and each failed `tests/unit/test_image_base_pins.py`, which requires one shared digest.

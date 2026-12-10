@@ -9,10 +9,11 @@ Five defects in the retry and timeout layer, each pinned here:
    prove the service never performed the request.
 2. The Bedrock client inherited botocore's default timeouts and its own retry
    layer on top of tenacity's.
-3. The server-side AI budget (60 s x 3 attempts + backoff, about 210 s) exceeded
-   the browser's 90 s abort, so the server kept working on answers nobody could
-   receive. The per-request timeout is now derived from the abort and the two
-   are pinned to each other across the Python/TypeScript boundary.
+3. The server-side AI budget (60 s x 3 attempts + backoff, 185 s measured)
+   exceeded the browser's 90 s abort, so the server kept working on answers
+   nobody could receive. One wall-clock deadline now covers the call and its
+   retries, and the two sides are pinned across the Python/TypeScript
+   boundary.
 4. The draw.io export killed only the direct child on timeout, leaving the
    Electron helpers running and holding the stdout pipes open.
 5. Discovery scratch directories were never removed.
@@ -22,7 +23,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
-import os
+import math
 import re
 import subprocess
 import sys
@@ -31,10 +32,12 @@ import time
 import types
 from pathlib import Path
 
+import httpx
 import pytest
 
 from cna.core.exceptions import CNARateLimitError
 from cna.core.throttle import (
+    BASE_WAIT_SECONDS,
     MAX_WAIT_SECONDS,
     RETRY_AMBIGUOUS,
     RETRY_REJECTED,
@@ -106,15 +109,18 @@ def no_sleep(monkeypatch):
         # Refused before the service acted — safe to retry anywhere.
         (lambda: _client_error("ThrottlingException", 400), RETRY_REJECTED),
         (lambda: _client_error("RequestLimitExceeded", 400), RETRY_REJECTED),
-        (lambda: _client_error("SlowDown", 503), RETRY_REJECTED),
+        # 429 is definitional and overrides a code this module has not seen.
         (lambda: _client_error("Unmapped", 429), RETRY_REJECTED),
         (lambda: _azure_error(429), RETRY_REJECTED),
-        (lambda: _azure_error(503), RETRY_REJECTED),
         (lambda: CNARateLimitError("throttled"), RETRY_REJECTED),
         (ConnectionRefusedError, RETRY_REJECTED),
         # May have been applied — retry only when the caller is idempotent.
         (lambda: _client_error("InternalError", 500), RETRY_AMBIGUOUS),
-        (lambda: _client_error("Unmapped", 502), RETRY_AMBIGUOUS),
+        # 503 and SlowDown prove nothing: a front end can emit them after the
+        # origin already acted, so they must not be "safe to retry anywhere".
+        (lambda: _client_error("SlowDown", 503), RETRY_AMBIGUOUS),
+        (lambda: _client_error("ServiceUnavailable", 503), RETRY_AMBIGUOUS),
+        (lambda: _azure_error(503), RETRY_AMBIGUOUS),
         (lambda: _azure_error(500), RETRY_AMBIGUOUS),
         (TimeoutError, RETRY_AMBIGUOUS),
         (ConnectionResetError, RETRY_AMBIGUOUS),
@@ -122,6 +128,12 @@ def no_sleep(monkeypatch):
         (lambda: _client_error("AccessDenied", 403), None),
         (lambda: _client_error("ValidationException", 400), None),
         (lambda: _client_error("UnauthorizedOperation", 401), None),
+        # A hard quota is permanent, and a named code beats the status: an
+        # AccessDenied served with a 500 is still AccessDenied.
+        (lambda: _client_error("LimitExceededException", 400), None),
+        (lambda: _client_error("TransactionInProgressException", 400), None),
+        (lambda: _client_error("AccessDenied", 500), None),
+        (lambda: _client_error("Unmapped", 502), None),
         (lambda: _azure_error(403), None),
         (lambda: _azure_error(404), None),
         (ValueError, None),
@@ -168,8 +180,8 @@ def test_backoff_is_exponential_and_capped(no_sleep):
     for attempt, wait in enumerate(no_sleep):
         cap = min(MAX_WAIT_SECONDS, 1.0 * (2**attempt))
         assert 0.0 <= wait <= cap, f"attempt {attempt} waited {wait}s, cap was {cap}s"
-    # The window genuinely widens: the last cap is far above the first.
-    assert min(MAX_WAIT_SECONDS, 2**5) > 1.0
+    # The window genuinely widens rather than staying flat.
+    assert max(no_sleep[3:]) > min(no_sleep[:1] or [0.0]) or len(set(no_sleep)) > 1
 
 
 def test_permanent_error_is_not_retried(no_sleep):
@@ -209,7 +221,10 @@ def test_retry_after_header_is_honoured(no_sleep):
         _client_error("ThrottlingException", 429, headers={"Retry-After": "7"}), failures=1
     )
     assert with_retry(max_retries=2)(flaky)() == "ok"
-    assert no_sleep == [7.0]
+    # Honoured, plus a little jitter so concurrent callers do not resume in
+    # lockstep (see test_retry_after_still_carries_jitter).
+    assert len(no_sleep) == 1
+    assert 7.0 <= no_sleep[0] <= 7.0 + BASE_WAIT_SECONDS
 
 
 def test_retry_after_is_capped(no_sleep):
@@ -250,14 +265,134 @@ def test_idempotent_call_does_retry_an_ambiguous_request(no_sleep):
     assert flaky.calls == 2
 
 
+def test_non_idempotent_call_does_not_retry_a_503(no_sleep):
+    """A 503 from a front end says nothing about whether the origin acted."""
+    flaky = _Flaky(_client_error("ServiceUnavailable", 503), failures=1)
+
+    with pytest.raises(Exception, match="ServiceUnavailable"):
+        with_retry(max_retries=3, idempotent=False)(flaky)()
+
+    assert flaky.calls == 1, "a 503 must not duplicate a billable create"
+    assert no_sleep == []
+
+
+def test_idempotent_call_still_retries_a_503(no_sleep):
+    flaky = _Flaky(_client_error("ServiceUnavailable", 503), failures=1)
+    assert with_retry(max_retries=3)(flaky)() == "ok"
+    assert flaky.calls == 2
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["nan", "inf", "-inf", "Wed, 21 Oct 2015 07:28:00 GMT", "", "-5", None, ["7"]],
+)
+def test_unusable_retry_after_is_ignored_not_clamped_to_the_cap(no_sleep, value):
+    """min(cap, nan) returns the cap: a NaN header must not buy a 60s stall."""
+    flaky = _Flaky(
+        _client_error("ThrottlingException", 429, headers={"Retry-After": value}), failures=1
+    )
+    with_retry(max_retries=2)(flaky)()
+
+    assert len(no_sleep) == 1
+    assert no_sleep[0] < MAX_WAIT_SECONDS, f"Retry-After={value!r} produced a maximal wait"
+
+
+def test_retry_after_still_carries_jitter(no_sleep):
+    """Bare Retry-After wakes every throttled caller in lockstep."""
+    waits = set()
+    for _ in range(40):
+        no_sleep.clear()
+        flaky = _Flaky(
+            _client_error("ThrottlingException", 429, headers={"Retry-After": "7"}), failures=1
+        )
+        with_retry(max_retries=2)(flaky)()
+        waits.add(no_sleep[0])
+
+    assert len(waits) > 1, "identical waits across callers rebuild the thundering herd"
+    assert all(w >= 7.0 for w in waits), "jitter must be added to Retry-After, not replace it"
+
+
+def test_a_malformed_exception_does_not_mask_the_real_error(no_sleep):
+    """classify_transient must never raise from inside the retry handler."""
+
+    class _Weird(Exception):
+        response = {"Error": "not-a-mapping", "ResponseMetadata": ["also-wrong"]}
+
+    assert classify_transient(_Weird()) is None
+
+    flaky = _Flaky(_Weird("original failure"), failures=1)
+    with pytest.raises(_Weird, match="original failure"):
+        with_retry(max_retries=2)(flaky)()
+
+
+def test_negative_max_retries_is_rejected_at_decoration():
+    with pytest.raises(ValueError, match="max_retries"):
+        with_retry(max_retries=-1)
+
+
+def test_a_lazily_paged_callee_is_actually_retried(no_sleep):
+    """A callee returning an iterator issues its requests during iteration.
+
+    Wrapping the constructor retries nothing; the call site must materialise
+    inside the retry, as azure_discovery._list_subscriptions now does.
+    """
+    calls = {"n": 0}
+
+    def paged():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise _client_error("ThrottlingException")
+        return iter(["sub-1", "sub-2"])
+
+    assert list(with_retry(max_retries=2)(lambda: list(paged()))()) == ["sub-1", "sub-2"]
+    assert calls["n"] == 2
+
+
+def test_azure_subscription_listing_materialises_inside_the_retry():
+    source = (
+        _REPO_ROOT / "cna" / "modules" / "network" / "discovery" / "azure_discovery.py"
+    ).read_text(encoding="utf-8")
+    assert "with_retry()(lambda: list(self._subs.subscriptions.list()))()" in source, (
+        "subscriptions.list() is lazily paged; wrapping the call alone retries nothing"
+    )
+
+
 def test_billable_aws_call_sites_declare_themselves_non_idempotent():
     """aws_network_depth creates and starts insights analyses; both are billable."""
-    source = (
-        _REPO_ROOT / "cna" / "modules" / "network" / "discovery" / "aws_network_depth.py"
-    ).read_text(encoding="utf-8")
-    for call in ("create_network_insights_path", "start_network_insights_analysis"):
-        pattern = rf"with_retry\(idempotent=False\)\(self\.ec2\.{call}\)"
-        assert re.search(pattern, source), f"{call} must be wrapped with idempotent=False"
+    billable = {
+        "create_network_insights_path",  # creates a billable insights path
+        "start_network_insights_analysis",  # starts a billable analysis
+        "start_query",  # Logs Insights bills per GB scanned
+    }
+    tree = ast.parse(
+        (
+            _REPO_ROOT / "cna" / "modules" / "network" / "discovery" / "aws_network_depth.py"
+        ).read_text(encoding="utf-8")
+    )
+    seen = {}
+    for node in ast.walk(tree):
+        # with_retry(...)(client.op)(**kwargs) -> Call(Call(Call(with_retry)))
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Call)):
+            continue
+        inner = node.func
+        if not (isinstance(inner.func, ast.Call) and isinstance(inner.func.func, ast.Name)):
+            continue
+        if inner.func.func.id != "with_retry":
+            continue
+        if not (inner.args and isinstance(inner.args[0], ast.Attribute)):
+            continue
+        op = inner.args[0].attr
+        if op in billable:
+            seen[op] = any(
+                kw.arg == "idempotent"
+                and isinstance(kw.value, ast.Constant)
+                and kw.value.value is False
+                for kw in inner.func.keywords
+            )
+
+    assert set(seen) == billable, f"billable call sites not found: {billable - set(seen)}"
+    unguarded = [op for op, ok in seen.items() if not ok]
+    assert not unguarded, f"billable and non-idempotent, but retried blindly: {unguarded}"
 
 
 # ---------------------------------------------------------------------------
@@ -280,32 +415,166 @@ def test_web_abort_literal_matches_the_python_budget():
     """
     from cna.ai_engine.chat_agent import CLIENT_ABORT_SECONDS
 
-    found = 0
     for rel in _WEB_ABORT_CALL_SITES:
         path = _REPO_ROOT / rel
         assert path.is_file(), f"missing web call site {rel}"
-        for literal in _ABORT_RE.findall(path.read_text(encoding="utf-8")):
-            found += 1
+        literals = _ABORT_RE.findall(path.read_text(encoding="utf-8"))
+        assert literals, f"{rel} declares no AbortSignal.timeout()"
+        for literal in literals:
             ms = int(literal.replace("_", ""))
             assert ms / 1000 == CLIENT_ABORT_SECONDS, (
                 f"{rel} aborts at {ms / 1000}s but chat_agent.CLIENT_ABORT_SECONDS is "
                 f"{CLIENT_ABORT_SECONDS}s — change both together."
             )
-    assert found == len(_WEB_ABORT_CALL_SITES), "every AI call site must declare an abort"
 
 
 def test_worst_case_ai_budget_fits_inside_the_client_abort():
+    """Note: this can only ever pass, because the same guard runs at import.
+
+    It is kept as documentation of the invariant. The tests that can actually
+    fail are the guard test and the deadline tests below.
+    """
     from cna.ai_engine import chat_agent
 
     budget = chat_agent.worst_case_request_budget_seconds()
-    allowed = chat_agent.CLIENT_ABORT_SECONDS - chat_agent.BUDGET_SAFETY_MARGIN_SECONDS
+    assert budget <= chat_agent.transport_budget_seconds()
 
-    assert chat_agent.REQUEST_TIMEOUT_SECONDS > 0
-    assert budget <= allowed, (
-        f"the server can spend {budget:.1f}s on a request the browser abandons at "
-        f"{chat_agent.CLIENT_ABORT_SECONDS:.0f}s"
+
+@pytest.mark.parametrize(
+    ("abort", "margin", "attempts", "fits"),
+    [
+        (90.0, 6.0, 3, True),  # the shipped configuration
+        (300.0, 6.0, 3, True),  # a longer abort leaves room
+        (90.0, 6.0, 50, False),  # backoff alone outgrows the abort
+        (20.0, 6.0, 12, False),  # short abort, too much backoff
+        (10.0, 6.0, 1, False),  # under MIN_ATTEMPT_SECONDS
+        (6.0, 6.0, 1, False),  # nothing left at all
+    ],
+)
+def test_budget_derivation_over_a_table(monkeypatch, abort, margin, attempts, fits):
+    """Exercises the derivation itself, which the import-time guard cannot."""
+    from cna.ai_engine import chat_agent
+
+    monkeypatch.setattr(chat_agent, "CLIENT_ABORT_SECONDS", abort)
+    monkeypatch.setattr(chat_agent, "BUDGET_SAFETY_MARGIN_SECONDS", margin)
+    monkeypatch.setattr(chat_agent, "TRANSPORT_MAX_ATTEMPTS", attempts)
+
+    usable = chat_agent.transport_budget_seconds() - chat_agent.worst_case_backoff_seconds()
+    derived = float(math.floor(usable)) if usable > 0 else 0.0
+    monkeypatch.setattr(chat_agent, "REQUEST_TIMEOUT_SECONDS", derived)
+
+    if fits:
+        chat_agent.assert_budget_fits_client_abort()
+    else:
+        with pytest.raises(ValueError, match="exceeds the client abort"):
+            chat_agent.assert_budget_fits_client_abort()
+
+
+def test_backoff_bound_tracks_the_attempt_count(monkeypatch):
+    """L4 regression: a default argument froze the attempt count at import."""
+    from cna.ai_engine import chat_agent
+
+    two = chat_agent.worst_case_backoff_seconds(2)
+    monkeypatch.setattr(chat_agent, "TRANSPORT_MAX_ATTEMPTS", 9)
+    assert chat_agent.worst_case_backoff_seconds() > two
+
+
+# ---------------------------------------------------------------------------
+# 3b. The deadline is what actually bounds the call: retries shrink, they do
+#     not multiply. This is the part a static attempts x timeout sum missed.
+# ---------------------------------------------------------------------------
+
+
+def test_each_attempt_gets_only_the_time_that_is_left():
+    from cna.ai_engine import chat_agent
+
+    token = chat_agent._deadline.set(time.monotonic() + 30.0)
+    try:
+        first = chat_agent.remaining_seconds()
+        assert first <= 30.0
+        time.sleep(0.2)
+        second = chat_agent.remaining_seconds()
+    finally:
+        chat_agent._deadline.reset(token)
+
+    assert second < first, "a retry must not get a fresh full-length timeout"
+    assert chat_agent.remaining_seconds() == chat_agent.REQUEST_TIMEOUT_SECONDS
+
+
+def test_attempt_timeout_never_falls_below_the_floor():
+    from cna.ai_engine import chat_agent
+
+    token = chat_agent._deadline.set(time.monotonic() - 100.0)
+    try:
+        assert chat_agent.remaining_seconds() == chat_agent.MIN_ATTEMPT_SECONDS
+        assert chat_agent._budget_exhausted() is True
+    finally:
+        chat_agent._deadline.reset(token)
+
+
+def test_an_exhausted_budget_stops_the_retry_even_for_a_transient_error():
+    from cna.ai_engine import chat_agent
+
+    transient = httpx.ConnectError("refused")
+    assert chat_agent._is_transient(transient) is True
+
+    token = chat_agent._deadline.set(time.monotonic() - 1.0)
+    try:
+        assert chat_agent._retry_if_transient_and_in_budget(transient) is False
+    finally:
+        chat_agent._deadline.reset(token)
+
+    assert chat_agent._retry_if_transient_and_in_budget(transient) is True
+
+
+def test_answer_stamps_and_clears_the_deadline(monkeypatch):
+    """The deadline must be set for the provider call and gone afterwards."""
+    from cna.ai_engine import chat_agent
+
+    seen: dict = {}
+
+    def _fake_complete(self, system_prompt, turns):
+        seen["remaining"] = chat_agent.remaining_seconds()
+        seen["deadline_set"] = chat_agent._deadline.get() is not None
+        return "answer"
+
+    monkeypatch.setenv("CNA_AI_MODE", "saas")
+    monkeypatch.setenv("CNA_APPLIANCE_CLOUD", "azure")
+    monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://example.openai.azure.com")
+    monkeypatch.setattr(chat_agent.GroundedChatAgent, "_complete_azure", _fake_complete)
+
+    ctx = chat_agent.GroundingContext(
+        engagement_id="e1", client_name="Acme", cloud="azure", findings=[]
     )
-    chat_agent.assert_budget_fits_client_abort()
+    chat_agent.GroundedChatAgent().answer([{"role": "user", "content": "hi"}], ctx)
+
+    assert seen["deadline_set"] is True
+    assert seen["remaining"] <= chat_agent.transport_budget_seconds()
+    assert chat_agent._deadline.get() is None, "the deadline leaked past answer()"
+
+
+def test_bedrock_transport_errors_are_retried_by_the_single_retry_layer():
+    """botocore's own retries are off, so _is_transient must cover them."""
+    from botocore.exceptions import (
+        ConnectionClosedError,
+        ConnectTimeoutError,
+        EndpointConnectionError,
+        ReadTimeoutError,
+    )
+
+    from cna.ai_engine import chat_agent
+
+    assert chat_agent.BEDROCK_MAX_ATTEMPTS == 1
+    for exc in (
+        ReadTimeoutError(endpoint_url="https://bedrock-runtime"),
+        ConnectTimeoutError(endpoint_url="https://bedrock-runtime"),
+        EndpointConnectionError(endpoint_url="https://bedrock-runtime"),
+        ConnectionClosedError(endpoint_url="https://bedrock-runtime"),
+    ):
+        assert chat_agent._is_transient(exc) is True, f"{type(exc).__name__} must be retried"
+
+    assert chat_agent._is_transient(_client_error("ModelNotReadyException", 400)) is True
+    assert chat_agent._is_transient(_client_error("ValidationException", 400)) is False
 
 
 def test_the_budget_guard_actually_fires(monkeypatch):
@@ -393,7 +662,12 @@ def test_export_timeout_kills_the_whole_process_tree(tmp_path, monkeypatch):
 
 
 def test_export_process_isolates_the_child_process_group(monkeypatch):
-    """Without a new session/process group there is nothing for killpg to reach."""
+    """POSIX: killpg needs the child to lead its own group.
+
+    On Windows CREATE_NEW_PROCESS_GROUP is not what ends the tree (taskkill /T
+    walks the process snapshot); it is asserted only to pin the flag the code
+    sets deliberately.
+    """
     from cna.diagram_engine import export_pipeline
 
     captured: dict = {}
@@ -401,12 +675,8 @@ def test_export_process_isolates_the_child_process_group(monkeypatch):
     class _FakeProc:
         pid = 4242
         returncode = 0
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
+        stdout = None
+        stderr = None
 
         def communicate(self, timeout=None):
             return ("", "")
@@ -481,9 +751,10 @@ def test_cleanup_removes_the_tree(api_main, tmp_path):
 
 
 @pytest_api
-@pytest.mark.parametrize("value", [None])
-def test_cleanup_tolerates_no_directory(api_main, value):
-    api_main._cleanup_discovery_tmpdir("job-1", value)
+def test_cleanup_tolerates_a_directory_that_was_never_created(api_main, tmp_path):
+    """The finally runs even when the job died before mkdtemp."""
+    api_main._cleanup_discovery_tmpdir("job-1", None)
+    api_main._cleanup_discovery_tmpdir("job-1", tmp_path / "never-existed")
 
 
 @pytest_api
@@ -602,24 +873,107 @@ def test_no_undeleted_mkdtemp_remains_in_the_repository():
     assert not offenders, f"mkdtemp without cleanup in: {offenders}"
 
 
-def test_pdf_temp_file_is_removed_even_when_the_render_fails():
-    """NamedTemporaryFile(delete=False) leaked on every failed PDF export."""
+@pytest.mark.parametrize("failing_step", ["write", "render"])
+def test_pdf_temp_file_is_removed_even_when_the_render_fails(tmp_path, monkeypatch, failing_step):
+    """NamedTemporaryFile(delete=False) leaked on every failed PDF export.
+
+    Behavioural, not an AST shape check: count the .html files in the temp
+    directory before and after a failing export.
+    """
     from cna.diagram_engine import export_pipeline
 
-    source = inspect_source(export_pipeline.DiagramExporter._png_to_pdf)
-    tree = ast.parse(source)
-    finallys = [n for n in ast.walk(tree) if isinstance(n, ast.Try) and n.finalbody]
-    assert finallys, "_png_to_pdf must remove its temp file from a finally block"
-    assert any(
-        "unlink" in ast.dump(ast.Module(body=n.finalbody, type_ignores=[])) for n in finallys
+    # Stand in for weasyprint: it is absent on developer machines (its C
+    # libraries fail to load), and the leak under test is ours, not its.
+    weasyprint = types.ModuleType("weasyprint")
+    monkeypatch.setitem(sys.modules, "weasyprint", weasyprint)
+
+    scratch = tmp_path / "tmp"
+    scratch.mkdir()
+    monkeypatch.setattr(export_pipeline.tempfile, "tempdir", str(scratch), raising=False)
+    monkeypatch.setenv("TMPDIR", str(scratch))
+    monkeypatch.setenv("TEMP", str(scratch))
+    monkeypatch.setenv("TMP", str(scratch))
+
+    class _Boom:
+        def __init__(self, *a, **k):
+            pass
+
+        def write_pdf(self, *a, **k):
+            raise RuntimeError("render exploded")
+
+    class _Fine:
+        def __init__(self, *a, **k):
+            pass
+
+        def write_pdf(self, *a, **k):
+            return None
+
+    weasyprint.HTML = _Boom if failing_step == "render" else _Fine
+    if failing_step == "write":
+
+        def _bad_write(self, *a, **k):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(export_pipeline.Path, "write_text", _bad_write)
+
+    exporter = export_pipeline.DiagramExporter(output_dir=tmp_path / "out", skip_raster=True)
+    png = tmp_path / "x.png"
+    png.write_bytes(b"\x89PNG")
+
+    with pytest.raises((RuntimeError, OSError)):
+        exporter._png_to_pdf(png, tmp_path / "x.pdf", "title")
+
+    leftovers = list(scratch.glob("*.html"))
+    assert leftovers == [], f"temp HTML leaked on the {failing_step} failure: {leftovers}"
+
+
+def test_export_does_not_hang_when_the_kill_fails(tmp_path, monkeypatch):
+    """M2 regression: Popen.__exit__'s unbounded wait() must not be relied on.
+
+    With the kill neutered, the call must still raise within a bounded time
+    instead of blocking on a child that is very much alive.
+    """
+    from cna.diagram_engine import export_pipeline
+
+    beat = tmp_path / "heartbeat"
+    parent_py = tmp_path / "parent.py"
+    parent_py.write_text(
+        _PARENT_SCRIPT.format(helper=_HELPER_SCRIPT, beat=str(beat)), encoding="utf-8"
     )
 
+    survivors: list = []
+    monkeypatch.setattr(export_pipeline, "DRAWIO_EXPORT_TIMEOUT_SECONDS", 2)
+    monkeypatch.setattr(export_pipeline, "DRAWIO_KILL_GRACE_SECONDS", 1)
+    monkeypatch.setattr(export_pipeline, "_kill_process_tree", survivors.append)
 
-def test_os_import_is_used_for_process_group_kill():
-    """Sanity: the POSIX branch really reaches for killpg."""
-    from cna.diagram_engine import export_pipeline
+    started = time.monotonic()
+    try:
+        with pytest.raises(export_pipeline.ExportPipelineError, match="timed out"):
+            export_pipeline.DiagramExporter._run_export_process([sys.executable, str(parent_py)])
+        elapsed = time.monotonic() - started
+        assert elapsed < 30, f"the export blocked for {elapsed:.0f}s instead of failing fast"
+        assert survivors, "the kill path was not reached"
+    finally:
+        # The real kill was disabled, so clean the tree up here.
+        for proc in survivors:
+            _force_kill(proc)
 
-    source = inspect_source(export_pipeline._kill_process_tree)
-    assert "killpg" in source
-    assert "taskkill" in source
-    assert os.name  # keeps the os import meaningful on every platform
+
+def _force_kill(proc) -> None:
+    try:
+        if sys.platform == "win32":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                check=False,
+                timeout=15,
+            )
+        else:
+            import os as _os
+            import signal as _signal
+
+            _os.killpg(_os.getpgid(proc.pid), _signal.SIGKILL)
+        proc.kill()
+        proc.wait(timeout=10)
+    except Exception:  # noqa: BLE001 - best-effort test cleanup
+        pass

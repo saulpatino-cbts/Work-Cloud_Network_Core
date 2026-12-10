@@ -170,7 +170,10 @@ class FlowLogAnalyzer:
         try:
             # Bounded: a single, short Insights query. Start/stop/results only —
             # all read-only against the log data.
-            start = with_retry()(self.logs.start_query)(
+            # Non-idempotent and billable: Logs Insights charges per GB
+            # scanned, and only the last queryId is kept, so a retried start
+            # leaves an unobserved query running and billing (T-715).
+            start = with_retry(idempotent=False)(self.logs.start_query)(
                 logGroupName=group,
                 startTime=0,
                 endTime=1,

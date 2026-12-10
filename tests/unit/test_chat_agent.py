@@ -582,8 +582,9 @@ def test_answer_via_mocked_bedrock(monkeypatch):
     # botocore's long defaults and its own retry layer on top of tenacity's.
     config = captured["client_kwargs"]["config"]
     assert config.connect_timeout == chat_agent.BEDROCK_CONNECT_TIMEOUT_SECONDS
-    assert config.read_timeout == chat_agent.BEDROCK_READ_TIMEOUT_SECONDS
-    assert config.read_timeout == chat_agent.REQUEST_TIMEOUT_SECONDS
+    # The read timeout follows the request deadline, so it is bounded by the
+    # transport budget rather than being a constant of its own.
+    assert 0 < config.read_timeout <= chat_agent.transport_budget_seconds()
     assert config.retries == {
         "max_attempts": chat_agent.BEDROCK_MAX_ATTEMPTS,
         "mode": chat_agent.BEDROCK_RETRY_MODE,

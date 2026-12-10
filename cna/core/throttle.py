@@ -15,9 +15,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import random
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from functools import wraps
 from typing import Any
 
@@ -53,16 +54,21 @@ _HTTP_SERVICE_UNAVAILABLE = 503
 # aws_network_depth.py create billable resources):
 #
 #   REJECTED  — the service refused the request before performing it, so a
-#               retry cannot duplicate work. Throttling/429, 503, and
-#               connect-phase failures (the request never reached the service).
+#               retry cannot duplicate work. Only throttling (429 and the
+#               Throttling* / RequestLimitExceeded family) and connect-phase
+#               failures, where the request never reached the service, qualify.
 #               Safe for every call, idempotent or not.
-#   AMBIGUOUS — the request may have been performed and the answer lost: 5xx
-#               other than 503, read timeouts, and connections reset mid-flight.
+#   AMBIGUOUS — the request may have been performed and the answer lost: any
+#               5xx, read timeouts, and connections reset mid-flight.
 #               Retried only when the caller declares the call idempotent.
 #
-# Everything else — AccessDenied, ValidationException, NoSuchEntity, bad
-# arguments, auth failures — is permanent and is re-raised on the first
-# attempt. Retrying those burns the budget and hides the real error.
+# 503 and SlowDown sit in AMBIGUOUS deliberately. They are emitted by front
+# ends and load balancers, including on the response path after the origin has
+# already acted, so they prove nothing about whether the work happened.
+#
+# Everything else — AccessDenied, ValidationException, NoSuchEntity, quota
+# exhaustion, bad arguments, auth failures — is permanent and is re-raised on
+# the first attempt. Retrying those burns the budget and hides the real error.
 # ---------------------------------------------------------------------------
 
 # botocore `Error.Code` values that mean "refused, not performed".
@@ -76,26 +82,27 @@ _BOTO_REJECTED_CODES = frozenset(
         "RequestLimitExceeded",
         "TooManyRequestsException",
         "ProvisionedThroughputExceededException",
-        "TransactionInProgressException",
-        "SlowDown",
-        "ServiceUnavailable",
-        "ServiceUnavailableException",
         "EC2ThrottledException",
-        "LimitExceededException",
     }
 )
 
-# botocore `Error.Code` values that mean "the service broke while handling it".
+# botocore `Error.Code` values where the service may already have acted.
+# `LimitExceededException` and `TransactionInProgressException` are absent on
+# purpose: the first is usually a hard quota (permanent), the second means the
+# service accepted the work.
 _BOTO_AMBIGUOUS_CODES = frozenset(
     {
         "InternalError",
         "InternalFailure",
         "InternalServerError",
         "InternalServerException",
+        "InternalException",
         "ServiceFailure",
+        "ServiceUnavailable",
+        "ServiceUnavailableException",
+        "SlowDown",
         "RequestTimeout",
         "RequestTimeoutException",
-        "InternalException",
     }
 )
 
@@ -130,22 +137,17 @@ RETRY_AMBIGUOUS = "ambiguous"
 
 
 def _status_class(status: int | None) -> str | None:
-    if status is None:
+    """429 proves the request was refused. Every 5xx, 503 included, does not."""
+    if not isinstance(status, int):
         return None
-    if status in (_HTTP_TOO_MANY_REQUESTS, _HTTP_SERVICE_UNAVAILABLE):
+    if status == _HTTP_TOO_MANY_REQUESTS:
         return RETRY_REJECTED
     if status >= _HTTP_SERVER_ERROR:
         return RETRY_AMBIGUOUS
     return None
 
 
-def classify_transient(exc: BaseException) -> str | None:
-    """Return RETRY_REJECTED, RETRY_AMBIGUOUS, or None for a permanent error.
-
-    Duck-typed on purpose: cna.core must not import botocore or azure-core,
-    and both SDKs expose everything needed (``response`` dict, ``status_code``,
-    distinctive class names) without an isinstance check.
-    """
+def _classify(exc: BaseException) -> str | None:
     if isinstance(exc, CNARateLimitError):
         return RETRY_REJECTED
 
@@ -157,46 +159,76 @@ def classify_transient(exc: BaseException) -> str | None:
 
     # botocore ClientError: response["Error"]["Code"] plus the HTTP status.
     response = getattr(exc, "response", None)
-    if isinstance(response, dict):
-        code = (response.get("Error") or {}).get("Code")
+    if isinstance(response, Mapping):
+        error = response.get("Error")
+        code = error.get("Code") if isinstance(error, Mapping) else None
         if code in _BOTO_REJECTED_CODES:
             return RETRY_REJECTED
         if code in _BOTO_AMBIGUOUS_CODES:
             return RETRY_AMBIGUOUS
-        metadata = response.get("ResponseMetadata") or {}
-        by_status = _status_class(metadata.get("HTTPStatusCode"))
-        if by_status is not None:
-            return by_status
-        # A ClientError with a named, unlisted code is a permanent API error
-        # (AccessDenied, ValidationException, ...) — never retry it.
+        metadata = response.get("ResponseMetadata")
+        status = metadata.get("HTTPStatusCode") if isinstance(metadata, Mapping) else None
+        # 429 is definitional: whatever the service calls the error, the
+        # request was rate limited and not performed. It therefore overrides
+        # an unrecognised code, which keeps a newly-minted throttling code
+        # working without a code-list update.
+        if status == _HTTP_TOO_MANY_REQUESTS:
+            return RETRY_REJECTED
+        # Otherwise a named but unlisted code is a permanent API error
+        # (AccessDenied, ValidationException, ...) even when the service
+        # returned it with a 5xx: the code is more specific than the status.
         if code:
             return None
+        return _status_class(status)
 
     # azure-core HttpResponseError and anything else exposing status_code.
     status = getattr(exc, "status_code", None)
     if isinstance(status, int):
         return _status_class(status)
 
-    # Socket-level resets raised through to us (azure-core sometimes does).
-    if isinstance(exc, TimeoutError):
-        return RETRY_AMBIGUOUS
-    if isinstance(exc, ConnectionResetError | BrokenPipeError):
-        return RETRY_AMBIGUOUS
+    # Socket-level failures raised through to us (azure-core sometimes does).
     if isinstance(exc, ConnectionRefusedError):
         return RETRY_REJECTED
+    if isinstance(
+        exc, TimeoutError | ConnectionResetError | ConnectionAbortedError | BrokenPipeError
+    ):
+        return RETRY_AMBIGUOUS
     return None
 
 
+def classify_transient(exc: BaseException) -> str | None:
+    """Return RETRY_REJECTED, RETRY_AMBIGUOUS, or None for a permanent error.
+
+    Duck-typed on purpose: cna.core must not import botocore or azure-core,
+    and both SDKs expose everything needed (``response`` mapping,
+    ``status_code``, distinctive class names) without an isinstance check.
+
+    Never raises: a malformed exception object must surface as the original
+    error, not as an AttributeError from inside the retry handler.
+    """
+    try:
+        return _classify(exc)
+    except Exception:  # pragma: no cover - defensive
+        logger.debug("could not classify %s", type(exc).__name__, exc_info=True)
+        return None
+
+
 def _retry_after(exc: BaseException) -> float:
-    """Honour a server-supplied Retry-After, in seconds. 0 when absent."""
+    """Honour a server-supplied Retry-After, in seconds. 0 when absent.
+
+    A non-finite or unparseable value (including the RFC 9110 HTTP-date form)
+    is ignored rather than clamped: `min(cap, nan)` returns the cap, which
+    would hand a misbehaving service a free MAX_WAIT_SECONDS stall per attempt.
+    """
     explicit = getattr(exc, "retry_after_seconds", None)
-    if isinstance(explicit, int | float) and explicit > 0:
-        return float(explicit)
+    if isinstance(explicit, int | float) and math.isfinite(explicit) and explicit > 0:
+        return min(MAX_WAIT_SECONDS, float(explicit))
 
     headers: Any = None
     response = getattr(exc, "response", None)
-    if isinstance(response, dict):
-        headers = (response.get("ResponseMetadata") or {}).get("HTTPHeaders")
+    if isinstance(response, Mapping):
+        metadata = response.get("ResponseMetadata")
+        headers = metadata.get("HTTPHeaders") if isinstance(metadata, Mapping) else None
     elif response is not None:
         headers = getattr(response, "headers", None)
 
@@ -204,9 +236,12 @@ def _retry_after(exc: BaseException) -> float:
         return 0.0
     try:
         value = {str(k).lower(): v for k, v in dict(headers).items()}.get("retry-after")
-        return max(0.0, min(MAX_WAIT_SECONDS, float(value)))  # type: ignore[arg-type]
-    except (TypeError, ValueError):
+        seconds = float(value)  # type: ignore[arg-type]
+    except (AttributeError, TypeError, ValueError):
         return 0.0
+    if not math.isfinite(seconds) or seconds <= 0:
+        return 0.0
+    return min(MAX_WAIT_SECONDS, seconds)
 
 
 def _jittered_wait(attempt: int) -> float:
@@ -217,6 +252,21 @@ def _jittered_wait(attempt: int) -> float:
     """
     cap = min(MAX_WAIT_SECONDS, BASE_WAIT_SECONDS * (2**attempt))
     return random.uniform(0, cap)
+
+
+def _wait_for(exc: BaseException, attempt: int) -> float:
+    """How long to sleep before the next attempt.
+
+    A server-supplied Retry-After is honoured, but never used bare: every
+    throttled caller would then wake in lockstep and throttle the service
+    again. DEFAULT_AWS_CONCURRENCY calls per account make that a real herd, so
+    a little jitter is always added on top.
+    """
+    retry_after = _retry_after(exc)
+    if retry_after <= 0:
+        return _jittered_wait(attempt)
+    spread = min(retry_after, BASE_WAIT_SECONDS)
+    return min(MAX_WAIT_SECONDS, retry_after + random.uniform(0, spread))
 
 
 def with_retry(max_retries: int = MAX_RETRIES, *, idempotent: bool = True):
@@ -235,6 +285,8 @@ def with_retry(max_retries: int = MAX_RETRIES, *, idempotent: bool = True):
         with_retry()(ec2.describe_vpcs)(**kwargs)
         with_retry(idempotent=False)(ec2.create_network_insights_path)(**kwargs)
     """
+    if max_retries < 0:
+        raise ValueError(f"max_retries must be >= 0, got {max_retries}")
     allowed = (RETRY_REJECTED,) if not idempotent else (RETRY_REJECTED, RETRY_AMBIGUOUS)
 
     def decorator(func: Callable) -> Callable:
@@ -247,7 +299,7 @@ def with_retry(max_retries: int = MAX_RETRIES, *, idempotent: bool = True):
                     kind = classify_transient(e)
                     if kind not in allowed or attempt == max_retries:
                         raise
-                    wait = _retry_after(e) or _jittered_wait(attempt)
+                    wait = _wait_for(e, attempt)
                     logger.warning(
                         "Transient %s failure (%s) on attempt %d/%d. Waiting %.1fs: %s",
                         kind,

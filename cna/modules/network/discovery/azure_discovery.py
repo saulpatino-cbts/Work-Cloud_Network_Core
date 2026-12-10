@@ -315,7 +315,11 @@ class AzureDiscovery:
         """
         subs = []
         skipped = []
-        for sub in with_retry()(self._subs.subscriptions.list)():
+        # `subscriptions.list()` returns a lazily-paged ItemPaged: wrapping the
+        # call alone retried nothing, because every HTTP request happens during
+        # iteration. Materialise inside the retry so the paging is covered
+        # (T-715).
+        for sub in with_retry()(lambda: list(self._subs.subscriptions.list()))():
             if sub.state not in self._ACTIVE_SUB_STATES:
                 logger.info(
                     "Skipping %s subscription %s (%s)",

@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 from collections.abc import Mapping
@@ -91,7 +92,84 @@ BEDROCK_MODEL_ENV = "CNA_BEDROCK_MODEL_ID"
 BEDROCK_PROFILE_ENV = "CNA_BEDROCK_INFERENCE_PROFILE_ARN"
 
 MAX_COMPLETION_TOKENS = 1200
-REQUEST_TIMEOUT_SECONDS = 60.0
+
+# --------------------------------------------------------- request budget
+# The browser aborts every AI call after 90 s — AbortSignal.timeout(90_000) in
+# apps/cna-web (chat/route.ts, deliverables/actions.ts, diagram/actions.ts).
+# Anything this agent spends past that is spent on an answer nobody receives.
+#
+# REQUEST_TIMEOUT_SECONDS is therefore DERIVED from that outer abort rather
+# than chosen independently, and `assert_budget_fits_client_abort()` below
+# fails at import if the arithmetic ever stops holding. The pairing is pinned
+# from the other side too: tests/unit/test_chat_agent.py reads the literal out
+# of the three TypeScript call sites, so raising one without the other fails.
+#
+# Before T-715 this was 60 s x 3 attempts + backoff, about 210 s against a 90 s
+# abort: the retries could never be delivered. Two attempts inside the budget
+# beat three outside it.
+CLIENT_ABORT_SECONDS = 90.0
+# Grounding build, DB reads, citation extraction and serialisation around the
+# provider call, plus network transit to the browser.
+BUDGET_SAFETY_MARGIN_SECONDS = 6.0
+TRANSPORT_MAX_ATTEMPTS = 2
+TRANSPORT_BACKOFF_MULTIPLIER_SECONDS = 0.5
+TRANSPORT_BACKOFF_MAX_SECONDS = 2.0
+TRANSPORT_BACKOFF_JITTER_SECONDS = 1.0
+
+
+def worst_case_backoff_seconds(attempts: int = TRANSPORT_MAX_ATTEMPTS) -> float:
+    """Upper bound on total sleep between `attempts` tries.
+
+    Mirrors tenacity's wait_exponential_jitter: multiplier * 2**n plus
+    jitter, capped at max. Jitter is at its maximum, so this is a true bound.
+    """
+    return sum(
+        min(
+            TRANSPORT_BACKOFF_MAX_SECONDS,
+            TRANSPORT_BACKOFF_MULTIPLIER_SECONDS * (2**n) + TRANSPORT_BACKOFF_JITTER_SECONDS,
+        )
+        for n in range(max(0, attempts - 1))
+    )
+
+
+def _derive_request_timeout() -> float:
+    """Largest whole-second per-attempt timeout that fits the client abort."""
+    usable = CLIENT_ABORT_SECONDS - BUDGET_SAFETY_MARGIN_SECONDS - worst_case_backoff_seconds()
+    return float(math.floor(usable / TRANSPORT_MAX_ATTEMPTS))
+
+
+REQUEST_TIMEOUT_SECONDS = _derive_request_timeout()
+
+
+def worst_case_request_budget_seconds() -> float:
+    """Longest the provider call can take: every attempt times out, plus waits."""
+    return TRANSPORT_MAX_ATTEMPTS * REQUEST_TIMEOUT_SECONDS + worst_case_backoff_seconds()
+
+
+def assert_budget_fits_client_abort() -> None:
+    """Raise if the server-side AI budget could outlive the browser's abort."""
+    allowed = CLIENT_ABORT_SECONDS - BUDGET_SAFETY_MARGIN_SECONDS
+    actual = worst_case_request_budget_seconds()
+    if REQUEST_TIMEOUT_SECONDS <= 0 or actual > allowed:
+        raise ValueError(
+            f"AI request budget {actual:.1f}s exceeds the client abort "
+            f"{CLIENT_ABORT_SECONDS:.0f}s less a {BUDGET_SAFETY_MARGIN_SECONDS:.0f}s margin "
+            f"({allowed:.1f}s). Raise CLIENT_ABORT_SECONDS here and the matching "
+            "AbortSignal.timeout() in apps/cna-web together, or lower the attempt count."
+        )
+
+
+assert_budget_fits_client_abort()
+
+# ------------------------------------------------------------ bedrock wire
+# botocore's defaults are 60 s connect and 60 s read with its own retry layer
+# on top, which silently multiplies the budget above (T-715 / REL-004). Pin
+# all three here as named settings — this repository forbids literals at the
+# call site — and leave retries to _transport_retry so there is exactly one.
+BEDROCK_CONNECT_TIMEOUT_SECONDS = 5.0
+BEDROCK_READ_TIMEOUT_SECONDS = REQUEST_TIMEOUT_SECONDS
+BEDROCK_RETRY_MODE = "standard"
+BEDROCK_MAX_ATTEMPTS = 1  # 1 = no botocore-internal retry
 
 # Token budget for the grounding block (≈4 chars per token heuristic)
 DEFAULT_CONTEXT_TOKEN_BUDGET = 6000
@@ -504,8 +582,12 @@ def _is_transient(exc: BaseException) -> bool:
 
 _transport_retry = retry(
     retry=retry_if_exception(_is_transient),
-    stop=stop_after_attempt(3),
-    wait=wait_exponential_jitter(initial=1.0, max=15.0),
+    stop=stop_after_attempt(TRANSPORT_MAX_ATTEMPTS),
+    wait=wait_exponential_jitter(
+        multiplier=TRANSPORT_BACKOFF_MULTIPLIER_SECONDS,
+        max=TRANSPORT_BACKOFF_MAX_SECONDS,
+        jitter=TRANSPORT_BACKOFF_JITTER_SECONDS,
+    ),
     reraise=True,
 )
 
@@ -656,8 +738,16 @@ class GroundedChatAgent:
             raise ChatConfigError(self._unconfigured_message(ENGINE_BEDROCK))
 
         import boto3
+        from botocore.config import Config
 
-        client = boto3.client("bedrock-runtime")
+        client = boto3.client(
+            "bedrock-runtime",
+            config=Config(
+                connect_timeout=BEDROCK_CONNECT_TIMEOUT_SECONDS,
+                read_timeout=BEDROCK_READ_TIMEOUT_SECONDS,
+                retries={"max_attempts": BEDROCK_MAX_ATTEMPTS, "mode": BEDROCK_RETRY_MODE},
+            ),
+        )
         response = client.converse(
             modelId=model_id,
             system=[{"text": system_prompt}],

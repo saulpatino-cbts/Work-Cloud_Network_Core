@@ -544,6 +544,8 @@ def test_answer_via_mocked_openai(monkeypatch):
 def test_answer_via_mocked_bedrock(monkeypatch):
     import boto3
 
+    from cna.ai_engine import chat_agent
+
     monkeypatch.setenv("CNA_AI_MODE", "saas")
     monkeypatch.setenv("CNA_APPLIANCE_CLOUD", "aws")
     monkeypatch.setenv("CNA_BEDROCK_MODEL_ID", "anthropic.claude-example")
@@ -558,9 +560,12 @@ def test_answer_via_mocked_bedrock(monkeypatch):
             captured.update(kwargs)
             return {"output": {"message": {"content": [{"text": "AZ-NET-002 needs an NSG."}]}}}
 
-    monkeypatch.setattr(
-        boto3, "client", lambda service: captured.setdefault("service", service) and FakeBedrock()
-    )
+    def _fake_client(service, **kwargs):
+        captured["service"] = service
+        captured["client_kwargs"] = kwargs
+        return FakeBedrock()
+
+    monkeypatch.setattr(boto3, "client", _fake_client)
 
     ctx = build_grounding_context(ENG, [_finding()])
     agent = GroundedChatAgent()
@@ -572,6 +577,19 @@ def test_answer_via_mocked_bedrock(monkeypatch):
     assert captured["system"][0]["text"].startswith("You are the CBTS")
     assert captured["messages"] == [{"role": "user", "content": [{"text": "Hi"}]}]
     assert captured["inferenceConfig"] == {"maxTokens": 1200}
+
+    # T-715 / REL-004: without an explicit Config the client inherits
+    # botocore's long defaults and its own retry layer on top of tenacity's.
+    config = captured["client_kwargs"]["config"]
+    assert config.connect_timeout == chat_agent.BEDROCK_CONNECT_TIMEOUT_SECONDS
+    assert config.read_timeout == chat_agent.BEDROCK_READ_TIMEOUT_SECONDS
+    assert config.read_timeout == chat_agent.REQUEST_TIMEOUT_SECONDS
+    assert config.retries == {
+        "max_attempts": chat_agent.BEDROCK_MAX_ATTEMPTS,
+        "mode": chat_agent.BEDROCK_RETRY_MODE,
+    }
+    # One retry layer, not two: tenacity owns it.
+    assert chat_agent.BEDROCK_MAX_ATTEMPTS == 1
     assert result.text == "AZ-NET-002 needs an NSG."
 
 

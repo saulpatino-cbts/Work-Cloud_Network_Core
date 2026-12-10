@@ -221,7 +221,9 @@ class ReachabilityAnalyzer:
         path_id = None
         analysis_id = None
         try:
-            created = with_retry()(self.ec2.create_network_insights_path)(
+            # Non-idempotent and billable: a blind retry would leave an
+            # orphaned insights path behind (T-715).
+            created = with_retry(idempotent=False)(self.ec2.create_network_insights_path)(
                 Source=source,
                 Destination=destination,
                 Protocol="tcp",
@@ -233,7 +235,9 @@ class ReachabilityAnalyzer:
                 ],
             )
             path_id = created["NetworkInsightsPath"]["NetworkInsightsPathId"]
-            started = with_retry()(self.ec2.start_network_insights_analysis)(
+            # Non-idempotent and billable, same reasoning as the create above:
+            # only the id of the last start is captured for teardown (T-715).
+            started = with_retry(idempotent=False)(self.ec2.start_network_insights_analysis)(
                 NetworkInsightsPathId=path_id,
                 TagSpecifications=[
                     {

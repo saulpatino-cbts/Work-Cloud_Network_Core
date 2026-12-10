@@ -45,9 +45,21 @@ def _bash_runs() -> bool:
         return False
 
 
+BASH_RUNS = _bash_runs()
+
+# Skipping is a developer convenience on a machine without a usable shell. In
+# CI it would silently delete the only guard this fix has, so there it fails.
 needs_bash = pytest.mark.skipif(
-    not _bash_runs(), reason="no usable bash on PATH (GitHub-hosted runners have one)"
+    not BASH_RUNS and not os.environ.get("CI"),
+    reason="no usable bash on PATH (this is an error under CI)",
 )
+
+
+def test_ci_has_a_usable_shell_to_run_these_guards_with() -> None:
+    if os.environ.get("CI") and not BASH_RUNS:
+        pytest.fail(
+            "CI is set but `bash` cannot execute: the 380 guards below would skip silently."
+        )
 
 
 @pytest.fixture(scope="module")
@@ -69,10 +81,15 @@ def run_add(
     token: str = TOKEN,
 ) -> subprocess.CompletedProcess:
     gh = tmp_path / "gh"
+    # Records the argv it was given, so a test can assert what the step asked
+    # for rather than a string this mock invented, and renders the success line
+    # the way `gh` would: it is `gh` that applies --jq, so the mock applies the
+    # one field real item-add output would have supplied.
     gh.write_text(
         "#!/usr/bin/env bash\n"
+        'printf "%s\\n" "$*" > "$MOCK_GH_ARGV"\n'
         'printf "%s" "$MOCK_GH_STDERR" >&2\n'
-        '[ "$MOCK_GH_STATUS" -eq 0 ] && printf "Added %s as item PVTI_synthetic\\n" "$4"\n'
+        '[ "$MOCK_GH_STATUS" -eq 0 ] && printf "Added %s as item PVTI_synthetic\\n" "$MOCK_ITEM_URL"\n'
         'exit "$MOCK_GH_STATUS"\n',
         encoding="utf-8",
     )
@@ -86,6 +103,8 @@ def run_add(
             "ITEM_URL": ITEM_URL,
             "MOCK_GH_STATUS": str(gh_status),
             "MOCK_GH_STDERR": gh_stderr,
+            "MOCK_GH_ARGV": str(tmp_path / "argv"),
+            "MOCK_ITEM_URL": ITEM_URL,
         }
     )
     return subprocess.run(
@@ -98,6 +117,12 @@ def run_add(
     )
 
 
+def gh_argv(tmp_path: Path) -> str:
+    """What the step actually invoked `gh` with, or "" if it never did."""
+    recorded = tmp_path / "argv"
+    return recorded.read_text(encoding="utf-8") if recorded.exists() else ""
+
+
 @needs_bash
 def test_a_board_that_rejects_the_token_is_a_warning_not_a_failure(add_step, tmp_path) -> None:
     # The regression itself: this is the live state of both appliances.
@@ -108,11 +133,56 @@ def test_a_board_that_rejects_the_token_is_a_warning_not_a_failure(add_step, tmp
 
 
 @needs_bash
-def test_a_successful_add_is_reported_without_a_warning(add_step, tmp_path) -> None:
+def test_a_failure_that_is_not_the_known_gap_is_not_blamed_on_it(add_step, tmp_path) -> None:
+    # Fails on the pre-fix step too (it exited non-zero), and separately guards
+    # against sending an operator to a closed issue for an unrelated cause.
+    result = run_add(add_step, tmp_path, gh_status=1, gh_stderr="HTTP 401: Bad credentials\n")
+    assert result.returncode == 0, result.stderr
+    assert "::warning::" in result.stdout
+    assert "Bad credentials" in result.stdout
+    assert "NOT the known entitlement gap" in result.stdout
+
+
+@needs_bash
+def test_a_multi_line_gh_failure_produces_exactly_one_annotation(add_step, tmp_path) -> None:
+    # A newline inside an annotation starts a second one, which would let gh's
+    # output forge a line of its own.
+    result = run_add(
+        add_step,
+        tmp_path,
+        gh_status=1,
+        gh_stderr="unknown owner type\n::error::forged\nthird line\n",
+    )
+    assert result.returncode == 0, result.stderr
+    annotations = [line for line in result.stdout.splitlines() if line.startswith("::")]
+    assert len(annotations) == 1, result.stdout
+    assert "::error::forged" not in result.stdout.replace(annotations[0], "")
+    assert "third line" in annotations[0]
+
+
+@needs_bash
+def test_a_successful_add_reports_the_item_url_the_step_asked_gh_for(add_step, tmp_path) -> None:
     result = run_add(add_step, tmp_path)
     assert result.returncode == 0, result.stderr
-    assert "Added" in result.stdout
     assert "::warning::" not in result.stdout
+    # Not a literal the mock invented: the mock echoes the url it was told to
+    # render, so an expression that dropped the URL would show up here.
+    assert result.stdout.strip() == f"Added {ITEM_URL} as item PVTI_synthetic"
+    assert f"--url {ITEM_URL}" in gh_argv(tmp_path)
+
+
+def test_the_jq_expression_reads_only_fields_item_add_emits(add_step) -> None:
+    """`gh project item-add --format json` exports {id, title, body, type, url}.
+
+    `.content` is `gh project item-list`'s shape. Reading it here is not an
+    error -- jq returns null and `"Added " + null` is `"Added "` -- so the
+    success line silently loses the item URL, which is the one fact it exists
+    to report. Both appliances shipped exactly that.
+    """
+    expression = add_step.split("--jq '", 1)[1].split("'", 1)[0]
+    assert ".content" not in expression
+    assert ".url" in expression
+    assert ".id" in expression
 
 
 @needs_bash
@@ -120,6 +190,7 @@ def test_a_missing_token_is_a_notice_and_gh_is_never_called(add_step, tmp_path) 
     result = run_add(add_step, tmp_path, token="", gh_status=99)
     assert result.returncode == 0, result.stderr
     assert "::notice::" in result.stdout
+    assert gh_argv(tmp_path) == ""
 
 
 @needs_bash
@@ -127,6 +198,24 @@ def test_a_malformed_board_url_still_fails_the_run(add_step, tmp_path) -> None:
     result = run_add(add_step, tmp_path, board_url="https://example.invalid/not-a-project")
     assert result.returncode != 0
     assert "::error::" in result.stdout
+    assert gh_argv(tmp_path) == ""
+
+
+@needs_bash
+def test_a_credential_in_the_board_url_is_not_echoed_back(add_step, tmp_path) -> None:
+    # A repository variable is never masked the way a secret is, so a value
+    # pasted into the wrong settings field would otherwise reach the run log.
+    secret = "ghp-synthetic-value-not-a-real-credential"
+    result = run_add(
+        add_step,
+        tmp_path,
+        board_url=f"https://user:{secret}@github.com/users/synthetic-owner/projects/1",
+    )
+    assert result.returncode != 0
+    assert "::error::" in result.stdout
+    assert secret not in result.stdout
+    assert secret not in result.stderr
+    assert "<redacted>" in result.stdout
 
 
 def test_the_board_job_is_inert_until_the_board_variable_is_set() -> None:

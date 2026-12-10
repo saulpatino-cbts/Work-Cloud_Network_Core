@@ -11,22 +11,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **The core gains `380-project-board`, and 380 no longer fails an item in any repository**
-  (board issue #162). Both appliances carried this workflow; the core did not, so core issues
-  and pull requests never reached the shared CNA Total Workboard. The core's copy is added, and
-  the defect both appliances shipped is fixed in all three at once: the board is user-owned, a
-  GitHub App installation token cannot write a user-owned Projects v2 board, and
-  `gh project item-add` exits non-zero with `unknown owner type`. The add step let that exit
-  propagate, so every newly opened item got a red `380 · Project Board` run that said nothing
-  about the item (37 of the last 100 runs in the AWS appliance, 24 of 75 in Azure, failing on
-  `main` as well). 380 is bookkeeping and gates nothing, so a board that will not accept the
-  item is now a `::warning::` carrying `gh`'s own message, and the run succeeds. The
-  entitlement gap itself is unchanged and issue #162 stays open — this stops it reporting as a
-  build failure, it does not file the items. A malformed `PROJECT_BOARD_URL` still fails the
-  run. `tests/unit/test_project_board_workflow.py` runs the step's own shell body against a
-  mocked `gh`; reverting the step makes its first case fail. The job, its `contents: read`
-  permission and its shell body are byte-identical in all three repositories, the header
-  comment aside. `CLAUDE.md`'s workflow-ownership list is updated: the core now owns `380`
-  as well.
+  (board issue #162).
+  The board is user-owned, and a GitHub App installation token cannot write a user-owned
+  Projects v2 board: `gh project item-add` exits non-zero with `unknown owner type`. The add
+  step let that exit propagate, so every newly opened issue and pull request got a red
+  `380 · Project Board` run that said nothing about the item. Every run that reached the add has failed in both appliances — 38 of 38 in AWS, 26 of 26 in Azure, with 74 and 51 more skipped for an unset board variable. 380 is bookkeeping and
+  gates nothing, so a board that will not accept the item is now a `::warning::` carrying
+  `gh`'s own message, and the run succeeds. The entitlement gap is unchanged and board issue
+  #162 stays open; this stops it reporting as a build failure, and it does not file the items.
+  A failure that is *not* that gap says so instead of citing #162, a malformed
+  `PROJECT_BOARD_URL` still fails the run, and a credential pasted into that variable is
+  redacted before it reaches the log (a repository variable is never masked the way a secret
+  is). The success line also reported nothing useful: it read `.content.url`, which belongs to
+  `item-list`'s shape, while `item-add` exports `{id, title, body, type, url}` — so jq returned
+  null and the item URL was silently dropped. Eight cases in `tests/unit/test_project_board_workflow.py` run the step's own shell
+  body against a mocked `gh`; reverting the step fails two of them, and the field set is pinned
+  separately. The job, its `contents: read` permission and its shell body are byte-identical in all three repositories, the header comment aside. `CLAUDE.md`'s workflow-ownership list is updated: the core now owns `380` as well.
 - **Prepared optional Docker Scout review:** `390-scout-review.yml` is a separate
   main-only manual workflow over the five immutable catalog digests, pinned to
   Scout action v1.29.0. It requires approved `SCOUT_DOCKERHUB_USER` /

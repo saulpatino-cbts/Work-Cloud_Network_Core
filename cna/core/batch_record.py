@@ -6,7 +6,7 @@ online appliance and merged into an engagement's checkpoint set, so the existing
 topology reassembly (`EngagementStore.load_aws_topology` /
 `load_azure_topology`) includes it as if it had been discovered live.
 
-Design (see .kiro/specs/batch-offline-import/):
+Design (the retired Kiro spec `batch-offline-import`; recover it from git history):
   - A record carries TOPOLOGY ONLY — never a credential or secret.
   - Integrity + idempotency key is a sha256 per checkpoint, in the manifest.
   - Import is validate-all-then-write-all (no partial import), idempotent on

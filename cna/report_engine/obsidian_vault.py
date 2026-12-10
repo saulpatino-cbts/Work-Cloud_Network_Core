@@ -5,7 +5,7 @@ notes that opens as a knowledge graph. An engineer (or the customer) can click
 from a finding to the resources it affects to the framework it maps to, instead
 of reading a flat PDF.
 
-Design (see .kiro/specs/obsidian-second-brain/):
+Design (the retired Kiro spec `obsidian-second-brain`; recover it from git history):
   - One note per finding, per affected resource, per recommendation, per
     framework, plus a README entry note. Notes wiki-link to each other so
     Obsidian builds the backlink graph automatically.

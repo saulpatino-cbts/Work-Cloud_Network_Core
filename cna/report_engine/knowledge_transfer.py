@@ -6,7 +6,7 @@ knowledge vault rather than as a separate artifact: the vault's README is the
 how-to-read guide and its Frameworks/ notes are the framework links per finding.
 
 See cna.report_engine.obsidian_vault.ObsidianVaultRenderer and the spec at
-.kiro/specs/obsidian-second-brain/. Enable it via RenderOptions.render_obsidian.
+.kiro/specs/obsidian-second-brain/ (retired; see git history). Enable it via RenderOptions.render_obsidian.
 
 This module is intentionally left as a pointer so the Phase E reference resolves;
 it defines no renderer of its own.

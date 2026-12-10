@@ -59,6 +59,74 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   behaviour, SDK call or deployed permission changed. Evidence: Microsoft Learn RBAC built-in roles, role-definition
   grammar and networking permissions references, checked 2026-12-10. Core-only; no appliance change.
 
+- **Break-glass login is rate-limited on a connection-derived client address per cloud, and fails
+  closed** (`CORE T-712`, issue #168). `apps/cna-web/app/api/local-admin/route.ts` keyed its limiter
+  on `x-azure-clientip` with a `"unknown"` fallback. Two defects, both on the most sensitive
+  endpoint in the product. First, the header is Azure-specific, so on the AWS appliance it is absent
+  and **every caller worldwide shared one bucket of 5 attempts per 15 minutes**. Second — found
+  during review and confirmed against Microsoft's documentation — **`X-Azure-ClientIP` was never
+  trustworthy even on Azure**: Front Door documents it as the client IP "picked from" an inbound
+  `X-Forwarded-For` when the viewer sends one, and says plainly that it "can be arbitrarily
+  overwritten by a user". The Azure path was therefore spoofable too, for a fresh bucket per request.
+  A new pure module, `apps/cna-web/lib/trusted-client-ip.ts`, declares the trusted edge once per
+  cloud and resolves it at runtime from `CNA_APPLIANCE_CLOUD`: **`X-Azure-SocketIP`** on Azure (the
+  address of the TCP connection Front Door terminated; a comma, meaning two merged header instances,
+  is refused rather than guessed), and `X-Forwarded-For` on AWS, where CloudFront appends the viewer
+  address and the ALB then appends the CloudFront edge address, making the **second element from the
+  right** the only trustworthy one. (`CloudFront-Viewer-Address` is *not* available: the distribution
+  uses the `AllViewerExceptHostHeader` managed origin request policy, which adds no
+  `CloudFront-Viewer-*` headers. The hop count is also tied to the ALB's default
+  `routing.http.xff_header_processing.mode = append`; `preserve` would silently invert the
+  selection, so that attribute is now a recorded core ↔ appliance dependency.) Addresses are
+  validated with `node:net` rather than a regex, ports and IPv6 brackets stripped, IPv4-mapped IPv6
+  unwrapped, and **IPv6 keyed per /64** — a single attacker routinely controls a whole /64, and
+  per-address keying would have handed them 2^64 budgets. `CNA_APPLIANCE_CLOUD` is parsed strictly
+  here instead of through `normalizeApplianceCloud`, whose silent default to `azure` is harmless for
+  an AI engine but would be a bypass or a silent outage for this decision. When the edge cannot
+  establish the address, the request falls into one of **two** tight shared buckets instead of a
+  per-request free pass or a client-supplied header: `edge-absent` (3/hour) when the edge wrote
+  nothing — an outage or misconfiguration, and the path a real operator takes — and `edge-rejected`
+  (2/hour) when something arrived in the edge's slot that cannot be believed. They are separate
+  because on Azure a viewer *can* reach the second state through Front Door: Microsoft documents
+  Front Door as stripping only `X-FD-*` from viewer requests and as *appending* its own
+  `X-Azure-SocketIP`, so a viewer who sends that header produces two merged instances, which the
+  code refuses rather than guessing between. Sharing one bucket would have let anyone on the
+  internet spend the emergency budget three requests an hour, forever, and deny break-glass. A
+  successful login clears its key so an operator's typo does not keep eating the allowance.
+  The shared in-memory limiter (`apps/cna-web/lib/rate-limit.ts`) is now **bounded and
+  partitioned**: each action name gets its own map, each capped at 10,000 keys and denying rather
+  than evicting at the cap (eviction would let a caller clear their own exhausted bucket); entries
+  are swept against **their own** window, never the window of whoever triggered the sweep, so a
+  60-second caller cannot clear a 1-hour break-glass bucket; the two fail-closed keys are marked
+  `reserved` and exempt from the cap, so a flood of addresses can never make the emergency path
+  itself unavailable, nor deny the authenticated server actions in
+  `app/(dashboard)/engagements/` that share this limiter; and a timestamp left in the future by a
+  backwards clock step is treated as expired rather than becoming immortal. The per-request 429 log
+  line is replaced by one line per key per window on the transition into the limited state — one
+  line per blocked request is log volume an attacker controls for free, but logging nothing would
+  make the attack silent from the moment it starts working. The warn-level "failed login attempt"
+  and "break-glass account in use" lines remain and now record `client` + `trustedEdge` instead of
+  `ip`. 83 new unit tests across `apps/cna-web/lib/trusted-client-ip.test.ts` and
+  `rate-limit.test.ts`. Core-only; no appliance change and **no schema change**. **Recorded, not fixed here:** the counter is still per-process, so
+  every budget is multiplied by the replica count (a shared database-backed counter is a separate
+  follow-up); the AWS hop reasoning holds only once the AWS appliance's in-flight ARCH-01 work
+  restricts the ALB to CloudFront origin ranges, and fully only with a secret origin header enforced
+  at the ALB — until then a caller reaching the ALB directly can still manufacture a two-element
+  list, which a test pins deliberately; anyone able to reach the origin *directly* can still hold the
+  `edge-absent` bucket at zero and so deny break-glass, which only an origin unreachable except
+  through the edge can fix. Nothing was exercised behind a real CloudFront or Front Door: header
+  trust is reasoned from documentation and Terraform, not observed.
+  **[REVIEW REQUIRED]** three core ↔ appliance dependencies need the `CLAUDE.md` notification issues
+  in both appliance repos: (1) **Azure** — a Front Door rules-engine rule deleting inbound
+  `X-Azure-SocketIP` and `X-Azure-ClientIP` from viewer requests, the complete fix for the
+  `edge-rejected` lockout; (2) **AWS** — pinning the ALB's
+  `routing.http.xff_header_processing.mode` to `append`, since `preserve` would silently invert the
+  element selection, plus ARCH-01 and the secret origin header; (3) **both** —
+  `CNA_APPLIANCE_CLOUD` is now security-relevant to the web tier, not only an AI-engine selector.
+  **[VERIFY]** whether Front Door replaces or appends alongside a viewer-supplied `X-Azure-SocketIP`
+  is not confirmed; the code fails closed either way. **[REVIEW REQUIRED]** logging client addresses
+  (IPv4 in full, IPv6 as a /64) to the appliance container log is a personal-data decision for a
+  human to sign off against the CBTS Data Classification Policy.
 - **Prepared: base-image CVEs from the 2026-11-12 `390` scan addressed at build time** (`TODO.md` → T-727).
   `cli` and `api`: CVE-2026-119170 in Python 3.14.10 (fixed in 3.14.11, which has no image) by the move to Python
   3.15.2 [VERIFY: no `390` run has scanned a 3.15.2 image yet, so that 3.15.2 is not affected is unconfirmed];
@@ -107,6 +175,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The migrator image no longer runs as root** (IMG-002). It executed `prisma migrate deploy` as uid 0 with the database-owner connection string; it now runs as uid 1001 through `prisma/migrate.sh`. The web runner's `HEALTHCHECK` probes `/api/health` instead of rendering `/` (IMG-009), and `apps/cna-web/.dockerignore` fences the build context.
 
 ### Fixed
+- **`.env.example` matches the variables the code actually reads, and a test keeps it that way**
+  (`TODO.md` → T-711). `CLAUDE.md` makes `.env.example` the authoritative inventory of the runtime
+  environment contract, so what it omits or misnames the appliances do not inject. Eight variables
+  the shipped code reads were undocumented: `CREDENTIAL_ENCRYPTION_KEY` (named in prose only — the
+  GitHub secret is `CNA_CREDENTIAL_ENCRYPTION_KEY`, the container variable is not prefixed),
+  `CNA_STORAGE_BUCKET` (the AWS half of the storage contract, read by `lib/storage.ts`),
+  `CNA_API_INTERNAL_URL` (documented only in `apps/cna-web/.env.example`), `LOCAL_ADMIN_PASSWORD`,
+  `CNA_AWS_ROLE_ARN`, `CNA_AWS_EXTERNAL_ID`, `CNA_DRAWIO_MCP_TIMEOUT` and `AWS_REGION`.
+  `AZURE_STORAGE_CONTAINER_ENGAGEMENTS` documented `engagements`, while the Azure appliance injects
+  and `lib/storage.ts` expects `raw-artifacts`. Two entries were not runtime variables at all and
+  became comments: `CNA_PUBLISH_BUCKET` (`cna publish --cloud aws` takes `--bucket`; the name is a
+  GitHub Actions secret for the AWS appliance's workflow 320) and `CNA_VERSION` (a Docker build
+  argument; the API reports package metadata). `APPLICATIONINSIGHTS_CONNECTION_STRING` stays
+  documented because the Azure appliance injects it, but no telemetry exporter in this repository
+  consumes it — a standing follow-up, now recorded in the guard. The web app's own `.env.example`
+  gains `CNA_API_TOKEN` and `CREDENTIAL_ENCRYPTION_KEY`. Every change documents a variable the
+  appliances already inject under the name they already use; nothing new has to be injected, so the
+  core ↔ appliance contract is unchanged. New `tests/unit/test_env_inventory.py` fails when the
+  code reads a variable the inventory omits, when the inventory documents one nothing reads, or
+  when the web file drifts from the root one. It scans shipped source only (no test files, vendored
+  agent directories, `node_modules` or build output) and resolves indirect reads — a name held in a
+  string constant, a helper that takes the name or the whole `Mapping`, a computed `process.env[x]`
+  — through short named lists; an indirection it cannot resolve is reported and fails the test
+  instead of being skipped. Its exceptions (runtime-supplied, dependency-read, injected-but-unread)
+  are commented allow-lists that are themselves checked for stale entries, and its own fixtures pin
+  both the forms it must catch and the forms it must report.
 - **Dependabot is configured to move the python base in one pull request across both Python Dockerfiles**
   (2026-11-12; unverified until its next docker run). PRs #122 and #123 bumped the python digest one directory
   at a time, and each failed `tests/unit/test_image_base_pins.py`, which requires one shared digest.

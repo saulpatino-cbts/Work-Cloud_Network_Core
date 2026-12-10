@@ -36,6 +36,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Obsidian knowledge vault as a deliverable format** (`BUILD-02` phase 1; spec at `.kiro/specs/obsidian-second-brain/`). A new `ObsidianVaultRenderer` (`cna/report_engine/obsidian_vault.py`) turns a reviewed `FindingsReport` into an Obsidian vault — a folder of linked Markdown notes (one per finding, affected resource, recommendation and framework, plus a README entry note) that opens as a navigable knowledge graph and also reads as plain Markdown in any editor. Finding notes carry YAML front-matter (severity, cloud, domain, framework) and keep observed facts separate from recommendations (DD-002); cost figures keep their `[VERIFY]` marker; no secret is ever written. It is a new renderer in the existing pipeline — opt-in via `RenderOptions.render_obsidian` (default off), gated by the same `DD-009` review gate as every other format, recorded in the `DeliverableManifest` as `format="obsidian"`, and shipped as a `<engagement_id>_vault_<ts>.zip` the delivery portal uploads (`.zip` added to the portal's content-type map). The vault absorbs the former Phase E knowledge-transfer package: its README is the how-to-read guide and its `Frameworks/` notes are the framework links per finding (the `knowledge_transfer.py` stub now points at the renderer). 14 unit tests cover structure, front-matter, the observed/recommended split, the cost marker, a wiki-link audit, the zip, the pipeline manifest record, the review-gate block and write-isolation. The AI second-brain half of `BUILD-02` (retrieval from a per-customer vault) is designed but gated on a privacy review and not built. Core-only; no appliance change.
 
 ### Security
+- **Break-glass login is rate-limited on a connection-derived client address per cloud, and fails
+  closed** (`CORE T-712`, issue #168). `apps/cna-web/app/api/local-admin/route.ts` keyed its limiter
+  on `x-azure-clientip` with a `"unknown"` fallback. Two defects, both on the most sensitive
+  endpoint in the product. First, the header is Azure-specific, so on the AWS appliance it is absent
+  and **every caller worldwide shared one bucket of 5 attempts per 15 minutes**. Second — found
+  during review and confirmed against Microsoft's documentation — **`X-Azure-ClientIP` was never
+  trustworthy even on Azure**: Front Door documents it as the client IP "picked from" an inbound
+  `X-Forwarded-For` when the viewer sends one, and says plainly that it "can be arbitrarily
+  overwritten by a user". The Azure path was therefore spoofable too, for a fresh bucket per request.
+  A new pure module, `apps/cna-web/lib/trusted-client-ip.ts`, declares the trusted edge once per
+  cloud and resolves it at runtime from `CNA_APPLIANCE_CLOUD`: **`X-Azure-SocketIP`** on Azure (the
+  address of the TCP connection Front Door terminated; a comma, meaning two merged header instances,
+  is refused rather than guessed), and `X-Forwarded-For` on AWS, where CloudFront appends the viewer
+  address and the ALB then appends the CloudFront edge address, making the **second element from the
+  right** the only trustworthy one. (`CloudFront-Viewer-Address` is *not* available: the distribution
+  uses the `AllViewerExceptHostHeader` managed origin request policy, which adds no
+  `CloudFront-Viewer-*` headers. The hop count is also tied to the ALB's default
+  `routing.http.xff_header_processing.mode = append`; `preserve` would silently invert the
+  selection, so that attribute is now a recorded core ↔ appliance dependency.) Addresses are
+  validated with `node:net` rather than a regex, ports and IPv6 brackets stripped, IPv4-mapped IPv6
+  unwrapped, and **IPv6 keyed per /64** — a single attacker routinely controls a whole /64, and
+  per-address keying would have handed them 2^64 budgets. `CNA_APPLIANCE_CLOUD` is parsed strictly
+  here instead of through `normalizeApplianceCloud`, whose silent default to `azure` is harmless for
+  an AI engine but would be a bypass or a silent outage for this decision. When the edge cannot
+  establish the address — unknown cloud, header missing, merged, malformed, or too few hops because
+  the edge was bypassed — the request falls into one deliberately tight shared bucket (3 attempts per
+  hour) instead of a per-request free pass or a client-supplied header; a successful login clears its
+  key so an operator's typo does not keep eating the emergency allowance. The shared in-memory
+  limiter (`apps/cna-web/lib/rate-limit.ts`) is now **bounded**: entries are swept once their window
+  elapses and the map is capped at 10,000 keys, denying rather than evicting at the cap — keyed by a
+  remote caller's address it would otherwise have grown without limit. The per-request 429 log line
+  was removed (unbounded attacker-driven log volume); the warn-level "failed login attempt" and
+  "break-glass account in use" lines remain, are bounded by the limiter, and now record `client` +
+  `trustedEdge` instead of `ip`. 54 new unit tests across
+  `apps/cna-web/lib/trusted-client-ip.test.ts` and `rate-limit.test.ts`. Core-only; no appliance
+  change and **no schema change**. **Recorded, not fixed here:** the counter is still per-process, so
+  every budget is multiplied by the replica count (a shared database-backed counter is a separate
+  follow-up); the AWS hop reasoning holds only once the AWS appliance's in-flight ARCH-01 work
+  restricts the ALB to CloudFront origin ranges, and fully only with a secret origin header enforced
+  at the ALB — until then a caller reaching the ALB directly can still manufacture a two-element
+  list, which a test pins deliberately; anyone able to reach the origin can also hold the shared
+  untrusted bucket at zero and so deny break-glass. Nothing was exercised behind a real CloudFront or
+  Front Door: header trust is reasoned from documentation and Terraform, not observed.
+  **[REVIEW REQUIRED]** the `X-Azure-SocketIP` switch and the ALB XFF-mode dependency are
+  core ↔ appliance surface and need the `CLAUDE.md` notification issues in both appliance repos.
 - **Prepared: base-image CVEs from the 2026-11-12 `390` scan addressed at build time** (`TODO.md` → T-727).
   `cli` and `api`: CVE-2026-119170 in Python 3.14.10 (fixed in 3.14.11, which has no image) by the move to Python
   3.15.2 [VERIFY: no `390` run has scanned a 3.15.2 image yet, so that 3.15.2 is not affected is unconfirmed];

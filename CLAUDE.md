@@ -61,7 +61,7 @@ land a shared change in one repo silently.
 
 Changing any of the following changes both appliances. Mirror the change into
 **both** appliance repositories in the same change set (link the sibling PRs),
-or record a `TODO.md` item naming them — never leave one side implied.
+or leave linked board issues open naming them — never leave one side implied.
 
 1. **Image tag scheme** on Docker Hub: `cna:{api,web,migrator}-sha-<7>`
    immutable tags plus floating `*-latest`; the CLI image is `cna:sha-<7>` /

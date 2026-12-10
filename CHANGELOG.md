@@ -185,6 +185,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The migrator image no longer runs as root** (IMG-002). It executed `prisma migrate deploy` as uid 0 with the database-owner connection string; it now runs as uid 1001 through `prisma/migrate.sh`. The web runner's `HEALTHCHECK` probes `/api/health` instead of rendering `/` (IMG-009), and `apps/cna-web/.dockerignore` fences the build context.
 
 ### Fixed
+- **The retry layer now retries the errors the SDKs actually raise, and every timeout budget fits
+  inside the caller that is waiting** (`CORE T-715`, issue #170). Five defects, each confirmed by
+  running the code at base before changing it. (1) `with_retry` caught only `CNARateLimitError`,
+  which nothing in the codebase raises — every call site wraps a raw boto3/Azure call that throws
+  `ClientError` / `HttpResponseError`, so a real throttle was never retried. `classify_transient`
+  now splits transients into **rejected** (the service refused before acting: throttling, HTTP 429,
+  connect-phase failures), always retried, and **ambiguous** (may already have been applied: any
+  5xx, read timeouts, mid-flight resets), retried only where the caller declares idempotence;
+  three billable non-idempotent sites (`create_network_insights_path`,
+  `start_network_insights_analysis`, `logs.start_query`) now pass `idempotent=False`. (2) The
+  Bedrock client took no botocore `Config`, so it used library defaults; it now takes explicit
+  connect/read timeouts and attempt counts from declared constants, never call-site literals.
+  (3) The AI path budgeted 60s × 3 attempts + 5s backoff = **185s** against the web's
+  `AbortSignal.timeout(90_000)`, so a retry storm always outlived the caller. It is now one
+  84s wall-clock deadline that attempts *share* — retries shrink rather than multiply — with an
+  import-time guard rejecting a configuration that cannot fit, and a test that reads the `90_000`
+  literal out of all three `.ts` call sites so raising one side alone fails. (4) The draw.io export
+  timeout did not merely orphan Electron: the surviving grandchild held the stdout pipes, so
+  `subprocess.run`'s post-kill `communicate()` blocked and the call **never returned**. The child
+  now runs in its own process group and the whole tree is killed. (5) Two `mkdtemp` directories
+  were never removed, and a `NamedTemporaryFile(delete=False)` leaked on every failed PDF render;
+  all three clean up from `finally`. 82 new tests; coverage 82.39% → 83.22%. The POSIX `killpg`
+  branch of (4) is exercised by no test on a Windows developer machine and is unverified in the
+  Linux container images.
 - **`.env.example` matches the variables the code actually reads, and a test keeps it that way**
   (`TODO.md` → T-711). `CLAUDE.md` makes `.env.example` the authoritative inventory of the runtime
   environment contract, so what it omits or misnames the appliances do not inject. Eight variables

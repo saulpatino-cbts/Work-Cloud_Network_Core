@@ -205,16 +205,16 @@ def test_a_malformed_board_url_still_fails_the_run(add_step, tmp_path) -> None:
 def test_a_credential_in_the_board_url_is_not_echoed_back(add_step, tmp_path) -> None:
     # A repository variable is never masked the way a secret is, so a value
     # pasted into the wrong settings field would otherwise reach the run log.
-    secret = "ghp-synthetic-value-not-a-real-credential"
+    pasted_value = "synthetic-basic-auth-value-0123"
     result = run_add(
         add_step,
         tmp_path,
-        board_url=f"https://user:{secret}@github.com/users/synthetic-owner/projects/1",
+        board_url=f"https://user:{pasted_value}@github.com/users/synthetic-owner/projects/1",
     )
     assert result.returncode != 0
     assert "::error::" in result.stdout
-    assert secret not in result.stdout
-    assert secret not in result.stderr
+    assert pasted_value not in result.stdout
+    assert pasted_value not in result.stderr
     assert "<redacted>" in result.stdout
 
 

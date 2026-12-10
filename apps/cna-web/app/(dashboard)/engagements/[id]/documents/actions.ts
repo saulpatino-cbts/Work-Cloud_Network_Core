@@ -1,6 +1,6 @@
 "use server";
 
-import { auth } from "@/lib/auth";
+import { authorizeEngagement, denialMessage } from "@/lib/engagement-authz";
 import { prisma } from "@/lib/prisma";
 import { uploadEngagementFile } from "@/lib/blob";
 import { isBlobStorageAvailable, STORAGE_UNAVAILABLE_MESSAGE } from "@/lib/storage";
@@ -36,17 +36,12 @@ export async function runComplianceCheck(
   _prev: { error?: string; success?: boolean; count?: number } | null,
   formData: FormData,
 ): Promise<{ error?: string; success?: boolean; count?: number }> {
-  const session = await auth();
-  if (!session?.user?.id) return { error: "Not authenticated." };
-
   const engagementId = formData.get("engagementId") as string | null;
   const framework = (formData.get("framework") as string | null) ?? "nist";
   if (!engagementId) return { error: "Missing engagement ID." };
 
-  const member = await prisma.engagementMember.findUnique({
-    where: { engagementId_userId: { engagementId, userId: session.user.id } },
-  });
-  if (!member) return { error: "Access denied." };
+  const gate = await authorizeEngagement(engagementId, "analysis:run");
+  if (!gate.ok) return { error: denialMessage(gate) };
 
   const [documents, existingFindings, latestJob] = await Promise.all([
     prisma.ingestedDocument.findMany({
@@ -113,16 +108,11 @@ export async function runAllComplianceChecks(
   _prev: { error?: string; success?: boolean; count?: number } | null,
   formData: FormData,
 ): Promise<{ error?: string; success?: boolean; count?: number }> {
-  const session = await auth();
-  if (!session?.user?.id) return { error: "Not authenticated." };
-
   const engagementId = formData.get("engagementId") as string | null;
   if (!engagementId) return { error: "Missing engagement ID." };
 
-  const member = await prisma.engagementMember.findUnique({
-    where: { engagementId_userId: { engagementId, userId: session.user.id } },
-  });
-  if (!member) return { error: "Access denied." };
+  const gate = await authorizeEngagement(engagementId, "analysis:run");
+  if (!gate.ok) return { error: denialMessage(gate) };
 
   const [documents, existingFindings, latestJob] = await Promise.all([
     prisma.ingestedDocument.findMany({
@@ -201,9 +191,6 @@ export async function uploadDocument(
   _prev: { error?: string; success?: boolean } | null,
   formData: FormData,
 ): Promise<{ error?: string; success?: boolean }> {
-  const session = await auth();
-  if (!session?.user?.id) return { error: "Not authenticated." };
-
   // Guard configuration before uploading to the selected storage backend.
   if (!isBlobStorageAvailable()) return { error: STORAGE_UNAVAILABLE_MESSAGE };
 
@@ -215,10 +202,8 @@ export async function uploadDocument(
     return { error: "All fields are required." };
   }
 
-  const member = await prisma.engagementMember.findUnique({
-    where: { engagementId_userId: { engagementId, userId: session.user.id } },
-  });
-  if (!member) return { error: "Access denied." };
+  const gate = await authorizeEngagement(engagementId, "document:manage");
+  if (!gate.ok) return { error: denialMessage(gate) };
 
   const bytes = await file.arrayBuffer();
   const buffer = Buffer.from(bytes);

@@ -1,5 +1,5 @@
-import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
+import { requireEngagement } from "@/lib/engagement-authz";
 import { notFound } from "next/navigation";
 import { ChatPanel } from "@/components/copilot/chat-panel";
 
@@ -9,15 +9,13 @@ interface PageProps {
 
 export default async function CopilotPage({ params }: PageProps) {
   const { id } = await params;
-  const session = await auth();
 
   const engagement = await prisma.engagement.findUnique({
     where: { id },
     include: { members: true },
   });
   if (!engagement) notFound();
-  const isMember = engagement.members.some((m) => m.userId === session?.user?.id);
-  if (!isMember) notFound();
+  await requireEngagement(id, "engagement:readInternal");
 
   return (
     <div className="space-y-5">

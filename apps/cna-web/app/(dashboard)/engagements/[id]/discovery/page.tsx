@@ -1,5 +1,5 @@
-import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
+import { requireEngagement } from "@/lib/engagement-authz";
 import { notFound } from "next/navigation";
 import Link from "next/link";
 import { StatusBadge } from "@/components/ui/status-badge";
@@ -10,7 +10,6 @@ interface PageProps {
 
 export default async function DiscoveryLandingPage({ params }: PageProps) {
   const { id } = await params;
-  const session = await auth();
 
   const engagement = await prisma.engagement.findUnique({
     where: { id },
@@ -29,8 +28,7 @@ export default async function DiscoveryLandingPage({ params }: PageProps) {
     },
   });
   if (!engagement) notFound();
-  const isMember = engagement.members.some((m) => m.userId === session?.user?.id);
-  if (!isMember) notFound();
+  await requireEngagement(id, "engagement:readInternal");
 
   const completedJobs = engagement.discoveryJobs.filter((j) => j.status === "COMPLETED");
   const lastCompleted = completedJobs[0] ?? null;

@@ -1,5 +1,5 @@
-import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
+import { requireEngagement } from "@/lib/engagement-authz";
 import { notFound } from "next/navigation";
 import { CredentialForm } from "../cloud-credentials/credential-form";
 import { ConnectionsPanel } from "./connections-panel";
@@ -10,15 +10,13 @@ interface PageProps {
 
 export default async function ConnectionsPage({ params }: PageProps) {
   const { id } = await params;
-  const session = await auth();
 
   const engagement = await prisma.engagement.findUnique({
     where: { id },
     select: { id: true, members: true },
   });
   if (!engagement) notFound();
-  const isMember = engagement.members.some((m) => m.userId === session?.user?.id);
-  if (!isMember) notFound();
+  await requireEngagement(id, "engagement:readInternal");
 
   let credentials: Awaited<ReturnType<typeof prisma.cloudCredential.findMany>> = [];
   let jobs: Awaited<ReturnType<typeof prisma.discoveryJob.findMany>> = [];

@@ -71,6 +71,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   all 16 migrations to a real PostgreSQL 16 and then re-ran as a no-op. Note for reviewers:
   `200`'s `npm audit --omit=dev` now covers the Prisma CLI tree, which is what the image actually
   ships.
+- **The four application roles are now enforced** (`CORE ARCH-04`, issue #194). `UserRole`
+  (`ANALYST`, `REVIEWER`, `CLIENT`, `ADMIN`) existed on both `User` and `EngagementMember` since the
+  first schema, but outside three hand-written platform-`ADMIN` checks (admin AI engine, admin
+  updates, engagement teardown) every server action, route handler and page authorized on *"an
+  `EngagementMember` row exists"* and never read either role column. A member holding the read-only
+  `CLIENT` role could add cloud credentials, start discovery against them, run AI analysis, upload
+  and delete documents, edit diagrams, generate and **publish** deliverables, publish the client
+  portal, export raw discovery CSVs, query the AI copilot over unpublished findings, and read every
+  findings/inventory/report/presentation page. The reported scope was credentials and discovery; the
+  audit found the gap was wider — it covered the whole engagement surface, pages included.
+  The decision now lives in one declarative table (`apps/cna-web/lib/authz.ts`): ten capabilities
+  mapped to roles, typed `Record<Capability, readonly UserRole[]>` so a capability added without a
+  policy entry is a compile error, and `roleCan` refuses an unknown or absent role rather than
+  defaulting open. No call site names a role; each names the capability it needs.
+  `apps/cna-web/lib/engagement-authz.ts` is the single choke point: `authorizeEngagement` resolves
+  the caller's membership, elevates a platform `ADMIN`, and returns a discriminated union whose
+  identity fields are unreachable until the caller narrows on `ok`; `requireEngagement` is the
+  server-component form and answers `notFound()`. Applied to 24 server actions, 4 API routes, 20
+  engagement pages and 2 layouts. `CLIENT` now holds `engagement:read` alone — the engagement
+  overview plus **published** deliverables, with `/api/deliverables/[id]` refusing an unpublished
+  one. `REVIEWER` is a superset of `ANALYST` plus `deliverable:publish` (see the rationale in
+  `authz.ts`: the `REVIEW` stage sits after `ANALYSIS`, so a reviewer who cannot regenerate cannot
+  act on their own review). Also closed: any signed-in user could create an engagement and take the
+  `ADMIN` membership it grants its creator (now `engagement:create`, denied to `CLIENT`), and the
+  Azure/AWS credential test probes were behind sign-in alone, letting any account validate stolen
+  credentials at an unlimited rate under the appliance's egress identity (now `credential:manage`
+  plus a rate limit). Covered by 272 new tests: the full capability×role vector table, every
+  protected entry point against every role asserting denied roles reach no write, unauthenticated
+  and non-member paths, and a structural guard that fails if an engagement page or layout ships
+  without a gate — which caught one ungated layout during development. No schema change (both role
+  columns already existed) and no migration. No appliance change: this touches none of the five
+  core↔appliance contract items and adds no runtime environment variable. Verified by static
+  analysis and the test suite only — nothing was exercised against a running application.
 - **Break-glass login is rate-limited on a connection-derived client address per cloud, and fails
   closed** (`CORE T-712`, issue #168). `apps/cna-web/app/api/local-admin/route.ts` keyed its limiter
   on `x-azure-clientip` with a `"unknown"` fallback. Two defects, both on the most sensitive
@@ -187,6 +220,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The migrator image no longer runs as root** (IMG-002). It executed `prisma migrate deploy` as uid 0 with the database-owner connection string; it now runs as uid 1001 through `prisma/migrate.sh`. The web runner's `HEALTHCHECK` probes `/api/health` instead of rendering `/` (IMG-009), and `apps/cna-web/.dockerignore` fences the build context.
 
 ### Fixed
+- **The retry layer now retries the errors the SDKs actually raise, and every timeout budget fits
+  inside the caller that is waiting** (`CORE T-715`, issue #170). Five defects, each confirmed by
+  running the code at base before changing it. (1) `with_retry` caught only `CNARateLimitError`,
+  which nothing in the codebase raises — every call site wraps a raw boto3/Azure call that throws
+  `ClientError` / `HttpResponseError`, so a real throttle was never retried. `classify_transient`
+  now splits transients into **rejected** (the service refused before acting: throttling, HTTP 429,
+  connect-phase failures), always retried, and **ambiguous** (may already have been applied: any
+  5xx, read timeouts, mid-flight resets), retried only where the caller declares idempotence;
+  three billable non-idempotent sites (`create_network_insights_path`,
+  `start_network_insights_analysis`, `logs.start_query`) now pass `idempotent=False`. (2) The
+  Bedrock client took no botocore `Config`, so it used library defaults; it now takes explicit
+  connect/read timeouts and attempt counts from declared constants, never call-site literals.
+  (3) The AI path budgeted 60s × 3 attempts + 5s backoff = **185s** against the web's
+  `AbortSignal.timeout(90_000)`, so a retry storm always outlived the caller. It is now one
+  84s wall-clock deadline that attempts *share* — retries shrink rather than multiply — with an
+  import-time guard rejecting a configuration that cannot fit, and a test that reads the `90_000`
+  literal out of all three `.ts` call sites so raising one side alone fails. (4) The draw.io export
+  timeout did not merely orphan Electron: the surviving grandchild held the stdout pipes, so
+  `subprocess.run`'s post-kill `communicate()` blocked and the call **never returned**. The child
+  now runs in its own process group and the whole tree is killed. (5) Two `mkdtemp` directories
+  were never removed, and a `NamedTemporaryFile(delete=False)` leaked on every failed PDF render;
+  all three clean up from `finally`. 82 new tests; coverage 82.39% → 83.22%. The POSIX `killpg`
+  branch of (4) is exercised by no test on a Windows developer machine and is unverified in the
+  Linux container images.
 - **`.env.example` matches the variables the code actually reads, and a test keeps it that way**
   (`TODO.md` → T-711). `CLAUDE.md` makes `.env.example` the authoritative inventory of the runtime
   environment contract, so what it omits or misnames the appliances do not inject. Eight variables

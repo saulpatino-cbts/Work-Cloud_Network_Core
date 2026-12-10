@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import sys
 import uuid
 from collections.abc import Mapping
@@ -1856,6 +1857,28 @@ def get_job_status(job_id: str) -> dict:
 # ─── Background discovery task ────────────────────────────────────────────────
 
 
+def _cleanup_discovery_tmpdir(job_id: str, tmpdir: Path | None) -> None:
+    """Remove a discovery job's scratch directory (T-715).
+
+    EngagementStore writes the raw topology under this tree. Nothing reads it
+    once the job has written its findings and topologyJson to the database, but
+    before T-715 it was never removed: every discovery run leaked a directory
+    into the container filesystem for the life of the pod.
+
+    Called from a `finally`, so it also runs when the job raises. It must never
+    turn a completed discovery into a failed one — cleanup problems are logged
+    and swallowed.
+    """
+    if tmpdir is None:
+        return
+    try:
+        shutil.rmtree(tmpdir)
+    except OSError:
+        logger.warning(
+            "[job:%s] could not remove scratch directory %s", job_id, tmpdir, exc_info=True
+        )
+
+
 def _run_azure_discovery(request: DiscoveryStartRequest) -> None:
     job_id = request.job_id
     engagement_id = request.engagement_id
@@ -1868,6 +1891,7 @@ def _run_azure_discovery(request: DiscoveryStartRequest) -> None:
         logger.info("[job:%s] %s", job_id, msg)
         _update_job(job_id, progressLog=json.dumps(progress))
 
+    tmpdir: Path | None = None
     try:
         _log("Initialising discovery engine…")
         tmpdir = Path(mkdtemp(prefix="cna-discovery-"))
@@ -1968,6 +1992,8 @@ def _run_azure_discovery(request: DiscoveryStartRequest) -> None:
             completedAt=datetime.now(UTC),
             progressLog=json.dumps(progress),
         )
+    finally:
+        _cleanup_discovery_tmpdir(job_id, tmpdir)
 
 
 def _run_aws_discovery(request: DiscoveryStartRequest) -> None:
@@ -1989,6 +2015,7 @@ def _run_aws_discovery(request: DiscoveryStartRequest) -> None:
         logger.info("[job:%s] %s", job_id, msg)
         _update_job(job_id, progressLog=json.dumps(progress))
 
+    tmpdir: Path | None = None
     try:
         # Lazy: keeps Azure-only deployments importable without boto3.
         from cna.ai_engine.analysis_engine import AnalysisEngine, AnalysisOptions
@@ -2081,3 +2108,5 @@ def _run_aws_discovery(request: DiscoveryStartRequest) -> None:
             completedAt=datetime.now(UTC),
             progressLog=json.dumps(progress),
         )
+    finally:
+        _cleanup_discovery_tmpdir(job_id, tmpdir)

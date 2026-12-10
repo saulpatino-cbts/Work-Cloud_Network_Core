@@ -1,4 +1,4 @@
-import { auth } from "@/lib/auth";
+import { authorizeEngagement, requireSession } from "@/lib/engagement-authz";
 import { prisma } from "@/lib/prisma";
 import { NextResponse } from "next/server";
 
@@ -6,8 +6,8 @@ export async function GET(
   _req: Request,
   { params }: { params: Promise<{ jobId: string }> },
 ) {
-  const session = await auth();
-  if (!session?.user?.id) {
+  const caller = await requireSession();
+  if (!caller) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
@@ -15,15 +15,27 @@ export async function GET(
 
   const job = await prisma.discoveryJob.findUnique({
     where: { id: jobId },
-    include: { engagement: { include: { members: true } } },
+    select: {
+      id: true,
+      engagementId: true,
+      status: true,
+      startedAt: true,
+      completedAt: true,
+      findingsCount: true,
+      errorMessage: true,
+      progressLog: true,
+      topologyJson: true,
+      updatedAt: true,
+    },
   });
 
   if (!job) {
     return NextResponse.json({ error: "Not found" }, { status: 404 });
   }
 
-  const isMember = job.engagement.members.some((m) => m.userId === session.user!.id);
-  if (!isMember) {
+  // Discovery job status is in-progress work, not published output.
+  const gate = await authorizeEngagement(job.engagementId, "engagement:readInternal", caller);
+  if (!gate.ok) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
 

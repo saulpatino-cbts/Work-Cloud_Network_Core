@@ -16,12 +16,63 @@ Fallback strategy if drawio CLI not available:
 from __future__ import annotations
 
 import logging
+import os
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 logger = logging.getLogger("cna.diagram_engine.export_pipeline")
+
+# draw.io is an Electron app: the binary we launch forks renderer and GPU
+# helper processes. `subprocess.run(..., timeout=)` kills only the direct
+# child, so on timeout the helpers survive, keep the stdout/stderr pipes open
+# and leak into the container for the life of the pod (T-715 / REL-005).
+# Both targets are handled explicitly: POSIX via a new session + killpg,
+# Windows via `taskkill /T`, which is the only reliable way to end a tree
+# there without a Job Object.
+DRAWIO_EXPORT_TIMEOUT_SECONDS = 60
+# Grace given to a killed tree to release its pipes before we stop waiting.
+DRAWIO_KILL_GRACE_SECONDS = 10
+
+
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    """Kill `proc` and every process it spawned, on POSIX and on Windows.
+
+    Never raises: it runs from a timeout handler whose job is to surface
+    ExportPipelineError, not a secondary failure from the cleanup.
+    """
+    if proc.poll() is not None:
+        return
+    try:
+        if sys.platform == "win32":
+            # /T walks the parent/child links in the process snapshot, /F
+            # forces it. This, not the process group, is what ends the tree on
+            # Windows: CREATE_NEW_PROCESS_GROUP only affects CTRL_C_EVENT
+            # delivery, which this module never sends.
+            subprocess.run(  # noqa: S603
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],  # noqa: S607
+                capture_output=True,
+                check=False,
+                timeout=DRAWIO_KILL_GRACE_SECONDS,
+            )
+        else:
+            # _run_export_process starts the child with start_new_session=True,
+            # so its pid is its own process-group id and killpg reaches every
+            # descendant. Refuse to signal our own group: a Popen created
+            # without that flag would otherwise take down this worker.
+            pgid = os.getpgid(proc.pid)
+            if pgid == os.getpgid(0):
+                logger.error(
+                    "Refusing to killpg %s: the draw.io child shares this process group", pgid
+                )
+            else:
+                os.killpg(pgid, signal.SIGKILL)
+        proc.kill()  # last resort for the direct child itself
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("Could not kill draw.io process tree (pid %s): %s", proc.pid, exc)
 
 
 class ExportPipelineError(Exception):
@@ -148,12 +199,64 @@ class DiagramExporter:
             str(out_path),
             str(drawio_path),
         ]
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-        if result.returncode != 0:
-            raise ExportPipelineError(
-                f"draw.io export failed (exit {result.returncode}): {result.stderr[:500]}"
-            )
+        returncode, stderr = self._run_export_process(cmd)
+        if returncode != 0:
+            raise ExportPipelineError(f"draw.io export failed (exit {returncode}): {stderr[:500]}")
         logger.info("Written: %s", out_path)
+
+    @staticmethod
+    def _run_export_process(cmd: list[str]) -> tuple[int, str]:
+        """Run the draw.io CLI, killing the whole Electron tree on timeout.
+
+        Returns (returncode, stderr). Raises ExportPipelineError on timeout —
+        the tree is already dead by then, so no helper outlives the call.
+        """
+        popen_kwargs: dict = {}
+        if sys.platform == "win32":
+            # Inert for the kill path (taskkill /T walks the process snapshot,
+            # not groups) but it keeps a Ctrl-C in an interactive session from
+            # reaching the Electron tree before we do.
+            popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            # Makes the child a process-group leader so killpg can reach the
+            # Electron helpers it forks. _kill_process_tree depends on this.
+            popen_kwargs["start_new_session"] = True
+
+        # Deliberately not a `with` block: Popen.__exit__ calls wait() with no
+        # timeout, so if the kill below does not take (no CAP_KILL in the
+        # container, taskkill denied) the worker would block forever — the very
+        # hang this function exists to prevent. Every exit path is bounded.
+        proc = subprocess.Popen(  # noqa: S603
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            **popen_kwargs,
+        )
+        try:
+            _, stderr = proc.communicate(timeout=DRAWIO_EXPORT_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            _kill_process_tree(proc)
+            # Drain the pipes now that nothing should hold them open.
+            try:
+                proc.communicate(timeout=DRAWIO_KILL_GRACE_SECONDS)
+            except subprocess.TimeoutExpired:
+                # The kill did not take: no CAP_KILL in the container, taskkill
+                # denied, a stopped process. Abandon the handle rather than
+                # touch it. communicate()'s reader threads are still blocked on
+                # the pipes, so closing them here would deadlock on the buffer
+                # lock, and Popen.__exit__/wait() would block with no timeout —
+                # which is why this function does not use a `with` block.
+                logger.error(
+                    "draw.io pipes still held after killing the tree (pid %s); "
+                    "abandoning the handle",
+                    proc.pid,
+                )
+            raise ExportPipelineError(
+                f"draw.io export timed out after {DRAWIO_EXPORT_TIMEOUT_SECONDS}s; "
+                "the process tree was killed."
+            ) from None
+        return proc.returncode, stderr or ""
 
     def _png_to_pdf(self, png_path: Path, pdf_path: Path, title: str) -> None:
         """Wrap PNG in an HTML page and print to PDF via weasyprint."""
@@ -175,10 +278,14 @@ class DiagramExporter:
         <img src="file://{png_path.absolute()}" alt="{title}"/>
         </body></html>
         """
-        with tempfile.NamedTemporaryFile(suffix=".html", mode="w", delete=False) as tmp:
-            tmp.write(html_content)
-            tmp_path = tmp.name
-
-        HTML(filename=tmp_path).write_pdf(str(pdf_path))
-        Path(tmp_path).unlink(missing_ok=True)
+        # try/finally, not a trailing unlink: write_pdf raising left the temp
+        # file behind on every failed export, and so did a failing write()
+        # (T-715). The file is created before the try so the name is known.
+        fd, tmp_path = tempfile.mkstemp(suffix=".html")
+        os.close(fd)
+        try:
+            Path(tmp_path).write_text(html_content, encoding="utf-8")
+            HTML(filename=tmp_path).write_pdf(str(pdf_path))
+        finally:
+            Path(tmp_path).unlink(missing_ok=True)
         logger.info("Written: %s", pdf_path)

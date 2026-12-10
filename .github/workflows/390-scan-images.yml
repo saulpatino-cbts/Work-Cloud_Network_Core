@@ -191,7 +191,7 @@ jobs:
           username: ${{ vars.DOCKERHUB_NAMESPACE }}
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532  # v4.1.3
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab  # v4.1.4
         with:
           cosign-release: ${{ env.COSIGN_VERSION }}
 
@@ -222,7 +222,7 @@ jobs:
       - name: Scan with Grype (full JSON report)
         id: grype_json
         if: ${{ !cancelled() && steps.login.outcome == 'success' }}
-        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439  # v7.4.2
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6  # v7.4.3
         with:
           image: registry:${{ matrix.ref }}
           output-format: json
@@ -237,7 +237,7 @@ jobs:
       - name: Scan with Grype (SARIF, same database)
         id: grype_sarif
         if: ${{ !cancelled() && steps.grype_json.outcome == 'success' }}
-        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439  # v7.4.2
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6  # v7.4.3
         env:
           GRYPE_DB_AUTO_UPDATE: "false"
         with:
@@ -272,7 +272,7 @@ jobs:
       - name: Upload SARIF to code scanning
         id: upload
         if: ${{ !cancelled() && steps.grype_sarif.outcome == 'success' }}
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066  # v4.39.3
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934  # v4.39.5
         with:
           sarif_file: ${{ runner.temp }}/grype-${{ matrix.key }}.sarif
           category: grype-${{ matrix.key }}

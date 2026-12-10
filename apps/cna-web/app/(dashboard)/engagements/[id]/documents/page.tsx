@@ -1,6 +1,6 @@
-import { auth } from "@/lib/auth";
 import { EmptyState } from "@/components/ui/empty-state";
 import { prisma } from "@/lib/prisma";
+import { requireEngagement } from "@/lib/engagement-authz";
 import { notFound } from "next/navigation";
 import { StatusBadge } from "@/components/ui/status-badge";
 import { isBlobStorageAvailable, STORAGE_UNAVAILABLE_UI_NOTE } from "@/lib/storage";
@@ -46,7 +46,6 @@ const TEMPLATES = [
 
 export default async function DocumentsPage({ params }: PageProps) {
   const { id } = await params;
-  const session = await auth();
 
   const engagement = await prisma.engagement.findUnique({
     where: { id },
@@ -57,8 +56,7 @@ export default async function DocumentsPage({ params }: PageProps) {
     },
   });
   if (!engagement) notFound();
-  const isMember = engagement.members.some((m) => m.userId === session?.user?.id);
-  if (!isMember) notFound();
+  await requireEngagement(id, "engagement:readInternal");
 
   // Hide upload controls when the selected Azure or S3 backend is unconfigured.
   const storageAvailable = isBlobStorageAvailable();

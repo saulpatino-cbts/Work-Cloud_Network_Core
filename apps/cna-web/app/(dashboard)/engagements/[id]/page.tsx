@@ -1,5 +1,6 @@
 import type { CSSProperties } from "react";
 import { prisma } from "@/lib/prisma";
+import { requireEngagement } from "@/lib/engagement-authz";
 import { notFound } from "next/navigation";
 import Link from "next/link";
 
@@ -44,6 +45,10 @@ const QUICK_LINKS = [
 
 export default async function EngagementOverviewPage({ params }: PageProps) {
   const { id } = await params;
+
+  // This page carried no authorization of its own and relied on the layout.
+  // A layout is not a dependable authorization boundary, so gate it here too.
+  await requireEngagement(id, "engagement:read");
 
   const base = await prisma.engagement.findUnique({
     where: { id },

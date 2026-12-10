@@ -93,9 +93,9 @@ describe.each(["aws", "azure"])("%s authorized storage callers", (cloud) => {
     mocks.auth.mockResolvedValueOnce(null);
     const params = () => ({ params: Promise.resolve({ id: "report-a" }) });
     expect((await GET(new Request("https://app.invalid"), params())).status).toBe(401);
-    mocks.deliverable.mockResolvedValueOnce({
-      engagement: { members: [{ userId: "other-user" }] },
-    });
+    // Authorization now resolves the caller's membership row for the engagement
+    // the deliverable belongs to (CORE ARCH-04); no membership means 403.
+    mocks.member.mockResolvedValueOnce(null);
     expect((await GET(new Request("https://app.invalid"), params())).status).toBe(403);
     expect(mocks.sign).not.toHaveBeenCalled();
   });

@@ -1,6 +1,6 @@
 "use server";
 
-import { auth } from "@/lib/auth";
+import { authorizeEngagement, denialMessage } from "@/lib/engagement-authz";
 import { prisma } from "@/lib/prisma";
 import { revalidatePath } from "next/cache";
 import { after } from "next/server";
@@ -114,16 +114,13 @@ async function runInteractiveAssessmentInBackground(
 export async function createInteractiveAssessment(
   engagementId: string,
 ): Promise<{ error?: string; success?: boolean; deliverableId?: string }> {
-  const session = await auth();
-  if (!session?.user?.id) return { error: "Not authenticated." };
-
   // Interactive assessment blobs use the configured Azure or S3 backend.
   if (!isBlobStorageAvailable()) return { error: STORAGE_UNAVAILABLE_MESSAGE };
 
-  const member = await prisma.engagementMember.findUnique({
-    where: { engagementId_userId: { engagementId, userId: session.user.id } },
-  });
-  if (!member) return { error: "Access denied." };
+  // The deliverable row below is created with `publishedAt` already set, so this
+  // makes client-visible content in one step — it is a publish, not a draft.
+  const gate = await authorizeEngagement(engagementId, "deliverable:publish");
+  if (!gate.ok) return { error: denialMessage(gate) };
 
   const [engagement, findings, documents, existingDeliverables, credentials] = await Promise.all([
     prisma.engagement.findUnique({ where: { id: engagementId } }),
@@ -190,7 +187,7 @@ export async function createInteractiveAssessment(
       status: "RUNNING",
       progressLog: "[]",
       publishedAt: new Date(),
-      publishedBy: session.user.id,
+      publishedBy: gate.userId,
     },
   });
 
@@ -202,17 +199,12 @@ export async function createInteractiveAssessment(
 
 // Delete a deliverable (any type) — canonical delete used from client-deliverables page
 export async function deleteDeliverableFromPortal(formData: FormData) {
-  const session = await auth();
-  if (!session?.user?.id) return;
-
   const deliverableId = formData.get("deliverableId") as string | null;
   const engagementId = formData.get("engagementId") as string | null;
   if (!deliverableId || !engagementId) return;
 
-  const member = await prisma.engagementMember.findUnique({
-    where: { engagementId_userId: { engagementId, userId: session.user.id } },
-  });
-  if (!member) return;
+  const gate = await authorizeEngagement(engagementId, "deliverable:publish");
+  if (!gate.ok) return;
 
   // SEC-002 / C5: authorise on the target row's engagement. DATA-001 / C6:
   // delete the backing blob (best-effort) before removing the row so customer
@@ -237,17 +229,12 @@ export async function deleteDeliverableFromPortal(formData: FormData) {
 
 // Delete an uploaded document
 export async function deleteDocument(formData: FormData) {
-  const session = await auth();
-  if (!session?.user?.id) return;
-
   const documentId = formData.get("documentId") as string | null;
   const engagementId = formData.get("engagementId") as string | null;
   if (!documentId || !engagementId) return;
 
-  const member = await prisma.engagementMember.findUnique({
-    where: { engagementId_userId: { engagementId, userId: session.user.id } },
-  });
-  if (!member) return;
+  const gate = await authorizeEngagement(engagementId, "document:manage");
+  if (!gate.ok) return;
 
   // SEC-002 / C5: authorise on the target row's engagement. DATA-001 / C6:
   // delete the backing blob (best-effort) before removing the row.
@@ -283,18 +270,13 @@ export async function publishClientPortal(
   expiresAt?: string;
   deliverableCount?: number;
 }> {
-  const session = await auth();
-  if (!session?.user?.id) return { error: "Not authenticated." };
-
   // CR-CORE-01 / AWS-F-04: publishing the client portal uploads deliverables to
   // a blob container (the API's AzureBlobDeployer) — Azure-only today. Disable
   // it cleanly on AWS instead of returning a backend storage failure.
   if (!isPortalPublishingAvailable()) return { error: PORTAL_UNAVAILABLE_MESSAGE };
 
-  const member = await prisma.engagementMember.findUnique({
-    where: { engagementId_userId: { engagementId, userId: session.user.id } },
-  });
-  if (!member) return { error: "Access denied." };
+  const gate = await authorizeEngagement(engagementId, "deliverable:publish");
+  if (!gate.ok) return { error: denialMessage(gate) };
 
   const apiUrl = process.env.CNA_API_INTERNAL_URL;
   if (!apiUrl) return { error: "Discovery API is not configured." };

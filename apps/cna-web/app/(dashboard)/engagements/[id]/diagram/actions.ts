@@ -1,6 +1,6 @@
 "use server";
 
-import { auth } from "@/lib/auth";
+import { authorizeEngagement, denialMessage } from "@/lib/engagement-authz";
 import { uploadEngagementFile } from "@/lib/blob";
 import { isBlobStorageAvailable, STORAGE_UNAVAILABLE_MESSAGE } from "@/lib/storage";
 import { prisma } from "@/lib/prisma";
@@ -14,20 +14,10 @@ function sanitizeFileName(fileName: string): string {
   return fileName.replace(/[^a-zA-Z0-9._-]/g, "_");
 }
 
-async function ensureMembership(engagementId: string, userId: string): Promise<boolean> {
-  const member = await prisma.engagementMember.findUnique({
-    where: { engagementId_userId: { engagementId, userId } },
-    select: { id: true },
-  });
-  return !!member;
-}
-
 export async function saveDiagramSource(
   _prev: ActionResult | null,
   formData: FormData,
 ): Promise<ActionResult> {
-  const session = await auth();
-  if (!session?.user?.id) return { error: "Not authenticated." };
 
   // Diagram files use the configured Azure or S3 backend.
   if (!isBlobStorageAvailable()) return { error: STORAGE_UNAVAILABLE_MESSAGE };
@@ -36,8 +26,8 @@ export async function saveDiagramSource(
   const file = formData.get("sourceFile") as File | null;
   if (!engagementId || !file || file.size === 0) return { error: "Diagram file is required." };
 
-  const isMember = await ensureMembership(engagementId, session.user.id);
-  if (!isMember) return { error: "Access denied." };
+  const gate = await authorizeEngagement(engagementId, "diagram:edit");
+  if (!gate.ok) return { error: denialMessage(gate) };
 
   const lower = file.name.toLowerCase();
   if (!(lower.endsWith(".drawio") || lower.endsWith(".xml"))) {
@@ -92,15 +82,13 @@ export async function saveDiagramXml(
   engagementId: string,
   xml: string,
 ): Promise<ActionResult> {
-  const session = await auth();
-  if (!session?.user?.id) return { error: "Not authenticated." };
   if (!engagementId) return { error: "Engagement is required." };
 
   // Saved diagram XML uses the configured Azure or S3 backend.
   if (!isBlobStorageAvailable()) return { error: STORAGE_UNAVAILABLE_MESSAGE };
 
-  const isMember = await ensureMembership(engagementId, session.user.id);
-  if (!isMember) return { error: "Access denied." };
+  const gate = await authorizeEngagement(engagementId, "diagram:edit");
+  if (!gate.ok) return { error: denialMessage(gate) };
 
   const trimmed = xml?.trim() ?? "";
   if (!trimmed) return { error: "Diagram is empty — nothing to save." };
@@ -165,8 +153,6 @@ export async function uploadDiagramExport(
   _prev: ActionResult | null,
   formData: FormData,
 ): Promise<ActionResult> {
-  const session = await auth();
-  if (!session?.user?.id) return { error: "Not authenticated." };
 
   // Diagram exports use the configured Azure or S3 backend.
   if (!isBlobStorageAvailable()) return { error: STORAGE_UNAVAILABLE_MESSAGE };
@@ -176,8 +162,8 @@ export async function uploadDiagramExport(
   const addToDeliverables = formData.get("addToDeliverables") === "on";
   if (!engagementId || !file || file.size === 0) return { error: "Export file is required." };
 
-  const isMember = await ensureMembership(engagementId, session.user.id);
-  if (!isMember) return { error: "Access denied." };
+  const gate = await authorizeEngagement(engagementId, "diagram:edit");
+  if (!gate.ok) return { error: denialMessage(gate) };
 
   const lower = file.name.toLowerCase();
   const allowed = [".png", ".svg", ".pdf"];
@@ -241,15 +227,13 @@ export async function uploadDiagramExport(
 export async function generateDiagramFromDiscovery(
   engagementId: string,
 ): Promise<ActionResult & { pageCount?: number }> {
-  const session = await auth();
-  if (!session?.user?.id) return { error: "Not authenticated." };
   if (!engagementId) return { error: "Engagement is required." };
 
   // Validate storage before the API call; saveDiagramXml persists the result.
   if (!isBlobStorageAvailable()) return { error: STORAGE_UNAVAILABLE_MESSAGE };
 
-  const isMember = await ensureMembership(engagementId, session.user.id);
-  if (!isMember) return { error: "Access denied." };
+  const gate = await authorizeEngagement(engagementId, "diagram:edit");
+  if (!gate.ok) return { error: denialMessage(gate) };
 
   const apiUrl = process.env.CNA_API_INTERNAL_URL;
   if (!apiUrl) return { error: "Diagram API is not configured (CNA_API_INTERNAL_URL unset)." };

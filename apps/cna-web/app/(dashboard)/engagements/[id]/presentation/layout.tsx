@@ -1,4 +1,5 @@
 import { prisma } from "@/lib/prisma";
+import { requireEngagement } from "@/lib/engagement-authz";
 import { PresentationNavBar } from "./_components/nav-bar";
 import { CreateInteractiveAssessmentButton } from "./_components/create-assessment-button";
 
@@ -9,6 +10,9 @@ interface LayoutProps {
 
 export default async function PresentationLayout({ children, params }: LayoutProps) {
   const { id } = await params;
+
+  await requireEngagement(id, "engagement:readInternal");
+
   const base = `/engagements/${id}/presentation`;
 
   // The presentation site stays gated until the assessment has finished

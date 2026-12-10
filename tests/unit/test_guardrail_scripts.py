@@ -25,7 +25,7 @@ DOC_MODEL_SCRIPT = "validate_documentation_model.py"
 MODULE_DEPS_SCRIPT = "validate_module_deps.py"
 SHAPE_CATALOG_SCRIPT = "validate_shape_catalog.py"
 
-REQUIRED_DOCUMENTS = ("README.md", "CHANGELOG.md", "REVIEW.md", "TODO.md")
+REQUIRED_DOCUMENTS = ("README.md", "CHANGELOG.md")
 
 
 def run_script(script_name: str, repo: Path) -> subprocess.CompletedProcess:
@@ -45,7 +45,7 @@ def run_script(script_name: str, repo: Path) -> subprocess.CompletedProcess:
 
 @pytest.fixture
 def fixture_repo(tmp_path: Path) -> Path:
-    """A minimal git repository with the four documents and the scripts."""
+    """A minimal git repository with the two required documents and the scripts."""
     repo = tmp_path / "fixture-repo"
     (repo / "scripts").mkdir(parents=True)
 
@@ -126,6 +126,16 @@ class TestDocumentationModel:
         result = run_script(DOC_MODEL_SCRIPT, fixture_repo)
         assert result.returncode == 1
         assert sprawl in result.stderr.replace("\\", "/")
+
+    @pytest.mark.parametrize("retired", ["TODO.md", "REVIEW.md"])
+    def test_fails_on_retired_backlog_files(self, fixture_repo: Path, retired: str) -> None:
+        """The backlog lives on the CNA Total Workboard; a tracked TODO.md or REVIEW.md is sprawl."""
+        (fixture_repo / retired).write_text("# retired\n")
+        commit_all(fixture_repo)
+
+        result = run_script(DOC_MODEL_SCRIPT, fixture_repo)
+        assert result.returncode == 1
+        assert retired in result.stderr
 
     def test_ignores_untracked_build_artifacts(self, fixture_repo: Path) -> None:
         """T-608: a normal `pytest` run wrote .pytest_cache/README.md and broke the guard."""

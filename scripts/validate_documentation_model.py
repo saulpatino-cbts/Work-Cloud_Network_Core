@@ -5,15 +5,17 @@ Hardened by T-605 – T-608. Runs in CI (repository-guardrails job) and can be
 run locally.
 
 The model (README.md → "Repository conventions"): the repository keeps exactly
-four documents — README.md, CHANGELOG.md, REVIEW.md, TODO.md — and long-form
-documentation lives in the GitHub Wiki. CLAUDE.md, the agent-instruction file
+two documents — README.md and CHANGELOG.md — and long-form documentation lives
+in the GitHub Wiki. The backlog and every human decision live on the CNA Total
+Workboard (https://github.com/users/saulpatino-cbts/projects/1); TODO.md and
+REVIEW.md are retired and a tracked copy fails this guard. CLAUDE.md, the agent-instruction file
 that states the rules an AI coding agent must not infer wrongly (the core ↔
 appliance contract above all), is allowed alongside them but not required, so
 a repository without agent instructions still conforms. Vendored agent
 configuration (.claude/, .agents/, .codex/, .kiro/) is excluded. Platform-required
 documents under .github/ are permitted.
 
-"Exactly four" is enforced in both directions: a missing required document is a
+"Exactly two" is enforced in both directions: a missing required document is a
 violation, not just an extra one (T-605).
 
 Candidates come from `git ls-files`, not a filesystem walk, because the rule is
@@ -23,7 +25,7 @@ and friends — is not the repository and must not fail the guard (T-608).
 Documents are matched on a case-folded suffix set rather than a `*.md` glob, so
 ROADMAP.MD, NOTES.markdown, and PLAN.rst cannot slip through (T-606).
 
-Exit 0: the four documents are present and nothing else is documentation.
+Exit 0: the two documents are present and nothing else is documentation.
 Exit 1: a required document is missing, or a file violates the model — blocks merge.
 """
 
@@ -36,8 +38,6 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 ALLOWED_ROOT_DOCUMENTS = {
     "README.md",
     "CHANGELOG.md",
-    "REVIEW.md",
-    "TODO.md",
 }
 
 # Agent instructions for AI coding tools. Allowed at the root, never required.
@@ -168,7 +168,7 @@ def validate() -> bool:
             print(f"  {name}", file=sys.stderr)
         print(file=sys.stderr)
         print(
-            "The repository keeps exactly four markdown documents. Restore the",
+            "The repository keeps exactly two markdown documents. Restore the",
             file=sys.stderr,
         )
         print("missing file(s) rather than deleting the model.", file=sys.stderr)
@@ -177,11 +177,12 @@ def validate() -> bool:
         if missing:
             print(file=sys.stderr)
         print(
-            "Documentation model violation — the repository keeps exactly four",
+            "Documentation model violation — the repository keeps exactly two",
             file=sys.stderr,
         )
         print(
-            "markdown documents (README.md, CHANGELOG.md, REVIEW.md, TODO.md), plus CLAUDE.md.",
+            "markdown documents (README.md, CHANGELOG.md), plus CLAUDE.md. The backlog "
+            "lives on the CNA Total Workboard.",
             file=sys.stderr,
         )
         print("Long-form documentation belongs in the GitHub Wiki.", file=sys.stderr)
@@ -190,7 +191,7 @@ def validate() -> bool:
             print(f"  {violation}", file=sys.stderr)
         print(file=sys.stderr)
         print(
-            "Move the content to one of the four documents or the Wiki",
+            "Move the content to one of the two documents, the board or the Wiki",
             file=sys.stderr,
         )
         print("(content determines destination), then delete the file.", file=sys.stderr)

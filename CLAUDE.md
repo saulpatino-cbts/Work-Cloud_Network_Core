@@ -12,8 +12,8 @@ package — and the pipeline that builds and publishes their container images
 
 It is **internal, never customer-facing**: customers consume an appliance, not this
 repository. The project's original repository, `Work-Cloud_Network_Assessment`, held this
-code until 2026-09-18; its complete history is imported here and the repository is being
-deleted (`REVIEW.md` R-014). Never open work there. Its issue and pull-request numbers survive
+code until 2026-09-18; its complete history is imported here and the repository has since
+been deleted. Never open work there. Its issue and pull-request numbers survive
 in the documents as historical references only — they name threads that no longer exist.
 
 Deployment is not this repository's job. Each cloud has its own customer-facing
@@ -38,15 +38,15 @@ the core ↔ appliance contract below, the runtime contract, the image/catalog
 schema, or anything both appliances consume **MUST notify BOTH appliances** — a
 core change reaches both clouds. Notification is not optional and not implied:
 
-1. Write a handover note to **each** appliance's `.reports/change-reports/`
-   describing the change, why it matters to that appliance, and the exact action
-   it needs (numbered steps). Whoever works an appliance does the same back
-   toward the core and the sibling.
-2. Surface the item on the shared board, **CNA Total Workboard**
-   (`https://github.com/users/saulpatino-cbts/projects/1`), and record it in the
-   cross-repo register `Work-Cloud_Network_Core/.reports/FINDINGS-REGISTER.md`.
-3. Then do the mirror itself (link the sibling PRs) or record a `TODO.md` item
-   naming the repos and the exact change.
+1. Open (or update) a GitHub issue in **each** appliance repository describing
+   the change, why it matters to that appliance, and the exact action it needs
+   (numbered steps). Whoever works an appliance does the same back toward the
+   core and the sibling.
+2. Put every such issue on the shared board, **CNA Total Workboard**
+   (`https://github.com/users/saulpatino-cbts/projects/1`), and link the sibling
+   issues to each other.
+3. Then do the mirror itself (link the sibling PRs) or leave the linked issues
+   open, naming the repos and the exact change.
 
 The direction of notification: **core → both appliances**; **one appliance →
 the sibling appliance AND the core** when the change is shared-surface. Never
@@ -54,8 +54,8 @@ land a shared change in one repo silently.
 
 > Board write note: the board is owned by the `saulpatino-cbts` *user* account.
 > The `cna-workboard-bot` GitHub App can create issues but **cannot** write a
-> user-owned Projects v2 board; board writes use the owner's own token. See
-> `.reports/FINDINGS-REGISTER.md` for the full constraint.
+> user-owned Projects v2 board; board writes use the owner's own token. The
+> backlog lives on this board; `TODO.md` and `REVIEW.md` no longer exist.
 
 ## The core ↔ appliance contract
 
@@ -132,11 +132,14 @@ or record a `TODO.md` item naming them — never leave one side implied.
 
 ## Repository conventions that agents get wrong
 
-- **Documents:** `README.md`, `CHANGELOG.md`, `REVIEW.md`, `TODO.md`, and this
-  `CLAUDE.md` are the only markdown files (plus at most one temporary
-  release-push document). `scripts/validate_documentation_model.py` enforces
-  this in CI. Long-form docs go to the GitHub Wiki. Content determines
-  destination, not filename.
+- **Documents:** `README.md`, `CHANGELOG.md` and this `CLAUDE.md` are the only
+  markdown files (plus at most one temporary release-push document).
+  `scripts/validate_documentation_model.py` enforces this in CI. Long-form docs
+  go to the GitHub Wiki. Content determines destination, not filename. The
+  backlog and every human decision live on the CNA Total Workboard, not in
+  files; a bare `T-###` / `R-###` in a code comment or the CHANGELOG is an id
+  from this repository's retired `TODO.md` / `REVIEW.md`, and the matching board
+  issue title starts with `CORE T-###` / `CORE R-###`.
 - **Never hardcode a value at a call site.** Declare it (`DiscoveryOptions`
   field, module-level constant, setting) and resolve at runtime.
 - **Python dependencies are locked.** `uv.lock` is the resolution every Python
@@ -169,10 +172,9 @@ or record a `TODO.md` item naming them — never leave one side implied.
   line, never in a `workflow_dispatch` input, never committed.
 - **Vendored agent configuration** under `.claude/`, `.agents/`, `.codex/`, `.kiro/` is
   not project source and must never contain project-specific facts.
-- Start with `TODO.md` when picking up work; check `REVIEW.md` when blocked on a
-  human decision.
-- **Working a backlog item** follows `.claude/orchestration/workflows.md` → W12
-  (trigger skill `work-backlog-item`): spec → a specialist implements → a
+- Start with the CNA Total Workboard when picking up work; an item whose
+  **Waiting on** is `Human decision` needs a human before work starts.
+- **Working a backlog item** (a board issue): spec → a specialist implements → a
   *different* agent verifies adversarially → findings folded → checks → docs →
   draft PR; humans merge. Definition of done in this repository, on the final
   tree — the gates `300-test-codebase` runs: `ruff check .` and

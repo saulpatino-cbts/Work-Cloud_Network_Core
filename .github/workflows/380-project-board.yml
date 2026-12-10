@@ -1,0 +1,73 @@
+name: "380 · Project Board"
+# Adds every newly opened issue and pull request in this repository to the one
+# GitHub Project (v2) shared with both appliances, so core work lands where it
+# is planned instead of only in this repository's issue list.
+#
+# 380 is the board number in all three repositories: numbers are stable across
+# the core and both appliances, and this is the core's copy of the same
+# workflow. It owns no deploy stage and gates nothing.
+#
+# Inert until the repository owner resolves core issue #162: a user-owned
+# Project is not reachable with a GitHub App installation token, so this needs
+# either a fine-grained PAT with `project` scope or the repositories under an
+# organization. Whichever is chosen ends up as the PROJECT_BOARD_TOKEN secret;
+# the board itself is the PROJECT_BOARD_URL variable. While either is missing
+# the job is skipped or exits with a notice — it never fails an issue or a
+# pull request over a missing board.
+#
+# The same holds once the token exists but still cannot reach the board, which
+# is the state both appliances are actually in: an App installation token fails
+# `gh project item-add` with "unknown owner type". That is the open gap above,
+# not a fault in the item being added, so the add is reported as a warning and
+# the run succeeds. A malformed PROJECT_BOARD_URL is different — the owner set
+# that variable wrong — and still fails the run.
+#
+# Deliberately `gh project item-add`, not a third-party action: nothing to
+# SHA-pin, and the token is the only moving part. Adding an item that is
+# already on the board is a no-op.
+
+on:
+  issues:
+    types: [opened, reopened]
+  pull_request:
+    types: [opened, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: project-board-${{ github.event.issue.number || github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  add-to-board:
+    if: vars.PROJECT_BOARD_URL != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      PROJECT_BOARD_URL: ${{ vars.PROJECT_BOARD_URL }}
+      GH_TOKEN: ${{ secrets.PROJECT_BOARD_TOKEN }}
+      ITEM_URL: ${{ github.event.issue.html_url || github.event.pull_request.html_url }}
+    steps:
+      - name: Add the item to the shared project board
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::notice::PROJECT_BOARD_TOKEN is not set (CNA Total Workboard, issue CORE R-012 is open); not adding $ITEM_URL to the board."
+            exit 0
+          fi
+          # https://github.com/users/<owner>/projects/<n>  or  https://github.com/orgs/<org>/projects/<n>
+          if [[ ! "$PROJECT_BOARD_URL" =~ ^https://github\.com/(users|orgs)/([^/]+)/projects/([0-9]+)/?$ ]]; then
+            echo "::error::PROJECT_BOARD_URL must look like https://github.com/users/<owner>/projects/<n> or https://github.com/orgs/<org>/projects/<n>; got '$PROJECT_BOARD_URL'."
+            exit 1
+          fi
+          OWNER="${BASH_REMATCH[2]}"
+          NUMBER="${BASH_REMATCH[3]}"
+          # Bookkeeping, never a gate: failing to file an item on the board must
+          # not fail the issue or pull request that triggered this. The warning
+          # keeps the gap visible on the run and in the checks list instead of
+          # turning every new issue red.
+          if ADDED=$(gh project item-add "$NUMBER" --owner "$OWNER" --url "$ITEM_URL" --format json --jq '"Added " + .content.url + " as item " + .id' 2>&1); then
+            echo "$ADDED"
+          else
+            echo "::warning::Could not add $ITEM_URL to the shared project board, so it is not tracked there; see core issue #162. gh said: ${ADDED//$'\n'/ }"
+          fi

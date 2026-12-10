@@ -2,6 +2,17 @@
 
 import { useState, useRef, useEffect } from "react";
 
+import {
+  AZURE_BGP_CUSTOM_ROLE_NAME,
+  AZURE_DISCOVERY_BROAD_ALTERNATIVE_ROLE,
+  AZURE_DISCOVERY_BROAD_ALTERNATIVE_WARNING,
+  AZURE_DISCOVERY_OPTIONAL_BGP_ACTIONS,
+  AZURE_DISCOVERY_REQUIRED_ROLE,
+  AZURE_SUBSCRIPTION_ID_PLACEHOLDER,
+  buildBgpCustomRoleDefinition,
+  describeMissingWithoutBgpActions,
+} from "@/lib/azure-discovery-permissions";
+
 export function SpHelpModal() {
   const [open, setOpen] = useState(false);
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -90,8 +101,8 @@ export function SpHelpModal() {
                   topology, NSG rules, VNets, and firewall configurations. A
                   Service Principal acts like a dedicated &quot;robot user&quot; — it only
                   gets the permissions you explicitly grant (minimum:{" "}
-                  <strong>Network Contributor</strong> on each subscription).
-                  No personal account credentials are ever stored.
+                  <strong>{AZURE_DISCOVERY_REQUIRED_ROLE}</strong> on each subscription,
+                  a read-only role). No personal account credentials are ever stored.
                 </p>
               </div>
 
@@ -173,7 +184,10 @@ export function SpHelpModal() {
               </Step>
 
               {/* Step 4 */}
-              <Step number={4} title="Grant Network Contributor access to your subscriptions">
+              <Step
+                number={4}
+                title={`Grant ${AZURE_DISCOVERY_REQUIRED_ROLE} access to your subscriptions`}
+              >
                 <p className="mb-2 text-gray-600 dark:text-navy-300">
                   Repeat for each subscription you want CNA to discover:
                 </p>
@@ -194,7 +208,7 @@ export function SpHelpModal() {
                   </li>
                   <li>
                     <strong>Role:</strong> search for and select{" "}
-                    <Code>Network Contributor</Code>
+                    <Code>{AZURE_DISCOVERY_REQUIRED_ROLE}</Code>
                   </li>
                   <li>
                     <strong>Members:</strong> click &quot;+ Select members&quot; and
@@ -206,40 +220,15 @@ export function SpHelpModal() {
                   </li>
                 </ol>
                 <p className="mt-2 text-xs text-gray-500 dark:text-navy-400">
-                  Tip: if you have hundreds of subscriptions, assign Network Contributor at
-                  the Management Group level and it propagates to all child
-                  subscriptions automatically.
+                  Tip: if you have hundreds of subscriptions, assign{" "}
+                  {AZURE_DISCOVERY_REQUIRED_ROLE} at the Management Group level and it
+                  propagates to all child subscriptions automatically.
                 </p>
               </Step>
 
-              {/* Minimum permissions callout */}
-              <div className="rounded-lg border border-amber-100 dark:border-amber-900/40 bg-amber-50 dark:bg-amber-900/20 px-4 py-3 text-xs">
-                <p className="mb-1.5 font-semibold text-amber-800 dark:text-amber-300">
-                  Why Network Contributor and not Reader?
-                </p>
-                <p className="text-amber-700 dark:text-amber-300 mb-2">
-                  Some Azure network APIs (e.g. Virtual Network Gateways) require
-                  Network Contributor to enumerate resources across resource groups.
-                  CNA only reads — it never creates, modifies, or deletes anything.
-                </p>
-                <p className="font-semibold text-gray-700 dark:text-navy-200 mb-1">Key permissions granted by Network Contributor:</p>
-                <ul className="space-y-0.5 text-gray-500 dark:text-navy-400">
-                  {[
-                    "Microsoft.Network/virtualNetworks/read",
-                    "Microsoft.Network/networkSecurityGroups/read",
-                    "Microsoft.Network/azureFirewalls/read",
-                    "Microsoft.Network/virtualNetworkGateways/read",
-                    "Microsoft.Network/virtualNetworkGateways/list",
-                    "Microsoft.Network/loadBalancers/read",
-                    "Microsoft.Network/privateDnsZones/read",
-                    "Microsoft.Resources/subscriptions/resourceGroups/read",
-                  ].map((p) => (
-                    <li key={p}>
-                      <Code>{p}</Code>
-                    </li>
-                  ))}
-                </ul>
-              </div>
+              {/* Minimum permissions callout. Keyed on `open` so transient copy
+                  state does not survive a close/reopen of the dialog. */}
+              <PermissionsCallout key={open ? "open" : "closed"} />
 
               {/* Microsoft docs link */}
               <p className="text-xs text-gray-500 dark:text-navy-400">
@@ -267,6 +256,106 @@ export function SpHelpModal() {
   }
 
 // ── Small helpers ─────────────────────────────────────────────────────────────
+
+/**
+ * What the required role does and does not cover, and the two ways to add the
+ * optional extras. Every role name and action string comes from
+ * `lib/azure-discovery-permissions`, never from text typed here.
+ */
+function PermissionsCallout() {
+  const roleJson = buildBgpCustomRoleDefinition();
+  const [copied, setCopied] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (copyTimer.current !== null) clearTimeout(copyTimer.current);
+    },
+    [],
+  );
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(roleJson);
+      setCopied(true);
+      setCopyFailed(false);
+      if (copyTimer.current !== null) clearTimeout(copyTimer.current);
+      copyTimer.current = setTimeout(() => setCopied(false), 2000);
+    } catch {
+      setCopied(false);
+      setCopyFailed(true);
+    }
+  };
+
+  return (
+    <div className="rounded-lg border border-amber-100 dark:border-amber-900/40 bg-amber-50 dark:bg-amber-900/20 px-4 py-3 text-xs">
+      <p className="mb-1.5 font-semibold text-amber-800 dark:text-amber-300">
+        Why {AZURE_DISCOVERY_REQUIRED_ROLE} is enough
+      </p>
+      <p className="mb-2 text-amber-700 dark:text-amber-300">
+        CNA only reads — it never creates, modifies, or deletes anything. The{" "}
+        {AZURE_DISCOVERY_REQUIRED_ROLE} role grants <Code>*/read</Code> across its scope,
+        which covers every call discovery makes: VNets and subnets, NSG rules, route
+        tables, firewalls, virtual network gateways, load balancers, private DNS,
+        peerings, and month-to-date network cost.
+      </p>
+
+      <p className="mb-1 font-semibold text-gray-700 dark:text-navy-200">
+        Three optional extras
+      </p>
+      <p className="mb-2 text-gray-600 dark:text-navy-300">
+        BGP lookups on virtual network gateways are POST operations, which{" "}
+        <Code>*/read</Code> does not match. Discovery still completes without them — only{" "}
+        {describeMissingWithoutBgpActions()} are left empty. To collect them, create a
+        small custom role named <Code>{AZURE_BGP_CUSTOM_ROLE_NAME}</Code> with exactly
+        these actions:
+      </p>
+      <ul className="mb-2 space-y-0.5 text-gray-500 dark:text-navy-400">
+        {AZURE_DISCOVERY_OPTIONAL_BGP_ACTIONS.map((a) => (
+          <li key={a.action}>
+            <Code>{a.action}</Code>
+          </li>
+        ))}
+      </ul>
+
+      <div className="mb-1 flex items-center gap-2">
+        <button
+          type="button"
+          onClick={handleCopy}
+          className="rounded border border-gray-300 dark:border-navy-600 bg-white dark:bg-navy-800 px-2 py-1 text-[11px] font-medium text-gray-700 dark:text-navy-200 hover:bg-gray-100 dark:hover:bg-navy-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500"
+        >
+          Copy role definition JSON
+        </button>
+        <span aria-live="polite" className="text-[11px] text-gray-500 dark:text-navy-400">
+          {copied ? "Copied" : copyFailed ? "Copy failed — select the text below" : ""}
+        </span>
+      </div>
+      <pre
+        tabIndex={0}
+        aria-label={`${AZURE_BGP_CUSTOM_ROLE_NAME} custom role definition, JSON`}
+        className="mb-2 max-h-48 overflow-auto rounded bg-gray-100 dark:bg-navy-800 p-2 font-mono text-[11px] text-gray-700 dark:text-navy-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500"
+      >
+        {roleJson}
+      </pre>
+      <p className="mb-3 text-gray-600 dark:text-navy-300">
+        Replace <Code>{AZURE_SUBSCRIPTION_ID_PLACEHOLDER}</Code> with each subscription
+        GUID, save as <Code>bgp-role.json</Code>, then run{" "}
+        <Code>az role definition create --role-definition bgp-role.json</Code> and assign
+        the role to the app registration alongside {AZURE_DISCOVERY_REQUIRED_ROLE}.
+      </p>
+
+      <p className="text-gray-600 dark:text-navy-300">
+        If your organization prefers a built-in role,{" "}
+        <strong>{AZURE_DISCOVERY_BROAD_ALTERNATIVE_ROLE}</strong> also includes these three
+        actions — but it {AZURE_DISCOVERY_BROAD_ALTERNATIVE_WARNING}, far more than
+        discovery uses. {AZURE_DISCOVERY_REQUIRED_ROLE} on its own, or{" "}
+        {AZURE_DISCOVERY_REQUIRED_ROLE} plus the custom role above, is the recommended
+        path.
+      </p>
+    </div>
+  );
+}
 
 function Step({
   number,

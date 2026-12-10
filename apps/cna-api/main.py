@@ -49,6 +49,9 @@ from cna.modules.network.discovery.azure_discovery import (
     AzureDiscovery,
     AzureDiscoveryOptions,
 )
+from cna.modules.network.discovery.azure_permissions import (
+    discovery_blocked_recommendation,
+)
 
 
 def _configure_structured_logging() -> None:
@@ -1351,10 +1354,7 @@ def _topology_to_findings(sub_topo: dict) -> list[dict]:
                     f"Reason: {sub_topo.get('block_reason', 'insufficient permissions')}. "
                     "Network topology is unknown for this subscription."
                 ),
-                "recommendation": (
-                    "Assign the Reader role at the subscription scope. If NSG / route table details "
-                    "are required, also assign Network Contributor."
-                ),
+                "recommendation": discovery_blocked_recommendation(),
             }
         ]
     vnets = sub_topo.get("vnets", [])

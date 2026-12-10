@@ -36,6 +36,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Obsidian knowledge vault as a deliverable format** (`BUILD-02` phase 1; spec at `.kiro/specs/obsidian-second-brain/`). A new `ObsidianVaultRenderer` (`cna/report_engine/obsidian_vault.py`) turns a reviewed `FindingsReport` into an Obsidian vault — a folder of linked Markdown notes (one per finding, affected resource, recommendation and framework, plus a README entry note) that opens as a navigable knowledge graph and also reads as plain Markdown in any editor. Finding notes carry YAML front-matter (severity, cloud, domain, framework) and keep observed facts separate from recommendations (DD-002); cost figures keep their `[VERIFY]` marker; no secret is ever written. It is a new renderer in the existing pipeline — opt-in via `RenderOptions.render_obsidian` (default off), gated by the same `DD-009` review gate as every other format, recorded in the `DeliverableManifest` as `format="obsidian"`, and shipped as a `<engagement_id>_vault_<ts>.zip` the delivery portal uploads (`.zip` added to the portal's content-type map). The vault absorbs the former Phase E knowledge-transfer package: its README is the how-to-read guide and its `Frameworks/` notes are the framework links per finding (the `knowledge_transfer.py` stub now points at the renderer). 14 unit tests cover structure, front-matter, the observed/recommended split, the cost marker, a wiki-link audit, the zip, the pipeline manifest record, the review-gate block and write-isolation. The AI second-brain half of `BUILD-02` (retrieval from a per-customer vault) is designed but gated on a privacy review and not built. Core-only; no appliance change.
 
 ### Security
+- **Azure discovery guidance no longer tells clients to grant a write role** (`CORE ARCH-01`, core #191).
+  The in-app Service Principal help asked for **Network Contributor** on every subscription — `Microsoft.Network/*`
+  with no NotActions, i.e. full write **and delete** on every network resource — and justified it with two claims
+  that are false: that virtual network gateways "require Network Contributor to enumerate" (they are listed with
+  `net.virtual_network_gateways.list(rg_name)`, a plain read) and that NSG / route-table detail needs it (both are
+  `.../read`, inside Reader's `*/read`). The API's blocked-subscription recommendation carried the second claim.
+  Discovery only reads: **Reader** is now the documented minimum everywhere, including the month-to-date cost
+  query (`Microsoft.CostManagement/query/read`, a read action — the "Billing Reader" and "Cost Management Reader"
+  hints were both wrong at subscription scope). The only operations Reader cannot cover are three optional
+  virtual-network-gateway BGP POST actions (`getBgpPeerStatus`, `getLearnedRoutes`, `getAdvertisedRoutes`), each
+  already wrapped in its own `try` block; without them discovery still completes and only BGP peer status and
+  learned/advertised routes are left empty. The help modal now offers a copyable least-privilege custom role
+  ("CNA Gateway BGP Reader") for those three, and names Network Contributor only as a built-in alternative with
+  its write-and-delete cost stated. Every role name and action string in user-facing guidance now resolves at
+  runtime from one source per language — `apps/cna-web/lib/azure-discovery-permissions.ts` and
+  `cna/modules/network/discovery/azure_permissions.py` (`cna/modules/network/module.yaml` remains a separate
+  module manifest, not guidance). The two are pinned by a shared vector table in
+  `azure-discovery-permissions.test.ts` and `tests/unit/test_azure_permissions.py`, each of which also reads the
+  *other* language's source so a rename on either side fails a suite; the Python suite additionally asserts via
+  `inspect.getsource` that the three action strings still match the SDK calls the engine makes. Guidance and wording only: no discovery
+  behaviour, SDK call or deployed permission changed. Evidence: Microsoft Learn RBAC built-in roles, role-definition
+  grammar and networking permissions references, checked 2026-12-10. Core-only; no appliance change.
+
 - **Prepared: base-image CVEs from the 2026-11-12 `390` scan addressed at build time** (`TODO.md` → T-727).
   `cli` and `api`: CVE-2026-119170 in Python 3.14.10 (fixed in 3.14.11, which has no image) by the move to Python
   3.15.2 [VERIFY: no `390` run has scanned a 3.15.2 image yet, so that 3.15.2 is not affected is unconfirmed];

@@ -2,6 +2,8 @@
 // The full raw text remains in the database record / server logs; this helper is
 // the single web-side boundary that guarantees client surfaces never render an
 // unbounded, multi-line raw exception dump (Requirement 2.3, app-typescript area).
+import { AZURE_DISCOVERY_REQUIRED_ROLE } from "./azure-discovery-permissions";
+
 const MAX_LEN = 220;
 
 export function summarizeErrorText(reason: string): string {
@@ -14,7 +16,7 @@ export function summarizeErrorText(reason: string): string {
     /* not JSON — use as-is */
   }
   if (/AuthorizationFailed|does not have authorization/i.test(text)) {
-    return "Access denied by Azure — grant the service principal Reader on this subscription, then re-run discovery.";
+    return `Access denied by Azure — grant the service principal ${AZURE_DISCOVERY_REQUIRED_ROLE} on this subscription, then re-run discovery.`;
   }
   const firstLine = text.split("\n")[0].trim();
   return firstLine.length > MAX_LEN ? `${firstLine.slice(0, MAX_LEN)}…` : firstLine;

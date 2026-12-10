@@ -18,22 +18,22 @@ managed edge, backed by PostgreSQL and authenticated via Microsoft Entra ID.
 
 ## Documentation map
 
-This repository keeps exactly four required documents plus `CLAUDE.md`, and at most one
-*optional* temporary working document during a release push. Everything else lives in the
-[GitHub Wiki](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/wiki).
+This repository keeps exactly two required documents plus `CLAUDE.md`, and at most one
+*optional* temporary working document during a release push. The backlog and every human decision
+live on the [CNA Total Workboard](https://github.com/users/saulpatino-cbts/projects/1). Everything
+else lives in the [GitHub Wiki](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/wiki).
 
 | Document | Contains |
 |---|---|
 | `README.md` (this file) | Repository purpose, quick start, configuration, navigation |
 | [`CHANGELOG.md`](CHANGELOG.md) | Completed work, by release |
-| [`REVIEW.md`](REVIEW.md) | Blockers that require a human decision, approval, or access grant |
-| [`TODO.md`](TODO.md) | The engineering work queue — every actionable item, phased |
+| [CNA Total Workboard](https://github.com/users/saulpatino-cbts/projects/1) | The backlog and the human decisions (blockers, approvals, access grants) for the core and both appliance repositories |
 | [`CLAUDE.md`](CLAUDE.md) | Rules for AI coding agents: what this repository is (the core), the contract with the two appliance repositories, and the conventions agents get wrong |
-| [`CNA-0.90-updates.md`](CNA-0.90-updates.md) | *Optional, temporary* — the one working-document exception to the four required docs: the 0.9.0 pre-demo review, cleanup record, polish plan, and the 2026-08-28 dev rebuild/deployment record (§5); retired when 0.9.0 ships |
+| [`CNA-0.90-updates.md`](CNA-0.90-updates.md) | *Optional, temporary* — the one working-document exception to the two required docs: the 0.9.0 pre-demo review, cleanup record, polish plan, and the 2026-08-28 dev rebuild/deployment record (§5); retired when 0.9.0 ships |
 | [GitHub Wiki](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/wiki) | Architecture, ADRs, runbooks, workflow reference, security posture, operating notes (deployment guides live with the appliances) |
 
-If you are picking up work on this repository, start with `TODO.md`. If you are waiting on
-someone, check `REVIEW.md`.
+If you are picking up work on this repository, start with the board. Items whose **Waiting on**
+is `Human decision` are the ones waiting on someone.
 
 ---
 
@@ -82,9 +82,9 @@ appliance also polls the manifest. An appliance auto-deploys new images to `dev`
 approval gate. The full contract is in [`CLAUDE.md`](CLAUDE.md).
 
 The project started as a single repository, `Work-Cloud_Network_Assessment`, which held the core
-until 2026-09-18. Its full history is imported here (`TODO.md` → T-509), so commit references in
-`CHANGELOG.md` still resolve; the original repository is retired and being deleted (`REVIEW.md`
-→ R-014), so its issue and pull-request numbers in the documents are historical references only.
+until 2026-09-18. Its full history is imported here, so commit references in
+`CHANGELOG.md` still resolve; the original repository has since been deleted, so its issue and
+pull-request numbers in the documents are historical references only.
 New work, issues and pull requests belong here.
 
 Every deploy is run from the appliance's **Run workflow** dialog, where `ai_mode` selects the AI
@@ -132,7 +132,7 @@ committed in `uv.lock` with hash checking. After changing a dependency in `pypro
 This repository is the internal image source, **not** the customer installer. Do not deploy the
 core repository or run Terraform from it. Install from exactly one customer-facing appliance:
 choose Azure or AWS, then follow that appliance repository's **README → Operating the appliance**
-and its `REVIEW.md` / `TODO.md` prerequisites:
+and its open prerequisites on the [CNA Total Workboard](https://github.com/users/saulpatino-cbts/projects/1):
 [Azure appliance](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance) ·
 [AWS appliance](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance).
 
@@ -159,9 +159,10 @@ Use this sequence before a client deployment:
    uses the appliance cloud's managed identity. BYO-AI keys are entered only in the application's
    authorized AI Engine administration UI; do not inject provider keys through environment
    variables, Terraform, or workflow inputs. **BYO-AI remains subject to the open security and
-   product-owner decisions in `REVIEW.md` R-011 and R-021.** The current single-key encryption
-   configuration cannot be rotated without coordinated keyring/re-encryption work (`TODO.md`
-   T-707); preserve the configured key and an approved recovery procedure.
+   product-owner decisions in board issue [CORE R-011](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/179).**
+   The current single-key encryption configuration cannot be rotated without coordinated
+   keyring/re-encryption work (board issue [CORE T-707](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/165));
+   preserve the configured key and an approved recovery procedure.
 5. Run the appliance's documented bootstrap and deployment workflow for its non-production
    environment first. Review its health checks and deployment evidence, then use its production
    approval gate and change/rollback procedure. The appliance is the authority for exact commands,
@@ -233,8 +234,11 @@ Deployment does not happen from this repository. Each appliance repository owns 
 Terraform, bootstrap, deploy, drift and teardown workflows and documents the procedure in its
 `README.md` → *Operating the appliance*: [Azure](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance) · [AWS](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance). This repository
 only publishes the images they deploy (`200-build-images.yml`). Deployment blockers live in the
-appliances' `REVIEW.md` files; the AWS appliance's deploy stays fail-fast until its account,
-state backend and OIDC role exist (its R-001 – R-003).
+appliances' board issues; the AWS appliance's deploy stays fail-fast until its account,
+state backend and OIDC role exist (board issues AWS R-001 – R-003:
+[#54](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/54),
+[#55](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/55),
+[#56](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/56)).
 
 ---
 
@@ -253,7 +257,7 @@ Configuration comes from three places, in this order of authority:
 
 `.env.example` at the repository root documents the runtime environment contract and which
 side (appliance Terraform or local `.env`) supplies each listed value. Inventory drift remains
-tracked by `TODO.md` T-711; do not assume these templates enumerate every runtime variable.
+tracked by board issue [CORE T-711](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/167); do not assume these templates enumerate every runtime variable.
 `apps/cna-web/.env.example` documents web-specific values. The Wiki's **Secrets
 Reference** explains each value in full.
 
@@ -288,9 +292,12 @@ storage policy, deployment, or live-cloud verification is performed by this loca
 
 ## Repository conventions
 
-- **Four documents plus `CLAUDE.md`, one wiki.** `README.md`, `CHANGELOG.md`, `REVIEW.md`,
-  `TODO.md`, and `CLAUDE.md` (agent instructions) are the only markdown files in the repository.
-  Long-form documentation goes to the Wiki. Content determines destination, not filename.
+- **Two documents plus `CLAUDE.md`, one wiki, one board.** `README.md`, `CHANGELOG.md` and
+  `CLAUDE.md` (agent instructions) are the only markdown files in the repository. Long-form
+  documentation goes to the Wiki, and the backlog to the CNA Total Workboard. Content determines
+  destination, not filename. A bare `T-###` / `R-###` in a code comment or the changelog is an id
+  from the retired `TODO.md` / `REVIEW.md`; the matching board issue title starts with
+  `CORE T-###` / `CORE R-###`.
 - **The appliance contract is mirrored, never implied.** Any change to the image tag scheme, the
   build manifest, the `cna-image-published` dispatch, or the runtime environment contract
   (`CNA_AI_MODE`, `CNA_APPLIANCE_CLOUD`, …) is made in both appliance repositories in the same

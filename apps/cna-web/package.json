@@ -22,6 +22,7 @@
       "picomatch": "^4.0.4"
     },
     "sharp": "^0.35.5",
+    "effect": "3.22.6",
     "postcss": "$postcss",
     "nanoid": "^3.3.18",
     "brace-expansion@^1.1.7": "1.1.21",

@@ -207,6 +207,51 @@ jobs:
           registry: docker.io
           username: ${{ vars.DOCKERHUB_NAMESPACE }}
 
+      # TODO.md T-716. Until now only the web image was ever started here: the
+      # CLI image is smoke-tested in 300 (`cna --help`), but nothing proved the
+      # API image's uvicorn process comes up — a bad dependency set or a stripped
+      # module reached main and was found by a deploy. Runs before signing, as
+      # the web smoke test does, so an image that cannot start is never signed
+      # or tagged. The container needs no database: /health answers from the
+      # process itself.
+      - name: Smoke test — API /health answers
+        if: matrix.key == 'api'
+        env:
+          API_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          # By digest, for the reason the web smoke test gives: it is the only
+          # reference this build has, and a tag could resolve to a stale image.
+          docker run -d --name cna-api-smoke \
+            -p 127.0.0.1:8080:8080 \
+            "docker.io/${DOCKERHUB_NAMESPACE}/cna@${API_DIGEST}"
+          status=000
+          # Break only on a status the API itself served. Anything else — `000`
+          # from a refused connection, an empty write-out from a curl that died
+          # early, a 502 — is "not up yet" and must keep waiting, or a transient
+          # hiccup during warm-up would fail the step and withhold the whole
+          # image set from both appliances.
+          for _ in $(seq 1 45); do
+            status=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8080/health || true)
+            case "$status" in
+              200|503) break ;;
+            esac
+            sleep 2
+          done
+          echo "--- container status ---"
+          docker ps -a --filter name=cna-api-smoke --format "table {{.Status}}\t{{.Ports}}"
+          echo "--- container logs ---"
+          docker logs cna-api-smoke || true
+          echo "--- end logs ---"
+          docker rm -f cna-api-smoke
+          # 200 = healthy, 503 = up but a dependency it reports on is absent
+          # (expected with no database); anything else means it never served.
+          if [ "$status" != "200" ] && [ "$status" != "503" ]; then
+            echo "::error::API smoke test got status '${status}' — the container did not serve /health."
+            exit 1
+          fi
+          echo "API smoke test passed (status=${status})"
+
       # Sign by digest: the signature is what the appliances verify before a
       # deploy (scripts/ci/sign_image.sh).
       - name: Sign and attest ${{ matrix.name }} image
@@ -411,6 +456,78 @@ jobs:
             exit 1
           fi
           echo "Smoke test passed (status=$STATUS)"
+
+      # TODO.md T-716. The migrator image was published without ever being
+      # started: its Prisma CLI tree was first exercised by workflow 210 against
+      # a customer appliance's database. Since T-716 that tree is the pruned
+      # `npm ci --omit=dev` tree from the Dockerfile's prod-deps stage, so a
+      # package that only the dev set used to hoist would break `migrate deploy`
+      # at deploy time and nowhere else.
+      #
+      # No database here (300's `migrations` job applies the migrations against a
+      # real PostgreSQL 16 on every pull request). The entrypoint reaching
+      # "P1001: Can't reach database server" has already resolved the CLI, parsed
+      # prisma/schema.prisma and started the schema engine, which is what this
+      # image's dependency tree has to get right. Runs before signing, so an
+      # unusable migrator is never signed or tagged.
+      - name: Smoke test — migrator entrypoint reaches the database connection
+        env:
+          MIGRATOR_DIGEST: ${{ steps.build_migrator.outputs.digest }}
+        run: |
+          set -euo pipefail
+          image="docker.io/${DOCKERHUB_NAMESPACE}/cna@${MIGRATOR_DIGEST}"
+          echo "--- Prisma CLI resolves from the production tree ---"
+          docker run --rm --entrypoint node "$image" node_modules/.bin/prisma --version
+
+          echo "--- the generated Prisma client loads from the merged tree ---"
+          # The entrypoint's second command, `node prisma/seed-local-admin.js`,
+          # requires @prisma/client — and this tree is assembled from two stages
+          # (prod-deps' node_modules plus the builder's .prisma). Constructing a
+          # PrismaClient is the cheapest proof that the join worked; the P1001
+          # check below never reaches that line, because migrate.sh runs under
+          # `set -eu`.
+          docker run --rm --entrypoint node "$image" \
+            -e "const c = require('@prisma/client'); new c.PrismaClient(); console.log('generated Prisma client loads:', c.Prisma.prismaVersion.client);"
+
+          echo "--- the dev set is not shipped ---"
+          for package in eslint typescript vite vitest; do
+            if docker run --rm --entrypoint sh "$image" -c "[ -d node_modules/${package} ]"; then
+              echo "::error::development dependency '${package}' is present in the migrator image."
+              exit 1
+            fi
+            echo "OK: ${package} absent"
+          done
+
+          echo "--- no minimatch / brace-expansion copies at all ---"
+          # The packages 390-scan-images kept reporting against this image. They
+          # reached it only through the dev set, so the production tree holds
+          # none. If a production dependency ever introduces one legitimately,
+          # change this expectation deliberately rather than deleting the check.
+          found=$(docker run --rm --entrypoint sh "$image" \
+            -c 'find node_modules -type d \( -name minimatch -o -name brace-expansion \) | sort')
+          if [ -n "$found" ]; then
+            echo "$found"
+            echo "::error::the migrator image ships minimatch / brace-expansion copies."
+            exit 1
+          fi
+          echo "OK: none present"
+
+          echo "--- the entrypoint runs and reaches the connection attempt ---"
+          # 127.0.0.1 inside the container has no PostgreSQL: the only correct
+          # outcome is a connection error from `migrate deploy` itself.
+          output=$(docker run --rm \
+            -e DATABASE_URL="postgresql://smoke@127.0.0.1:5432/none?sslmode=disable" \
+            "$image" 2>&1) && {
+              echo "$output"
+              echo "::error::migrator exited 0 with no database reachable — it did not run migrate deploy."
+              exit 1
+            }
+          echo "$output"
+          if ! grep -q "P1001" <<<"$output"; then
+            echo "::error::migrator failed before attempting a database connection (no P1001)."
+            exit 1
+          fi
+          echo "Migrator smoke test passed"
 
       # Web has passed its smoke test; sign both digests by digest
       # (scripts/ci/sign_image.sh) — same step as the CLI/API job.

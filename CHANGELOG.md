@@ -10,6 +10,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Migration and image smoke tests in CI** (`TODO.md` → T-716, board `CORE T-716`).
+  `300-test-codebase.yml` gains a `migrations` job: a digest-pinned PostgreSQL 16 service
+  (the major version both appliances provision), against which `prisma/migrate.sh` — the
+  migrator image's own entrypoint — applies all 16 migrations to an empty database, is run a
+  second time to prove it is a no-op, and is followed by `prisma migrate status`. Until now
+  `prisma migrate deploy` ran for the first time against a customer appliance's database from
+  workflow `210`. A non-gating step reports drift between `prisma/migrations` and
+  `prisma/schema.prisma`; the repository already carries drift at this commit (`CloudCredential`
+  array-column defaults, a `Finding` index), so clearing it and making the step a gate is
+  follow-up work. The **v0.8 snapshot** half of the issue is **not done**: this repository holds
+  no such dump, and a fabricated one would test a fiction.
+  `300` also now runs the real headless draw.io export chain inside the built API image
+  (`scripts/ci/drawio_export_smoke.py`, a pytest-free driver for the two assertions in
+  `TestRealDrawioExport`, which skips everywhere the CLI is absent and so had never run), and
+  checks that the migrator image's Prisma CLI resolves and that no dev dependency shipped.
+  `200-build-images.yml` now starts the **API** image (`/health` answers) and the **migrator**
+  image (CLI version, no dev dependencies, entrypoint reaching `P1001`) before either is signed
+  or tagged; previously only the web image was ever started. The `210` rollback half of the issue
+  belongs to the appliance repositories — the core owns no `210` — and is left for an appliance
+  issue.
 - **Prepared optional Docker Scout review:** `390-scout-review.yml` is a separate
   main-only manual workflow over the five immutable catalog digests, pinned to
   Scout action v1.29.0. It requires approved `SCOUT_DOCKERHUB_USER` /
@@ -36,6 +56,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Obsidian knowledge vault as a deliverable format** (`BUILD-02` phase 1; spec at `.kiro/specs/obsidian-second-brain/`). A new `ObsidianVaultRenderer` (`cna/report_engine/obsidian_vault.py`) turns a reviewed `FindingsReport` into an Obsidian vault — a folder of linked Markdown notes (one per finding, affected resource, recommendation and framework, plus a README entry note) that opens as a navigable knowledge graph and also reads as plain Markdown in any editor. Finding notes carry YAML front-matter (severity, cloud, domain, framework) and keep observed facts separate from recommendations (DD-002); cost figures keep their `[VERIFY]` marker; no secret is ever written. It is a new renderer in the existing pipeline — opt-in via `RenderOptions.render_obsidian` (default off), gated by the same `DD-009` review gate as every other format, recorded in the `DeliverableManifest` as `format="obsidian"`, and shipped as a `<engagement_id>_vault_<ts>.zip` the delivery portal uploads (`.zip` added to the portal's content-type map). The vault absorbs the former Phase E knowledge-transfer package: its README is the how-to-read guide and its `Frameworks/` notes are the framework links per finding (the `knowledge_transfer.py` stub now points at the renderer). 14 unit tests cover structure, front-matter, the observed/recommended split, the cost marker, a wiki-link audit, the zip, the pipeline manifest record, the review-gate block and write-isolation. The AI second-brain half of `BUILD-02` (retrieval from a per-customer vault) is designed but gated on a privacy review and not built. Core-only; no appliance change.
 
 ### Security
+- **The migrator image ships production dependencies only** (`TODO.md` → T-716, board `CORE T-716`).
+  The stage copied the builder's whole `node_modules`, so `eslint`, `typescript`, `vite`, `vitest`
+  and every transitive `minimatch` / `brace-expansion` copy reached Docker Hub inside an image
+  whose only job is `prisma migrate deploy` — and `390-scan-images` reported them. A new
+  `prod-deps` stage in `apps/cna-web/Dockerfile` runs `npm ci --omit=dev --legacy-peer-deps`
+  against the same lockfile, and the migrator copies that tree plus the builder's generated
+  Prisma client. `prisma` moved from `devDependencies` to `dependencies` in
+  `apps/cna-web/package.json` (and the lockfile was regenerated) because the entrypoint runs
+  `node_modules/.bin/prisma`; nothing else moved, and the web runner stage still copies only
+  `.prisma` and `@prisma`, so the CLI still never reaches the runtime image. Locally: 497 → 228
+  installed packages, `node_modules` 1009.8 MB → 831.0 MB, image 1.57 GB → 1.34 GB, no
+  `minimatch` anywhere in the tree, Prisma CLI 6.19.3 still resolves, and the entrypoint applied
+  all 16 migrations to a real PostgreSQL 16 and then re-ran as a no-op. Note for reviewers:
+  `200`'s `npm audit --omit=dev` now covers the Prisma CLI tree, which is what the image actually
+  ships.
 - **Prepared: base-image CVEs from the 2026-11-12 `390` scan addressed at build time** (`TODO.md` → T-727).
   `cli` and `api`: CVE-2026-119170 in Python 3.14.10 (fixed in 3.14.11, which has no image) by the move to Python
   3.15.2 [VERIFY: no `390` run has scanned a 3.15.2 image yet, so that 3.15.2 is not affected is unconfirmed];

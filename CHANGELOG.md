@@ -36,6 +36,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Obsidian knowledge vault as a deliverable format** (`BUILD-02` phase 1; spec at `.kiro/specs/obsidian-second-brain/`). A new `ObsidianVaultRenderer` (`cna/report_engine/obsidian_vault.py`) turns a reviewed `FindingsReport` into an Obsidian vault — a folder of linked Markdown notes (one per finding, affected resource, recommendation and framework, plus a README entry note) that opens as a navigable knowledge graph and also reads as plain Markdown in any editor. Finding notes carry YAML front-matter (severity, cloud, domain, framework) and keep observed facts separate from recommendations (DD-002); cost figures keep their `[VERIFY]` marker; no secret is ever written. It is a new renderer in the existing pipeline — opt-in via `RenderOptions.render_obsidian` (default off), gated by the same `DD-009` review gate as every other format, recorded in the `DeliverableManifest` as `format="obsidian"`, and shipped as a `<engagement_id>_vault_<ts>.zip` the delivery portal uploads (`.zip` added to the portal's content-type map). The vault absorbs the former Phase E knowledge-transfer package: its README is the how-to-read guide and its `Frameworks/` notes are the framework links per finding (the `knowledge_transfer.py` stub now points at the renderer). 14 unit tests cover structure, front-matter, the observed/recommended split, the cost marker, a wiki-link audit, the zip, the pipeline manifest record, the review-gate block and write-isolation. The AI second-brain half of `BUILD-02` (retrieval from a per-customer vault) is designed but gated on a privacy review and not built. Core-only; no appliance change.
 
 ### Security
+- **The four application roles are now enforced** (`CORE ARCH-04`, issue #194). `UserRole`
+  (`ANALYST`, `REVIEWER`, `CLIENT`, `ADMIN`) existed on both `User` and `EngagementMember` since the
+  first schema, but outside three hand-written platform-`ADMIN` checks (admin AI engine, admin
+  updates, engagement teardown) every server action, route handler and page authorized on *"an
+  `EngagementMember` row exists"* and never read either role column. A member holding the read-only
+  `CLIENT` role could add cloud credentials, start discovery against them, run AI analysis, upload
+  and delete documents, edit diagrams, generate and **publish** deliverables, publish the client
+  portal, export raw discovery CSVs, query the AI copilot over unpublished findings, and read every
+  findings/inventory/report/presentation page. The reported scope was credentials and discovery; the
+  audit found the gap was wider — it covered the whole engagement surface, pages included.
+  The decision now lives in one declarative table (`apps/cna-web/lib/authz.ts`): ten capabilities
+  mapped to roles, typed `Record<Capability, readonly UserRole[]>` so a capability added without a
+  policy entry is a compile error, and `roleCan` refuses an unknown or absent role rather than
+  defaulting open. No call site names a role; each names the capability it needs.
+  `apps/cna-web/lib/engagement-authz.ts` is the single choke point: `authorizeEngagement` resolves
+  the caller's membership, elevates a platform `ADMIN`, and returns a discriminated union whose
+  identity fields are unreachable until the caller narrows on `ok`; `requireEngagement` is the
+  server-component form and answers `notFound()`. Applied to 24 server actions, 4 API routes, 20
+  engagement pages and 2 layouts. `CLIENT` now holds `engagement:read` alone — the engagement
+  overview plus **published** deliverables, with `/api/deliverables/[id]` refusing an unpublished
+  one. `REVIEWER` is a superset of `ANALYST` plus `deliverable:publish` (see the rationale in
+  `authz.ts`: the `REVIEW` stage sits after `ANALYSIS`, so a reviewer who cannot regenerate cannot
+  act on their own review). Also closed: any signed-in user could create an engagement and take the
+  `ADMIN` membership it grants its creator (now `engagement:create`, denied to `CLIENT`), and the
+  Azure/AWS credential test probes were behind sign-in alone, letting any account validate stolen
+  credentials at an unlimited rate under the appliance's egress identity (now `credential:manage`
+  plus a rate limit). Covered by 272 new tests: the full capability×role vector table, every
+  protected entry point against every role asserting denied roles reach no write, unauthenticated
+  and non-member paths, and a structural guard that fails if an engagement page or layout ships
+  without a gate — which caught one ungated layout during development. No schema change (both role
+  columns already existed) and no migration. No appliance change: this touches none of the five
+  core↔appliance contract items and adds no runtime environment variable. Verified by static
+  analysis and the test suite only — nothing was exercised against a running application.
 - **Break-glass login is rate-limited on a connection-derived client address per cloud, and fails
   closed** (`CORE T-712`, issue #168). `apps/cna-web/app/api/local-admin/route.ts` keyed its limiter
   on `x-azure-clientip` with a `"unknown"` fallback. Two defects, both on the most sensitive

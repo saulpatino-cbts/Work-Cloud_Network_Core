@@ -1,6 +1,7 @@
 "use server";
 
 import { auth } from "@/lib/auth";
+import { effectiveEngagementRole, roleCan } from "@/lib/authz";
 import { prisma } from "@/lib/prisma";
 import { deleteBlob, deleteContainer } from "@/lib/blob";
 import { isBlobStorageAvailable } from "@/lib/storage";
@@ -11,6 +12,12 @@ export async function createEngagement(formData: FormData) {
   const session = await auth();
   if (!session?.user?.id) {
     redirect("/auth/signin");
+  }
+
+  // Platform-level: the caller is not a member of anything yet, and
+  // createEngagement grants its creator an ADMIN membership below.
+  if (!roleCan(session.user.role, "engagement:create")) {
+    throw new Error("Your role cannot create engagements.");
   }
 
   const name = (formData.get("name") as string | null)?.trim() ?? "";
@@ -57,9 +64,11 @@ export async function deleteEngagement(formData: FormData) {
       engagementId_userId: { engagementId, userId: session.user.id },
     },
   });
-  const isPlatformAdmin = session.user.role === "ADMIN";
-  if (!member && !isPlatformAdmin) return;
-  if (member && member.role !== "ADMIN" && !isPlatformAdmin) return;
+  // CORE ARCH-04: the required role lives in lib/authz, not here. A platform
+  // ADMIN may still tear down an engagement they are not a member of, which is
+  // the one place membership is not required.
+  const role = effectiveEngagementRole(session.user.role, member?.role);
+  if (!roleCan(role, "engagement:delete")) return;
 
   // DATA-001 / C6: remove backing object storage before the DB row so customer
   // artifacts are not orphaned. Best-effort — log and continue on blob errors,

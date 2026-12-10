@@ -1,4 +1,5 @@
-import { auth } from "@/lib/auth";
+import { roleCan } from "@/lib/authz";
+import { authorizeEngagement, requireSession } from "@/lib/engagement-authz";
 import { generateSasUrl } from "@/lib/blob";
 import { isBlobStorageAvailable, STORAGE_UNAVAILABLE_MESSAGE } from "@/lib/storage";
 import { prisma } from "@/lib/prisma";
@@ -180,8 +181,10 @@ export async function GET(
   _req: Request,
   { params }: { params: Promise<{ id: string }> },
 ) {
-  const session = await auth();
-  if (!session?.user?.id) {
+  // Refuse an anonymous caller before touching the database, so a missing row
+  // and an existing one are indistinguishable to someone with no session.
+  const caller = await requireSession();
+  if (!caller) {
     return new NextResponse("Unauthorized", { status: 401 });
   }
 
@@ -189,12 +192,13 @@ export async function GET(
 
   const deliverable = await prisma.deliverable.findUnique({
     where: { id },
-    include: {
-      engagement: {
-        select: {
-          members: { select: { userId: true } },
-        },
-      },
+    select: {
+      title: true,
+      status: true,
+      content: true,
+      blobPath: true,
+      publishedAt: true,
+      engagementId: true,
     },
   });
 
@@ -202,10 +206,14 @@ export async function GET(
     return new NextResponse("Not found", { status: 404 });
   }
 
-  const isMember = deliverable.engagement.members.some(
-    (m) => m.userId === session.user!.id,
-  );
-  if (!isMember) {
+  const gate = await authorizeEngagement(deliverable.engagementId, "engagement:read", caller);
+  if (!gate.ok) {
+    return new NextResponse("Forbidden", { status: 403 });
+  }
+
+  // CORE ARCH-04: a read-only CLIENT sees published deliverables only. Every
+  // other role keeps access to work in progress.
+  if (deliverable.publishedAt === null && !roleCan(gate.role, "engagement:readInternal")) {
     return new NextResponse("Forbidden", { status: 403 });
   }
 

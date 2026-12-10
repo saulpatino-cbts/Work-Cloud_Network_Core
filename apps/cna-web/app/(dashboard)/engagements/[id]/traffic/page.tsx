@@ -1,5 +1,5 @@
-import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
+import { requireEngagement } from "@/lib/engagement-authz";
 import { notFound } from "next/navigation";
 import Link from "next/link";
 import { EmptyState } from "@/components/ui/empty-state";
@@ -27,7 +27,6 @@ const TABS = [
 export default async function TrafficMatrixPage({ params, searchParams }: PageProps) {
   const { id } = await params;
   const { dir } = await searchParams;
-  const session = await auth();
 
   const engagement = await prisma.engagement.findUnique({
     where: { id },
@@ -37,8 +36,7 @@ export default async function TrafficMatrixPage({ params, searchParams }: PagePr
     },
   });
   if (!engagement) notFound();
-  const isMember = engagement.members.some((m) => m.userId === session?.user?.id);
-  if (!isMember) notFound();
+  await requireEngagement(id, "engagement:readInternal");
 
   // Prefer pre-aggregated records from the metrics API (Phase C); fall back
   // to client-side derivation when the endpoint is unavailable or empty.

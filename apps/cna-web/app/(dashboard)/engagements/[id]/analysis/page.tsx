@@ -1,5 +1,5 @@
-import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
+import { requireEngagement } from "@/lib/engagement-authz";
 import { notFound } from "next/navigation";
 import { AiAnalysisForm } from "../findings/ai-analysis-form";
 import { ComplianceReportPanel } from "../documents/compliance-report-panel";
@@ -10,15 +10,13 @@ interface PageProps {
 
 export default async function AnalysisPage({ params }: PageProps) {
   const { id } = await params;
-  const session = await auth();
 
   const engagement = await prisma.engagement.findUnique({
     where: { id },
     select: { id: true, members: true },
   });
   if (!engagement) notFound();
-  const isMember = engagement.members.some((m) => m.userId === session?.user?.id);
-  if (!isMember) notFound();
+  await requireEngagement(id, "engagement:readInternal");
 
   let hasTopology = false;
   let hasDocumentsParsed = false;

@@ -1,6 +1,6 @@
 "use server";
 
-import { auth } from "@/lib/auth";
+import { authorizeEngagement, denialMessage } from "@/lib/engagement-authz";
 import { prisma } from "@/lib/prisma";
 import { analyzeEngagement, type AnalysisFocus } from "@/lib/openai";
 import { revalidatePath } from "next/cache";
@@ -23,17 +23,12 @@ export async function runAnalysis(
   _prev: { error?: string; success?: boolean; count?: number } | null,
   formData: FormData,
 ): Promise<{ error?: string; success?: boolean; count?: number }> {
-  const session = await auth();
-  if (!session?.user?.id) return { error: "Not authenticated." };
-
   const engagementId = formData.get("engagementId") as string | null;
   const focus = (formData.get("focus") as AnalysisFocus | null) ?? "general";
   if (!engagementId) return { error: "Missing engagement ID." };
 
-  const member = await prisma.engagementMember.findUnique({
-    where: { engagementId_userId: { engagementId, userId: session.user.id } },
-  });
-  if (!member) return { error: "Access denied." };
+  const gate = await authorizeEngagement(engagementId, "analysis:run");
+  if (!gate.ok) return { error: denialMessage(gate) };
 
   // Gather all three data sources in parallel
   const [documents, existingFindings, latestJob] = await Promise.all([
@@ -111,16 +106,11 @@ export async function runAllAnalysis(
   _prev: { error?: string; success?: boolean; count?: number } | null,
   formData: FormData,
 ): Promise<{ error?: string; success?: boolean; count?: number }> {
-  const session = await auth();
-  if (!session?.user?.id) return { error: "Not authenticated." };
-
   const engagementId = formData.get("engagementId") as string | null;
   if (!engagementId) return { error: "Missing engagement ID." };
 
-  const member = await prisma.engagementMember.findUnique({
-    where: { engagementId_userId: { engagementId, userId: session.user.id } },
-  });
-  if (!member) return { error: "Access denied." };
+  const gate = await authorizeEngagement(engagementId, "analysis:run");
+  if (!gate.ok) return { error: denialMessage(gate) };
 
   // Delete stale AI findings before re-running — gives replace semantics
   await prisma.finding.deleteMany({

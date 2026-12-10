@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { auth } from "@/lib/auth";
+import { authorizeEngagement, requireSession } from "@/lib/engagement-authz";
 import { prisma } from "@/lib/prisma";
 
 /**
@@ -17,8 +17,8 @@ function csvCell(value: unknown): string {
 }
 
 export async function GET(req: NextRequest) {
-  const session = await auth();
-  if (!session?.user?.id) {
+  const caller = await requireSession();
+  if (!caller) {
     return new NextResponse("Unauthorized", { status: 401 });
   }
 
@@ -30,11 +30,11 @@ export async function GET(req: NextRequest) {
     return new NextResponse("Missing engagementId or template", { status: 400 });
   }
 
-  // Verify membership
-  const member = await prisma.engagementMember.findUnique({
-    where: { engagementId_userId: { engagementId, userId: session.user.id } },
-  });
-  if (!member) return new NextResponse("Forbidden", { status: 403 });
+  // A raw discovery export is internal work product, not a published deliverable.
+  const gate = await authorizeEngagement(engagementId, "engagement:readInternal", caller);
+  if (!gate.ok) {
+    return new NextResponse("Forbidden", { status: 403 });
+  }
 
   // Get latest completed discovery job
   let topology: Record<string, unknown> | null = null;

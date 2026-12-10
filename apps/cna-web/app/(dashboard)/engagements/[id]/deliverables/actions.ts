@@ -1,6 +1,6 @@
 "use server";
 
-import { auth } from "@/lib/auth";
+import { authorizeEngagement, denialMessage } from "@/lib/engagement-authz";
 import { prisma } from "@/lib/prisma";
 import { deleteBlob, uploadDeliverable } from "@/lib/blob";
 import { isBlobStorageAvailable, STORAGE_UNAVAILABLE_MESSAGE } from "@/lib/storage";
@@ -174,19 +174,15 @@ async function runSingleShotInBackground(
 export async function getDeliverableProgress(
   deliverableId: string,
 ): Promise<{ status: string; steps: ProgressUpdate[] } | null> {
-  const session = await auth();
-  if (!session?.user?.id) return null;
-
   const deliverable = await prisma.deliverable.findUnique({
     where: { id: deliverableId },
-    select: {
-      status: true,
-      progressLog: true,
-      engagement: { select: { members: { select: { userId: true } } } },
-    },
+    select: { status: true, progressLog: true, engagementId: true },
   });
   if (!deliverable) return null;
-  if (!deliverable.engagement.members.some((m) => m.userId === session.user!.id)) return null;
+
+  // Progress of an in-flight generation is work in progress, not published output.
+  const gate = await authorizeEngagement(deliverable.engagementId, "engagement:readInternal");
+  if (!gate.ok) return null;
 
   let steps: ProgressUpdate[] = [];
   try {
@@ -221,30 +217,27 @@ export async function generateDeliverable(
   _prev: { error?: string; success?: boolean } | null,
   formData: FormData,
 ): Promise<{ error?: string; success?: boolean }> {
-  const session = await auth();
-  if (!session?.user?.id) return { error: "Not authenticated." };
-
   // Generated assessment blobs use the configured Azure or S3 backend.
   if (!isBlobStorageAvailable()) return { error: STORAGE_UNAVAILABLE_MESSAGE };
 
+  const engagementId = formData.get("engagementId") as string | null;
+  if (!engagementId) return { error: "Missing required fields." };
+
+  const gate = await authorizeEngagement(engagementId, "deliverable:generate");
+  if (!gate.ok) return { error: denialMessage(gate) };
+
   // OWA-02: Rate limit deliverable generation (5 requests per 60s)
-  const isAllowed = await checkRateLimit(session.user.id, "generateDeliverable");
+  const isAllowed = await checkRateLimit(gate.userId, "generateDeliverable");
   if (!isAllowed) {
     return { error: "Too many requests. Please wait before generating deliverables again." };
   }
 
-  const engagementId = formData.get("engagementId") as string | null;
   const type = formData.get("type") as string | null;
   const customerLogoUrl = (formData.get("customerLogoUrl") as string | null) ?? null;
   const validationError = validateLogoUrl(customerLogoUrl);
   if (validationError) return validationError;
 
-  if (!engagementId || !type) return { error: "Missing required fields." };
-
-  const member = await prisma.engagementMember.findUnique({
-    where: { engagementId_userId: { engagementId, userId: session.user.id } },
-  });
-  if (!member) return { error: "Access denied." };
+  if (!type) return { error: "Missing required fields." };
 
   const [engagement, findings, documents, existingDeliverables, credentials] = await Promise.all([
     prisma.engagement.findUnique({ where: { id: engagementId } }),
@@ -392,29 +385,24 @@ export async function generateAllAssessments(
   _prev: { error?: string; success?: boolean; count?: number } | null,
   formData: FormData,
 ): Promise<{ error?: string; success?: boolean; count?: number; deliverableIds?: string[] }> {
-  const session = await auth();
-  if (!session?.user?.id) return { error: "Not authenticated." };
-
   // Generated assessment blobs use the configured Azure or S3 backend.
   if (!isBlobStorageAvailable()) return { error: STORAGE_UNAVAILABLE_MESSAGE };
 
+  const engagementId = formData.get("engagementId") as string | null;
+  if (!engagementId) return { error: "Missing engagement ID." };
+
+  const gate = await authorizeEngagement(engagementId, "deliverable:generate");
+  if (!gate.ok) return { error: denialMessage(gate) };
+
   // OWA-02: Rate limit generating all assessments (5 requests per 60s)
-  const isAllowed = await checkRateLimit(session.user.id, "generateAllAssessments");
+  const isAllowed = await checkRateLimit(gate.userId, "generateAllAssessments");
   if (!isAllowed) {
     return { error: "Too many requests. Please wait before generating deliverables again." };
   }
 
-  const engagementId = formData.get("engagementId") as string | null;
   const customerLogoUrl = (formData.get("customerLogoUrl") as string | null) ?? null;
   const validationError = validateLogoUrl(customerLogoUrl);
   if (validationError) return validationError;
-
-  if (!engagementId) return { error: "Missing engagement ID." };
-
-  const member = await prisma.engagementMember.findUnique({
-    where: { engagementId_userId: { engagementId, userId: session.user.id } },
-  });
-  if (!member) return { error: "Access denied." };
 
   const [engagement, findings, documents, existingDeliverables, credentials] = await Promise.all([
     prisma.engagement.findUnique({ where: { id: engagementId } }),
@@ -533,17 +521,12 @@ export async function generateAllAssessments(
 // ─── Delete assessment ─────────────────────────────────────────────────────────
 
 export async function deleteDeliverable(formData: FormData) {
-  const session = await auth();
-  if (!session?.user?.id) return;
-
   const deliverableId = formData.get("deliverableId") as string | null;
   const engagementId = formData.get("engagementId") as string | null;
   if (!deliverableId || !engagementId) return;
 
-  const member = await prisma.engagementMember.findUnique({
-    where: { engagementId_userId: { engagementId, userId: session.user.id } },
-  });
-  if (!member) return;
+  const gate = await authorizeEngagement(engagementId, "deliverable:generate");
+  if (!gate.ok) return;
 
   // SEC-002 / C5: authorise on the target row's engagement. Scope the lookup and
   // the delete by engagementId so a member of one engagement cannot delete
@@ -565,17 +548,12 @@ export async function deleteDeliverable(formData: FormData) {
 // ─── Publish assessment ────────────────────────────────────────────────────────
 
 export async function publishDeliverable(formData: FormData) {
-  const session = await auth();
-  if (!session?.user?.id) return;
-
   const deliverableId = formData.get("deliverableId") as string | null;
   const engagementId = formData.get("engagementId") as string | null;
   if (!deliverableId || !engagementId) return;
 
-  const member = await prisma.engagementMember.findUnique({
-    where: { engagementId_userId: { engagementId, userId: session.user.id } },
-  });
-  if (!member) return;
+  const gate = await authorizeEngagement(engagementId, "deliverable:publish");
+  if (!gate.ok) return;
 
   // SEC-002 / C5: scope the publish to {id, engagementId} so a member cannot
   // publish another engagement's draft deliverable to a client portal. If the
@@ -583,7 +561,7 @@ export async function publishDeliverable(formData: FormData) {
   // engagement status is left unchanged.
   const published = await prisma.deliverable.updateMany({
     where: { id: deliverableId, engagementId },
-    data: { publishedAt: new Date(), publishedBy: session.user.id },
+    data: { publishedAt: new Date(), publishedBy: gate.userId },
   });
   if (published.count === 0) return;
 

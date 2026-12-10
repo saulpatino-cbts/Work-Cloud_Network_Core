@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { randomBytes } from "crypto";
 import { prisma } from "@/lib/prisma";
 import { verifyLocalAdminPassword } from "@/lib/local-admin";
-import { checkRateLimit, resetRateLimit } from "@/lib/rate-limit";
+import { checkRateLimit, consumeRateLimitNotice, resetRateLimit } from "@/lib/rate-limit";
 import {
   LOCAL_ADMIN_RATE_LIMIT_ACTION,
   parseTrustedEdgeCloud,
@@ -43,13 +43,23 @@ export async function POST(req: NextRequest) {
     plan.key,
     LOCAL_ADMIN_RATE_LIMIT_ACTION,
     plan.policy.attempts,
-    plan.policy.windowMs
+    plan.policy.windowMs,
+    { reserved: plan.reserved }
   );
   if (!allowed) {
-    // Deliberately not logged: a blocked request costs the attacker nothing,
-    // so one line per blocked request is an unbounded, attacker-driven log
-    // volume (billed per GB ingested) that would also bury the bounded
-    // "failed login attempt" lines below. Those carry the detection signal.
+    // Logged once per key per window, on the transition into the limited
+    // state. One line per *blocked request* would be unbounded log volume an
+    // attacker controls at no cost (and ingestion is billed per GB), but
+    // logging nothing would make the attack silent from the moment it starts
+    // working, since the failed-login lines below stop once the key is
+    // limited.
+    if (await consumeRateLimitNotice(plan.key, LOCAL_ADMIN_RATE_LIMIT_ACTION)) {
+      console.warn("[local-admin] rate limit reached", {
+        client,
+        trustedEdge: plan.trusted,
+        timestamp: new Date().toISOString(),
+      });
+    }
     return NextResponse.json({ error: "Too many attempts" }, { status: 429 });
   }
 

@@ -2,12 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { checkRateLimit, resetRateLimit } from "./rate-limit";
 import {
+  EDGE_REJECTED_RATE_LIMIT,
+  EDGE_REJECTED_RATE_LIMIT_KEY,
   IPV6_KEY_PREFIX_BITS,
   LOCAL_ADMIN_RATE_LIMIT_ACTION,
   TRUSTED_EDGE_BY_CLOUD,
   TRUSTED_RATE_LIMIT,
-  UNTRUSTED_RATE_LIMIT,
-  UNTRUSTED_RATE_LIMIT_KEY,
+  EDGE_ABSENT_RATE_LIMIT,
+  EDGE_ABSENT_RATE_LIMIT_KEY,
   addressKey,
   elementFromRight,
   parseTrustedEdgeCloud,
@@ -260,7 +262,7 @@ describe("addressKey", () => {
   it("gives one caller one key regardless of IPv6 spelling", () => {
     const compressed = addressKey("2001:db8::1");
     const expanded = addressKey("2001:0db8:0000:0000:0000:0000:0000:0001");
-    expect(compressed).toBe("2001:db8:0:0::/64");
+    expect(compressed).toBe("2001:db8::/64");
     expect(expanded).toBe(compressed);
   });
 
@@ -285,8 +287,8 @@ describe("addressKey", () => {
   it("drops an IPv6 scope id rather than letting it split a key", () => {
     // node:net accepts `%eth0`; it is not part of the routable address, and
     // keeping it would give one caller two buckets.
-    expect(addressKey("fe80::1%eth0")).toBe("fe80:0:0:0::/64");
-    expect(addressKey("fe80::1")).toBe("fe80:0:0:0::/64");
+    expect(addressKey("fe80::1%eth0")).toBe("fe80::/64");
+    expect(addressKey("fe80::1")).toBe("fe80::/64");
   });
 
   it("rejects an over-long value so a hostile header cannot grow the key space", () => {
@@ -316,14 +318,14 @@ describe("addressKey", () => {
     // Pins the invariant that a trusted caller cannot be steered into, or
     // collide with, the fail-closed bucket.
     const probes = [
-      UNTRUSTED_RATE_LIMIT_KEY,
-      `${UNTRUSTED_RATE_LIMIT_KEY} `,
+      EDGE_ABSENT_RATE_LIMIT_KEY,
+      `${EDGE_ABSENT_RATE_LIMIT_KEY} `,
       "198.51.100.10",
       "2001:db8::1",
       "::ffff:1.2.3.4",
     ];
     for (const probe of probes) {
-      expect(addressKey(probe)).not.toBe(UNTRUSTED_RATE_LIMIT_KEY);
+      expect(addressKey(probe)).not.toBe(EDGE_ABSENT_RATE_LIMIT_KEY);
     }
   });
 });
@@ -334,30 +336,53 @@ describe("rateLimitPlanFor", () => {
       key: "198.51.100.10",
       policy: TRUSTED_RATE_LIMIT,
       trusted: true,
+      reserved: false,
     });
   });
 
-  it("fails closed onto one tight shared bucket, never a per-request free pass", () => {
+  it("fails closed onto a tight shared bucket, never a per-request free pass", () => {
     const plan = rateLimitPlanFor({ trusted: false, reason: "header-missing" });
     expect(plan).toEqual({
-      key: UNTRUSTED_RATE_LIMIT_KEY,
-      policy: UNTRUSTED_RATE_LIMIT,
+      key: EDGE_ABSENT_RATE_LIMIT_KEY,
+      policy: EDGE_ABSENT_RATE_LIMIT,
       trusted: false,
+      reserved: true,
     });
     expect(plan.policy.attempts).toBeLessThan(TRUSTED_RATE_LIMIT.attempts);
     expect(plan.policy.windowMs).toBeGreaterThan(TRUSTED_RATE_LIMIT.windowMs);
   });
 
-  it("puts every unresolvable caller in the same bucket regardless of reason", () => {
-    const reasons = [
+  it("keeps the emergency bucket separate from the one a forged request reaches", () => {
+    // On Azure a viewer can produce "header-not-single-value" through Front
+    // Door (it appends its own X-Azure-SocketIP beside a client-sent one).
+    // If that shared a bucket with the outage path, anyone on the internet
+    // could spend the emergency budget and deny break-glass.
+    const absent = ["cloud-unknown", "header-missing"] as const;
+    const rejected = [
+      "header-not-single-value",
+      "insufficient-trusted-hops",
+      "address-malformed",
+    ] as const;
+    for (const reason of absent) {
+      expect(rateLimitPlanFor({ trusted: false, reason }).key).toBe(EDGE_ABSENT_RATE_LIMIT_KEY);
+    }
+    for (const reason of rejected) {
+      expect(rateLimitPlanFor({ trusted: false, reason }).key).toBe(EDGE_REJECTED_RATE_LIMIT_KEY);
+    }
+    expect(EDGE_REJECTED_RATE_LIMIT_KEY).not.toBe(EDGE_ABSENT_RATE_LIMIT_KEY);
+    // The adversarial shape gets the tighter budget of the two.
+    expect(EDGE_REJECTED_RATE_LIMIT.attempts).toBeLessThan(EDGE_ABSENT_RATE_LIMIT.attempts);
+  });
+
+  it("marks both fail-closed buckets reserved so the key cap cannot deny them", () => {
+    for (const reason of [
       "cloud-unknown",
       "header-missing",
       "header-not-single-value",
       "insufficient-trusted-hops",
       "address-malformed",
-    ] as const;
-    for (const reason of reasons) {
-      expect(rateLimitPlanFor({ trusted: false, reason }).key).toBe(UNTRUSTED_RATE_LIMIT_KEY);
+    ] as const) {
+      expect(rateLimitPlanFor({ trusted: false, reason }).reserved).toBe(true);
     }
   });
 });
@@ -376,7 +401,9 @@ describe("the limit actually trips", () => {
     const plan = rateLimitPlanFor(resolveTrustedClientIp(headers, cloud));
     return {
       plan,
-      allowed: await checkRateLimit(plan.key, action, plan.policy.attempts, plan.policy.windowMs),
+      allowed: await checkRateLimit(plan.key, action, plan.policy.attempts, plan.policy.windowMs, {
+        reserved: plan.reserved,
+      }),
     };
   }
 
@@ -411,29 +438,42 @@ describe("the limit actually trips", () => {
     expect((await attempt(elsewhere, "azure", action)).allowed).toBe(true);
   });
 
-  it("denies untrusted callers collectively after UNTRUSTED_RATE_LIMIT.attempts", async () => {
-    const action = `${LOCAL_ADMIN_RATE_LIMIT_ACTION}-untrusted-${Math.random()}`;
-    // Different forged requests, each unresolvable for a different reason —
-    // they share the one bucket, so the budget is spent collectively.
-    const forged = [
-      headersOf([["x-forwarded-for", "203.0.113.5"]]),
-      headersOf([["x-forwarded-for", "not-an-ip, 203.0.113.5"]]),
-      headersOf([]),
-    ];
-    for (const headers of forged) {
-      const { plan, allowed } = await attempt(headers, "aws", action);
-      expect(plan.trusted).toBe(false);
+  it("denies edge-absent callers collectively after EDGE_ABSENT_RATE_LIMIT.attempts", async () => {
+    const action = `${LOCAL_ADMIN_RATE_LIMIT_ACTION}-absent-${Math.random()}`;
+    for (let i = 0; i < EDGE_ABSENT_RATE_LIMIT.attempts; i++) {
+      const { plan, allowed } = await attempt(headersOf([]), "aws", action);
+      expect(plan.key).toBe(EDGE_ABSENT_RATE_LIMIT_KEY);
       expect(allowed).toBe(true);
-    }
-    for (let i = 0; i < UNTRUSTED_RATE_LIMIT.attempts - forged.length; i++) {
-      expect((await attempt(headersOf([]), "aws", action)).allowed).toBe(true);
     }
     expect((await attempt(headersOf([]), "aws", action)).allowed).toBe(false);
   });
 
+  it("does not let a forged request drain the emergency budget", async () => {
+    // The attack this split exists for: a viewer through Front Door can
+    // produce header-not-single-value at will. Exhausting that bucket must
+    // leave the edge-absent bucket — the one an operator needs during an edge
+    // outage — untouched.
+    const action = `${LOCAL_ADMIN_RATE_LIMIT_ACTION}-split-${Math.random()}`;
+    const forged = headersOf([
+      ["x-azure-socketip", "203.0.113.99"],
+      ["x-azure-socketip", "198.51.100.10"],
+    ]);
+    for (let i = 0; i < EDGE_REJECTED_RATE_LIMIT.attempts; i++) {
+      const { plan, allowed } = await attempt(forged, "azure", action);
+      expect(plan.key).toBe(EDGE_REJECTED_RATE_LIMIT_KEY);
+      expect(allowed).toBe(true);
+    }
+    expect((await attempt(forged, "azure", action)).allowed).toBe(false);
+
+    // The emergency path still has its full budget.
+    for (let i = 0; i < EDGE_ABSENT_RATE_LIMIT.attempts; i++) {
+      expect((await attempt(headersOf([]), "azure", action)).allowed).toBe(true);
+    }
+  });
+
   it("does not let an untrusted caller consume a trusted caller's budget", async () => {
     const action = `${LOCAL_ADMIN_RATE_LIMIT_ACTION}-isolation-${Math.random()}`;
-    for (let i = 0; i < UNTRUSTED_RATE_LIMIT.attempts; i++) {
+    for (let i = 0; i < EDGE_ABSENT_RATE_LIMIT.attempts; i++) {
       await attempt(headersOf([]), "aws", action);
     }
     expect((await attempt(headersOf([]), "aws", action)).allowed).toBe(false);
@@ -446,8 +486,8 @@ describe("the limit actually trips", () => {
     const action = `${LOCAL_ADMIN_RATE_LIMIT_ACTION}-misconfig-${Math.random()}`;
     const headers = headersOf([["x-azure-socketip", "198.51.100.10"]]);
     const { plan } = await attempt(headers, parseTrustedEdgeCloud("gcp"), action);
-    expect(plan.key).toBe(UNTRUSTED_RATE_LIMIT_KEY);
-    expect(plan.policy).toBe(UNTRUSTED_RATE_LIMIT);
+    expect(plan.key).toBe(EDGE_ABSENT_RATE_LIMIT_KEY);
+    expect(plan.policy).toBe(EDGE_ABSENT_RATE_LIMIT);
   });
 
   it("restores the budget on a successful login, as the route does", async () => {

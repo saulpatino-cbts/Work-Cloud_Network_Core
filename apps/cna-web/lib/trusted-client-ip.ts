@@ -71,15 +71,22 @@
  *
  * FAIL CLOSED
  * -----------
- * When the trusted IP cannot be established we do NOT fall back to a
+ * When the trusted address cannot be established we do NOT fall back to a
  * client-supplied header and we do NOT give every caller a shared bucket with
- * the normal budget. Unresolvable callers share one deliberately small budget
- * (`UNTRUSTED_RATE_LIMIT`), which keeps a genuine break-glass login reachable
- * during an edge outage while making the endpoint useless for brute force.
+ * the normal budget. Unresolvable callers land in one of two small shared
+ * budgets, split by whether the edge wrote nothing (`EDGE_ABSENT_*`, the
+ * emergency path a real operator takes during an outage) or wrote something
+ * we refuse to believe (`EDGE_REJECTED_*`, an adversarial shape). The split
+ * matters because on Azure a viewer can reach the second state through the
+ * edge; see `EDGE_REJECTED_RATE_LIMIT` for the documentation behind that.
+ * Both keys are fixed constants this module supplies, so they are `reserved`
+ * in the limiter and exempt from its key cap: a flood of distinct addresses
+ * must never make the break-glass fallback itself unavailable.
+ *
  * Known cost, recorded and not fixed here: anyone who can reach the origin
- * can also hold that shared bucket at zero, which denies break-glass. The
- * only real answer is an origin unreachable except through the edge; see the
- * AWS residual risk above.
+ * directly can hold `EDGE_ABSENT_RATE_LIMIT_KEY` at zero, which denies
+ * break-glass. The only real answer is an origin unreachable except through
+ * the edge; see the AWS residual risk above.
  *
  * KEY SPACE
  * ---------
@@ -115,19 +122,49 @@ export const TRUSTED_RATE_LIMIT: RateLimitPolicy = {
 };
 
 /**
- * Budget shared by every caller whose address could not be established.
- * Tight on purpose: brute force is impractical at this rate, while an
- * operator with the break-glass password still gets attempts during an edge
- * outage. A successful login clears its key, so a mistyped password during an
- * incident does not permanently eat the emergency budget.
+ * THE EMERGENCY BUDGET. Used when the edge wrote nothing at all — the header
+ * is absent, or `CNA_APPLIANCE_CLOUD` is unusable. That is a configuration or
+ * outage condition, and this is the path a real operator takes when the edge
+ * is down, so it is small but not punitive. A successful login clears its
+ * key, so a mistyped password during an incident does not eat it permanently.
  */
-export const UNTRUSTED_RATE_LIMIT: RateLimitPolicy = {
+export const EDGE_ABSENT_RATE_LIMIT: RateLimitPolicy = {
   attempts: 3,
   windowMs: 60 * 60 * 1000, // 1 hour
 };
 
-/** The single bucket every unresolvable caller shares. Not an address, by design. */
-export const UNTRUSTED_RATE_LIMIT_KEY = "untrusted-edge";
+/**
+ * Used when the request *did* carry something where the trusted address
+ * belongs but it could not be believed — merged header instances, a value
+ * that is not an address, or too few hops. That is an adversarial shape, not
+ * an outage, so it is tighter.
+ *
+ * WHY THIS IS A SEPARATE BUCKET FROM `EDGE_ABSENT_RATE_LIMIT_KEY`, and not
+ * decoration: on Azure a viewer can reach this state through Front Door.
+ * Microsoft documents Front Door as removing only `X-FD-*` headers from the
+ * viewer request and as *appending* its own `X-Azure-SocketIP`, so a viewer
+ * who sends that header produces two merged instances, which we refuse (we
+ * will not guess which half is real). If the two states shared one bucket, an
+ * attacker could spend the emergency budget from anywhere on the internet,
+ * three requests an hour, forever, and break-glass would be unreachable
+ * exactly when it is needed. Splitting them means a viewer coming through the
+ * edge can only drain THIS bucket; the one an operator needs during an edge
+ * outage is reachable only from a path that bypasses the edge.
+ *
+ * The complete fix belongs in the Azure appliance: a Front Door rules-engine
+ * rule that deletes inbound `X-Azure-SocketIP` and `X-Azure-ClientIP` from
+ * viewer requests. Recorded as a core ↔ appliance dependency; not fixable
+ * from the core.
+ */
+export const EDGE_REJECTED_RATE_LIMIT: RateLimitPolicy = {
+  attempts: 2,
+  windowMs: 60 * 60 * 1000, // 1 hour
+};
+
+/** Bucket for "the edge wrote nothing". A constant, never an address. */
+export const EDGE_ABSENT_RATE_LIMIT_KEY = "edge-absent";
+/** Bucket for "the edge's slot held something we refuse to believe". */
+export const EDGE_REJECTED_RATE_LIMIT_KEY = "edge-rejected";
 
 /** Appliance clouds this module knows an edge for. */
 export type TrustedEdgeCloud = "azure" | "aws";
@@ -221,6 +258,13 @@ export function addressKey(value: string): string | null {
   // more than one means IPv6, which is never port-suffixed without brackets.
   if (!bracketed && candidate.split(":").length === 2) candidate = candidate.split(":")[0];
 
+  // Drop an IPv6 scope id (`fe80::1%eth0`). It is not part of the routable
+  // address, so keeping it would give one caller two buckets. Stripped before
+  // isIP rather than relying on isIP to accept it, so the behaviour does not
+  // depend on the Node build's address grammar.
+  const zone = candidate.indexOf("%");
+  if (zone !== -1) candidate = candidate.slice(0, zone);
+
   const version = isIP(candidate);
   if (version === 4) return candidate;
   if (version !== 6) return null;
@@ -239,7 +283,11 @@ export function addressKey(value: string): string | null {
     return `${high >> 8}.${high & 0xff}.${low >> 8}.${low & 0xff}`;
   }
 
-  return `${hextets.slice(0, IPV6_KEY_HEXTETS).join(":")}::/${IPV6_KEY_PREFIX_BITS}`;
+  // Trailing zero hextets are collapsed so the key reads as a real CIDR an
+  // operator can paste into a tool (`2001:db8::/64`, not `2001:db8:0:0::/64`).
+  const prefix = hextets.slice(0, IPV6_KEY_HEXTETS);
+  while (prefix.length > 1 && prefix[prefix.length - 1] === "0") prefix.pop();
+  return `${prefix.join(":")}::/${IPV6_KEY_PREFIX_BITS}`;
 }
 
 /**
@@ -249,18 +297,16 @@ export function addressKey(value: string): string | null {
  */
 function expandIpv6(address: string): string[] | null {
   let head = address;
-  let tail = "";
 
   // An IPv4 tail (`::ffff:1.2.3.4`) becomes the final two hextets.
-  const dot = head.lastIndexOf(".");
-  if (dot !== -1) {
+  if (head.lastIndexOf(".") !== -1) {
     const lastColon = head.lastIndexOf(":");
     const quad = head.slice(lastColon + 1);
     if (isIP(quad) !== 4) return null;
     const [a, b, c, d] = quad.split(".").map(Number);
-    head = head.slice(0, lastColon + 1);
-    tail = `${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
-    head = head + tail;
+    head =
+      head.slice(0, lastColon + 1) +
+      `${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
   }
 
   const halves = head.split("::");
@@ -289,10 +335,14 @@ function stripLeadingZeros(hextet: string): string {
 export function elementFromRight(raw: string, fromRight: number): string | null {
   let end = raw.length;
   for (let i = 1; i < fromRight; i++) {
+    // lastIndexOf clamps a negative position to 0 instead of returning -1, so
+    // end === 0 (a leading comma) must be caught here, not by the search.
+    if (end === 0) return null;
     const comma = raw.lastIndexOf(",", end - 1);
     if (comma === -1) return null;
     end = comma;
   }
+  if (end === 0) return null;
   const start = raw.lastIndexOf(",", end - 1);
   return raw.slice(start + 1, end);
 }
@@ -341,11 +391,41 @@ export interface RateLimitPlan {
   readonly key: string;
   readonly policy: RateLimitPolicy;
   readonly trusted: boolean;
+  /**
+   * True for the two fail-closed buckets, whose keys are fixed constants this
+   * module supplies rather than anything a caller influences. The limiter
+   * exempts them from its key cap, so a flood of distinct addresses can never
+   * make the break-glass fallback itself unavailable.
+   */
+  readonly reserved: boolean;
 }
 
-/** Maps a resolution onto its bucket. Unresolved callers share one tight bucket. */
+/** Reasons that mean the edge wrote nothing — outage or misconfiguration. */
+const EDGE_ABSENT_REASONS: ReadonlySet<UntrustedReason> = new Set<UntrustedReason>([
+  "cloud-unknown",
+  "header-missing",
+]);
+
+/**
+ * Maps a resolution onto its bucket. An unresolved caller gets one of two
+ * shared buckets, never a per-request free pass and never a client-supplied
+ * value — see the two policies above for why there are two.
+ */
 export function rateLimitPlanFor(resolution: ClientIpResolution): RateLimitPlan {
-  return resolution.trusted
-    ? { key: resolution.key, policy: TRUSTED_RATE_LIMIT, trusted: true }
-    : { key: UNTRUSTED_RATE_LIMIT_KEY, policy: UNTRUSTED_RATE_LIMIT, trusted: false };
+  if (resolution.trusted) {
+    return { key: resolution.key, policy: TRUSTED_RATE_LIMIT, trusted: true, reserved: false };
+  }
+  return EDGE_ABSENT_REASONS.has(resolution.reason)
+    ? {
+        key: EDGE_ABSENT_RATE_LIMIT_KEY,
+        policy: EDGE_ABSENT_RATE_LIMIT,
+        trusted: false,
+        reserved: true,
+      }
+    : {
+        key: EDGE_REJECTED_RATE_LIMIT_KEY,
+        policy: EDGE_REJECTED_RATE_LIMIT,
+        trusted: false,
+        reserved: true,
+      };
 }

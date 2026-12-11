@@ -109,8 +109,15 @@ or leave linked board issues open naming them — never leave one side implied.
    (`210`, `220`) against their `IMAGE_SIGNING_IDENTITY` variable. Renaming or
    moving this repository, this workflow file, or its default branch changes
    the identity and breaks every appliance until that variable is updated; the
-   cosign release (`COSIGN_VERSION`) is pinned identically in all three, and
-   again in `390-scan-images` (four pins to bump together).
+   cosign release (`COSIGN_VERSION`) is pinned in **six** workflow files that
+   must be bumped together: this repository's `200-build-images.yml` (signs)
+   and `390-scan-images.yml` (re-verifies), and `210-deploy.yml` and
+   `220-fast-redeploy.yml` in *each* appliance (verify before deploy). Each
+   repository guards its own pins — `tests/unit/test_scan_workflow.py` here,
+   `scripts/ci/test_workflow_regressions.py` in both appliances — asserting
+   that its files agree with one another and that this file still names the
+   right number. Nothing compares the three repositories against each other,
+   so a bump is a human job in all three.
 
 ## AI engine rules
 

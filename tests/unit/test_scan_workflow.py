@@ -160,6 +160,43 @@ class TestPinsAgreeWithWorkflow200:
         )
         assert installer["with"]["cosign-release"] == "${{ env.COSIGN_VERSION }}"
 
+    def test_this_repository_holds_exactly_the_two_pins_claude_md_names(self) -> None:
+        """CORE ARCH-05. The cosign release is pinned in six workflow files across
+        three repositories, and only a human keeps them equal. The count was
+        documented as four, which is what you get by counting each appliance once
+        instead of counting files; a reader bumping "all four" would leave two
+        behind. Nothing here can see the appliances, so this asserts what this
+        repository can prove: which of its own files carry a pin, that they agree,
+        and that CLAUDE.md still names the right number and the right files.
+        """
+        pinned = {
+            path.name
+            for path in sorted(WORKFLOWS.glob("*.yml"))
+            if "COSIGN_VERSION:" in path.read_text(encoding="utf-8")
+        }
+
+        assert pinned == {BUILD_FILE.name, SCAN_FILE.name}, (
+            f"a workflow gained or lost a COSIGN_VERSION pin: {sorted(pinned)}. "
+            "Update CLAUDE.md contract item 5 and this test together."
+        )
+
+    def test_claude_md_names_every_file_that_carries_a_pin(self) -> None:
+        contract = (REPO_ROOT / "CLAUDE.md").read_text(encoding="utf-8")
+        here = {BUILD_FILE.name, SCAN_FILE.name}
+        # Two files here, and 210-deploy + 220-fast-redeploy in each of the two
+        # appliances. Those four are unreachable from this repository, so their
+        # own guards assert them; this asserts the number a reader bumps by.
+        appliance_files = {"210-deploy.yml", "220-fast-redeploy.yml"}
+        expected_total = len(here) + 2 * len(appliance_files)
+
+        assert expected_total == 6
+        assert "**six**" in contract, (
+            "CLAUDE.md contract item 5 must state how many files carry the pin"
+        )
+        for name in here | appliance_files:
+            stem = name.removesuffix(".yml")
+            assert stem in contract, f"CLAUDE.md does not name {name}"
+
     def test_the_verified_identity_is_workflow_200_on_main(self, scan: dict) -> None:
         identity = scan["env"]["IMAGE_SIGNING_IDENTITY"]
 

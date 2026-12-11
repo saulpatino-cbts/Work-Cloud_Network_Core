@@ -10,6 +10,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **A guard over this repository's `COSIGN_VERSION` pins, and the real count in `CLAUDE.md`**
+  (board [CORE ARCH-05](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/198)).
+  Contract item 5 said the cosign release is "pinned identically in all three, and again in
+  `390-scan-images` (four pins to bump together)". Four is what you get by counting each
+  appliance once; the pin lives in **six** files — `200-build-images.yml` and
+  `390-scan-images.yml` here, and `210-deploy.yml` and `220-fast-redeploy.yml` in *each*
+  appliance. A reader who bumped "all four" would have left two appliance workflows verifying
+  with an older cosign release than the one that signed the image. All six currently read
+  `v3.1.3`, so nothing was broken — the documentation was, and it is the only instruction a
+  person bumping the pin follows. `CLAUDE.md`, the `200` comment and the `390` comment now
+  name all six files. Two assertions in `tests/unit/test_scan_workflow.py` fail if a workflow
+  in this repository gains or loses a pin, or if `CLAUDE.md` stops naming the right count and
+  the right files; both were proved non-vacuous against mutants (wording reverted to "four";
+  a third pin added to `310-release-version.yml`). **Not covered:** nothing compares the three
+  repositories against each other — each guards only its own files, because no repository can
+  read another's tree in CI. Keeping the six equal is still a human job, and the appliances
+  carry the matching guard under board AWS ARCH-28 and AZURE ARCH-18.
 - **The core gains `380-project-board`, and 380 no longer fails an item in any repository**
   (board issue #162).
   The board is user-owned, and a GitHub App installation token cannot write a user-owned

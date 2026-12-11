@@ -56,8 +56,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # cosign release that signs every image; both appliances verify with the same
-  # release (COSIGN_VERSION in their 210/220), as does 390. Bump all four together.
+  # cosign release that signs every image. One of SIX pins that move together
+  # (CLAUDE.md contract item 5): this file and 390-scan-images here, plus
+  # 210-deploy and 220-fast-redeploy in each of the two appliances.
   COSIGN_VERSION: v3.1.3
 
 # No workflow-wide grants: each job declares the least it needs below. The build

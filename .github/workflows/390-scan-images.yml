@@ -73,9 +73,9 @@ permissions:
   contents: read
 
 env:
-  # cosign release that verifies every image. This is the FOURTH pin to bump
-  # together with the others named in CLAUDE.md (contract item 5): 200-build-images
-  # (signs) and both appliances' 210/220 (verify) carry the same release.
+  # cosign release that verifies every image. One of SIX pins that move together
+  # (CLAUDE.md contract item 5): 200-build-images here (signs), and 210-deploy
+  # and 220-fast-redeploy in each of the two appliances (verify).
   COSIGN_VERSION: v3.1.3
   # Grype release the scan runs. It is pinned here, and not left to the action's
   # default, because the action fetches Grype's installer by this release tag and runs

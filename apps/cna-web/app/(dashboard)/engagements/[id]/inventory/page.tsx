@@ -4,6 +4,7 @@ import { notFound } from "next/navigation";
 import Link from "next/link";
 import { EmptyState } from "@/components/ui/empty-state";
 import { summarizeErrorText } from "@/lib/summarize-error";
+import { AZURE_DISCOVERY_REQUIRED_ROLE } from "@/lib/azure-discovery-permissions";
 
 interface PageProps {
   params: Promise<{ id: string }>;
@@ -422,7 +423,7 @@ export default async function InventoryPage({ params }: PageProps) {
           <p className="text-sm font-semibold text-red-400">Discovery blocked on {subs.filter((s) => s.discovery_blocked).length} subscription(s)</p>
           <p className="mt-1 text-xs text-red-400/80">
             The service principal was found and authenticated, but ARM returned an error when listing network resources.
-            The most common cause is missing <strong>Reader</strong> role on the subscription or its resource groups.
+            The most common cause is a missing <strong>{AZURE_DISCOVERY_REQUIRED_ROLE}</strong> role on the subscription or its resource groups.
             Check the error below and re-run discovery after granting access.
           </p>
           {subs.filter((s) => s.discovery_blocked && s.block_reason).map((s) => (

@@ -6,6 +6,10 @@ import { StatusBadge } from "@/components/ui/status-badge";
 import { getMergedTopology } from "../presentation/_lib/get-merged-topology";
 import { EmptyState } from "@/components/ui/empty-state";
 import {
+  AZURE_COST_QUERY_PERMISSION,
+  AZURE_DISCOVERY_REQUIRED_ROLE,
+} from "@/lib/azure-discovery-permissions";
+import {
   buildChargeableInventory,
   buildEgressSpend,
   formatUsd,
@@ -81,7 +85,9 @@ export default async function FinOpsPage({ params }: PageProps) {
           <EmptyState variant="inline" title="No measured spend yet">
             Month-to-date egress actuals are pulled from the Azure Cost Management API (Bandwidth
             and Virtual Network meters) during discovery. Re-run discovery with a credential that
-            has Cost Management Reader to populate this section.
+            has {AZURE_DISCOVERY_REQUIRED_ROLE} on the subscription — it covers the cost query
+            ({AZURE_COST_QUERY_PERMISSION}). If this stays empty with that role assigned, your
+            billing account may be configured to hide charges from subscription-scope roles.
           </EmptyState>
         ) : (
           <div className="overflow-x-auto">

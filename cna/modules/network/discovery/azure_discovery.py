@@ -84,6 +84,11 @@ from cna.core.topology_schema import (
     VNet,
     VNetPeering,
 )
+from cna.modules.network.discovery.azure_permissions import (
+    AZURE_COST_QUERY_PERMISSION,
+    AZURE_DISCOVERY_REQUIRED_ROLE,
+    AZURE_DISCOVERY_REQUIRED_ROLE_SCOPE,
+)
 
 logger = logging.getLogger("cna.discovery.azure")
 
@@ -297,7 +302,8 @@ class AzureDiscovery:
             except Exception as e:
                 self._progress(
                     f"Pre-check: subscription {sub_id} NOT accessible — {e}. "
-                    f"Verify SP has Reader role on this subscription."
+                    f"Verify SP has the {AZURE_DISCOVERY_REQUIRED_ROLE} role on this "
+                    f"{AZURE_DISCOVERY_REQUIRED_ROLE_SCOPE}."
                 )
 
     # ------------------------------------------------------------------ subscriptions
@@ -1926,7 +1932,8 @@ class AzureDiscovery:
           5. DDoS: IfUnderDDoSAttack + DdosPacketsDropped on public IPs
           6. VNet IP space: computed from existing CIDR data (no API call)
           7. NTA east-west / north-south bytes: Log Analytics AzureNetworkAnalytics_CL query
-          8. Cost Management: Microsoft.Network MTD egress spend (Billing Reader)
+          8. Cost Management: Microsoft.Network MTD egress spend
+             (Microsoft.CostManagement/query/read — covered by Reader)
           9. App Gateway: CapacityUnits + BackendLastByteResponseTime + request counts
         """
         import datetime as _dt
@@ -2279,7 +2286,13 @@ class AzureDiscovery:
         except ImportError:
             logger.debug("[%s] azure-mgmt-costmanagement not installed; cost query skipped", sub_id)
         except Exception as e:
-            logger.debug("[%s] Cost Management query failed: %s", sub_id, e)
+            logger.debug(
+                "[%s] Cost Management query failed (needs %s, which %s covers): %s",
+                sub_id,
+                AZURE_COST_QUERY_PERMISSION,
+                AZURE_DISCOVERY_REQUIRED_ROLE,
+                e,
+            )
 
     def _collect_appgw_metrics(self, sub_id, appgws, monitor, timespan, metrics) -> None:
         if monitor is None:
@@ -2523,7 +2536,8 @@ class AzureDiscovery:
                     )
                     self._progress(
                         f"  subscriptions.get({sub_id}) failed — proceeding with "
-                        f"discovery anyway (SP may have network-only Reader)."
+                        f"discovery anyway (SP may have network-only "
+                        f"{AZURE_DISCOVERY_REQUIRED_ROLE})."
                     )
         else:
             # No filter — list all accessible subscriptions in the tenant.

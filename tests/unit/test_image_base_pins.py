@@ -67,5 +67,8 @@ def test_web_stages_share_a_digest_pinned_patched_node() -> None:
         assert version >= (26, 13, 1), (path, version)  # Fixes seven HIGH Node CVEs in 26.13.0.
         references.add(match[1])
         names.add(match[5])
-    assert names == {"deps", "builder", "migrator", "runner"}
+    # `prod-deps` is the lockfile-backed `npm ci --omit=dev` tree the migrator
+    # ships (TODO.md T-716); it shares the one pinned node digest like every
+    # other stage.
+    assert names == {"deps", "prod-deps", "builder", "migrator", "runner"}
     assert len(references) == 1, references

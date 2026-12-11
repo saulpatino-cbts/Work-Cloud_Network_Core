@@ -325,6 +325,168 @@ jobs:
           fi
           echo "OK: ${{ matrix.key }} runs as $USER"
 
+      # TODO.md T-716. tests/unit/test_export_pipeline.py::TestRealDrawioExport
+      # skips wherever `drawio` is absent, which is every runner and every
+      # developer machine — so the headless export chain (draw.io desktop +
+      # xvfb-run + scripts/drawio-headless.sh) has never actually been exercised
+      # by CI, and CNA-0.90 shipped encyclopedia reports whose diagrams silently
+      # degraded. The CLI exists only in the API image, which ships no pytest and
+      # no pip, so the driver is a plain script mounted read-only and run with the
+      # image's own interpreter; it fails rather than skips when `drawio` is
+      # missing. Needs no network and no credentials.
+      - name: Smoke test — real draw.io export chain (API image)
+        if: matrix.key == 'api'
+        run: |
+          # `python -I`: the mounted directory would otherwise be sys.path[0],
+          # so a future scripts/ci/<stdlib name>.py would shadow a stdlib module
+          # for this run.
+          docker run --rm \
+            -v "$PWD/scripts/ci:/smoke:ro" \
+            --entrypoint python \
+            cna-ci:api -I /smoke/drawio_export_smoke.py
+
+      # TODO.md T-716. The migrator image's entrypoint is the only thing that
+      # ever runs `prisma migrate deploy`, and nothing proved the pruned
+      # production tree still carries a working CLI. No database here (that is
+      # the `migrations` job below): a `migrate deploy` that gets as far as
+      # failing to reach a host has already resolved the CLI, loaded the schema
+      # and started the schema engine.
+      - name: Smoke test — migrator image's Prisma CLI resolves
+        if: matrix.key == 'migrator'
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint node cna-ci:migrator node_modules/.bin/prisma --version
+
+          echo "--- the generated Prisma client loads from the merged tree ---"
+          # node_modules comes from prod-deps, .prisma from builder;
+          # prisma/seed-local-admin.js requires @prisma/client out of the join.
+          docker run --rm --entrypoint node cna-ci:migrator \
+            -e "const c = require('@prisma/client'); new c.PrismaClient(); console.log('generated Prisma client loads:', c.Prisma.prismaVersion.client);"
+
+          echo "--- dev dependencies must not be present ---"
+          for package in eslint typescript vite vitest; do
+            if docker run --rm --entrypoint sh cna-ci:migrator \
+                 -c "[ -d node_modules/${package} ]"; then
+              echo "FAIL: development dependency '${package}' shipped in the migrator image"
+              exit 1
+            fi
+            echo "OK: ${package} absent"
+          done
+
+          echo "--- no minimatch / brace-expansion copies at all ---"
+          # The packages 390-scan-images kept reporting against this image; they
+          # reached it only through the dev set. Change this expectation
+          # deliberately if a production dependency ever introduces one.
+          found=$(docker run --rm --entrypoint sh cna-ci:migrator \
+            -c 'find node_modules -type d \( -name minimatch -o -name brace-expansion \) | sort')
+          if [ -n "$found" ]; then
+            echo "$found"
+            echo "FAIL: the migrator image ships minimatch / brace-expansion copies"
+            exit 1
+          fi
+          echo "OK: none present"
+
+  # ------------------------------------------------------------------
+  # 5c. Prisma migrations against a real PostgreSQL (TODO.md T-716)
+  # ------------------------------------------------------------------
+  # Until now no job ever applied a migration: `prisma migrate deploy` ran for
+  # the first time against a customer appliance's database, from workflow 210 in
+  # the appliance repositories. A migration that did not apply — a bad SQL
+  # statement, a migration added without its schema change, two migrations that
+  # conflict — was found there, not here.
+  #
+  # Empty database only. The issue also asks for a restore of a v0.8 snapshot;
+  # this repository holds no such dump (no fixture under prisma/, no seed beyond
+  # seed-local-admin.js), and inventing one would test a fiction. Adding a real
+  # anonymised snapshot is follow-up work.
+  #
+  # Postgres 16 is what both appliances provision (`postgres_major_version`), and
+  # the service image is digest-pinned like every other image this repository
+  # runs. `POSTGRES_HOST_AUTH_METHOD: trust` so the workflow holds no password at
+  # all, which beats a constant committed next to it; the database is empty and
+  # the container is job-scoped. That trade depends on `runs-on: ubuntu-latest` —
+  # an ephemeral, single-tenant VM. Moving this job to a self-hosted or shared
+  # runner exposes a password-less superuser on 5432 for the job's duration, so
+  # the auth method has to be revisited in the same change.
+  migrations:
+    name: Prisma Migrations (PostgreSQL 16)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [web]
+    services:
+      postgres:
+        image: postgres:16.16-alpine@sha256:a0aa83bb6b608d6d3471e79745b6be0fd25f09d1ae6a2ad87bb4b0074816ffbf
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: cna_migrations
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # No credential: the service trusts local connections (see above).
+      DATABASE_URL: postgresql://postgres@127.0.0.1:5432/cna_migrations?sslmode=disable
+    defaults:
+      run:
+        working-directory: apps/cna-web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Cache npm
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.npm
+          key: web-npm-${{ hashFiles('apps/cna-web/package-lock.json') }}
+      - name: Install
+        run: npm ci --no-audit --no-fund
+      - name: Generate the Prisma client
+        # seed-local-admin.js requires @prisma/client, exactly as the migrator
+        # image does after its builder-generated client is copied in.
+        run: npx prisma generate
+
+      # The migrator image's own entrypoint, not a hand-written equivalent: a
+      # change to prisma/migrate.sh is covered here too.
+      - name: Apply every migration to an empty database (prisma/migrate.sh)
+        run: sh prisma/migrate.sh
+
+      - name: Re-running the entrypoint is a no-op
+        # The appliances run the migrator once per deploy, so every deploy after
+        # the first re-applies nothing. A migration that is not idempotent at the
+        # `migrate deploy` level shows up here, not in production.
+        run: sh prisma/migrate.sh
+
+      - name: Report drift between the migrations and schema.prisma
+        # `migrate deploy` applies the migration SQL and never looks at the
+        # datamodel, so a model edited without a matching migration deploys
+        # cleanly and then fails at the first query.
+        #
+        # NOT GATING YET, deliberately. This repository already carries drift at
+        # the commit that added this step: the array columns of `CloudCredential`
+        # have a default in the migration SQL that `schema.prisma` does not
+        # declare, and `Finding` has an index the datamodel dropped without a
+        # migration. Closing that needs a new migration and its own review, so
+        # this step reports and the follow-up board item turns it into a gate.
+        #
+        # `--from-schema-datasource` reads the database the previous step just
+        # migrated, so no shadow database is needed. `--exit-code` returns 2 when
+        # a difference exists.
+        # `continue-on-error` is the ONLY thing holding this open. The command is
+        # not softened with `|| true`, so the step shows red and removing this
+        # line really does gate — a reporting control that reads as present and
+        # silently is not is the failure the detect-secrets job note above warns
+        # about.
+        continue-on-error: true
+        run: |
+          npx prisma migrate diff \
+            --from-schema-datasource prisma/schema.prisma \
+            --to-schema-datamodel prisma/schema.prisma \
+            --exit-code
+
+      - name: The applied state matches the migration history
+        run: npx prisma migrate status
+
   # ------------------------------------------------------------------
   # 6. Python lockfile consistency (TODO.md T-702)
   # ------------------------------------------------------------------

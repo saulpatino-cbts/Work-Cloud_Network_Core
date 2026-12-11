@@ -53,6 +53,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Obsidian knowledge vault as a deliverable format** (`BUILD-02` phase 1; spec at `.kiro/specs/obsidian-second-brain/`). A new `ObsidianVaultRenderer` (`cna/report_engine/obsidian_vault.py`) turns a reviewed `FindingsReport` into an Obsidian vault — a folder of linked Markdown notes (one per finding, affected resource, recommendation and framework, plus a README entry note) that opens as a navigable knowledge graph and also reads as plain Markdown in any editor. Finding notes carry YAML front-matter (severity, cloud, domain, framework) and keep observed facts separate from recommendations (DD-002); cost figures keep their `[VERIFY]` marker; no secret is ever written. It is a new renderer in the existing pipeline — opt-in via `RenderOptions.render_obsidian` (default off), gated by the same `DD-009` review gate as every other format, recorded in the `DeliverableManifest` as `format="obsidian"`, and shipped as a `<engagement_id>_vault_<ts>.zip` the delivery portal uploads (`.zip` added to the portal's content-type map). The vault absorbs the former Phase E knowledge-transfer package: its README is the how-to-read guide and its `Frameworks/` notes are the framework links per finding (the `knowledge_transfer.py` stub now points at the renderer). 14 unit tests cover structure, front-matter, the observed/recommended split, the cost marker, a wiki-link audit, the zip, the pipeline manifest record, the review-gate block and write-isolation. The AI second-brain half of `BUILD-02` (retrieval from a per-customer vault) is designed but gated on a privacy review and not built. Core-only; no appliance change.
 
 ### Security
+- **The migrator image ships production dependencies only** (`TODO.md` → T-716, board `CORE T-716`).
+  The stage copied the builder's whole `node_modules`, so `eslint`, `typescript`, `vite`, `vitest`
+  and every transitive `minimatch` / `brace-expansion` copy reached Docker Hub inside an image
+  whose only job is `prisma migrate deploy` — and `390-scan-images` reported them. A new
+  `prod-deps` stage in `apps/cna-web/Dockerfile` runs `npm ci --omit=dev --legacy-peer-deps`
+  against the same lockfile, and the migrator copies that tree plus the builder's generated
+  Prisma client. `prisma` moved from `devDependencies` to `dependencies` in
+  `apps/cna-web/package.json` (and the lockfile was regenerated) because the entrypoint runs
+  `node_modules/.bin/prisma`; nothing else moved, and the web runner stage still copies only
+  `.prisma` and `@prisma`, so the CLI still never reaches the runtime image. Locally: 497 → 228
+  installed packages, `node_modules` 1009.8 MB → 831.0 MB, image 1.57 GB → 1.34 GB, no
+  `minimatch` anywhere in the tree, Prisma CLI 6.19.3 still resolves, and the entrypoint applied
+  all 16 migrations to a real PostgreSQL 16 and then re-ran as a no-op. Note for reviewers:
+  `200`'s `npm audit --omit=dev` now covers the Prisma CLI tree, which is what the image actually
+  ships.
 - **The four application roles are now enforced** (`CORE ARCH-04`, issue #194). `UserRole`
   (`ANALYST`, `REVIEWER`, `CLIENT`, `ADMIN`) existed on both `User` and `EngagementMember` since the
   first schema, but outside three hand-written platform-`ADMIN` checks (admin AI engine, admin

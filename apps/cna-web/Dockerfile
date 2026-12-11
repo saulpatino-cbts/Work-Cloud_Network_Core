@@ -8,7 +8,30 @@ RUN apk add --no-cache libc6-compat
 COPY package.json package-lock.json* ./
 RUN npm ci --legacy-peer-deps
 
-# ── Stage 2: builder ─────────────────────────────────────────────────────────
+# ── Stage 2: prod-deps ───────────────────────────────────────────────────────
+# The same lockfile, resolved without the dev set: `npm ci --omit=dev` installs
+# exactly package-lock.json's production tree, so the migrator image below
+# carries no eslint, typescript, vite or vitest — and none of their transitive
+# minimatch/brace-expansion copies, which 390-scan-images kept reporting against
+# an image that never runs a linter (TODO.md T-716). `prisma` is a production
+# dependency in package.json precisely because of this stage: the migrator's
+# entrypoint runs `node_modules/.bin/prisma migrate deploy`, so the CLI and its
+# whole hoisted tree (@prisma/config, @prisma/engines, c12, effect, …) must
+# survive the prune. Nothing else moved: the web runner stage copies only
+# .prisma and @prisma, so the CLI still never reaches the runtime image.
+#
+# --legacy-peer-deps as in the deps stage above; `npm ci` is lockfile-only and
+# fails rather than silently re-resolving, so this tree and the deps tree are
+# the same resolution minus the dev set.
+FROM node:26.13.1-alpine@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5 AS prod-deps
+WORKDIR /app
+
+RUN apk add --no-cache libc6-compat
+
+COPY package.json package-lock.json* ./
+RUN npm ci --omit=dev --legacy-peer-deps
+
+# ── Stage 3: builder ─────────────────────────────────────────────────────────
 FROM node:26.13.1-alpine@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5 AS builder
 WORKDIR /app
 
@@ -27,7 +50,7 @@ ENV NEXT_TELEMETRY_DISABLED=1
 
 RUN npm run build
 
-# ── Stage 3: migrator ─────────────────────────────────────────────────────────
+# ── Stage 4: migrator ─────────────────────────────────────────────────────────
 # Standalone image used exclusively to run `prisma migrate deploy` once per
 # deployment (via workflow 210). Keeping CLI deps out of the runtime image avoids
 # chasing Prisma's transitive dep tree (effect, fast-check, etc.) across upgrades.
@@ -65,11 +88,23 @@ RUN addgroup --system --gid 1001 nodejs \
 # (c12, effect, deepmerge-ts, empathic) and @prisma/engines (fetch-engine,
 # get-platform, debug), and npm hoists all of those to the top-level
 # node_modules rather than nesting them under prisma/ or @prisma/. Copying only a
-# subset breaks the CLI at runtime, so copy the whole tree — the security win of
-# IMG-002 is the non-root USER below, which we keep. seed-local-admin.js also
-# needs @prisma/client from this tree.
+# hand-picked subset breaks the CLI at runtime, so take a whole tree — but the
+# PRODUCTION tree from prod-deps, not the builder's, so the dev set stays out
+# (TODO.md T-716). seed-local-admin.js also needs @prisma/client from this tree.
 COPY --from=builder --chown=nextjs:nodejs /app/prisma ./prisma
-COPY --from=builder --chown=nextjs:nodejs /app/node_modules ./node_modules
+COPY --from=prod-deps --chown=nextjs:nodejs /app/node_modules ./node_modules
+
+# The generated Prisma client, over the production tree. `npm ci` in prod-deps
+# runs @prisma/client's postinstall with no schema in the context, so it leaves
+# only a stub; the real client is what `npx prisma generate` produced in the
+# builder from prisma/schema.prisma. `migrate deploy` does not need it,
+# seed-local-admin.js (`require("@prisma/client")`) does.
+#
+# The stub is removed rather than copied over: COPY of a directory merges, so a
+# file the stub wrote and the real client does not would survive and could
+# shadow resolution. Two stages' trees meet here, so leave nothing ambiguous.
+RUN rm -rf ./node_modules/.prisma
+COPY --from=builder --chown=nextjs:nodejs /app/node_modules/.prisma ./node_modules/.prisma
 
 # Small, reviewable entrypoint copied executable, replacing the inline sh -c.
 COPY --chmod=755 prisma/migrate.sh ./prisma/migrate.sh
@@ -81,7 +116,7 @@ USER nextjs
 
 CMD ["./prisma/migrate.sh"]
 
-# ── Stage 4: runner ──────────────────────────────────────────────────────────
+# ── Stage 5: runner ──────────────────────────────────────────────────────────
 FROM node:26.13.1-alpine@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5 AS runner
 WORKDIR /app
 

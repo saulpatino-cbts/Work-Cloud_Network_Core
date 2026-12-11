@@ -366,6 +366,35 @@ class TestScanner:
         for step in passes:
             assert step["with"]["grype-version"] == "${{ env.GRYPE_VERSION }}"
 
+    def test_the_action_version_the_grype_pin_claims_is_the_one_actually_pinned(self) -> None:
+        """The `GRYPE_VERSION` comment names an action release; hold it to the pin.
+
+        `GRYPE_VERSION` says which Grype the action is asked to fetch, and it is
+        chosen to equal that action release's own default. Dependabot bumps the
+        `anchore/scan-action` digest and cannot see `GRYPE_VERSION`, so it moved
+        the action from v7.4.2 to v7.4.3 and left the Grype pin on v0.118.0 while
+        v7.4.3 defaults to v0.122.1 -- the fetched release and the bundled
+        installer disagreed, and nothing said so.
+
+        The two cannot be compared offline (the action's default lives in its own
+        repository), but the claim in the comment can be. When Dependabot next
+        bumps the action alone, the `# vX.Y.Z` on the pin stops matching the
+        version this comment names and the build fails here, which is the moment
+        to look up that release's default and move `GRYPE_VERSION` with it.
+        """
+        text = SCAN_FILE.read_text(encoding="utf-8")
+
+        claimed = re.search(r"default of the pinned anchore/scan-action (v\d+\.\d+\.\d+)", text)
+        assert claimed, "the GRYPE_VERSION comment must name the scan-action release it tracks"
+
+        pinned = set(re.findall(r"anchore/scan-action@[0-9a-f]{40}\s+#\s*(v\d+\.\d+\.\d+)", text))
+        assert pinned, "every anchore/scan-action pin must carry a # vX.Y.Z comment"
+        assert pinned == {claimed.group(1)}, (
+            f"the GRYPE_VERSION comment tracks anchore/scan-action {claimed.group(1)}, "
+            f"but the pinned action is {sorted(pinned)}. Check that release's default "
+            f"Grype version (GrypeVersion.js) and move GRYPE_VERSION with it."
+        )
+
     def test_the_policy_step_reads_the_full_report_with_the_workflow_threshold(
         self, scan: dict
     ) -> None:

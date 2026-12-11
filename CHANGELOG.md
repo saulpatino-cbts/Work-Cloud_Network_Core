@@ -17,8 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   appliance once; the pin lives in **six** files — `200-build-images.yml` and
   `390-scan-images.yml` here, and `210-deploy.yml` and `220-fast-redeploy.yml` in *each*
   appliance. A reader who bumped "all four" would have left two appliance workflows verifying
-  with an older cosign release than the one that signed the image. All six currently read
-  `v3.1.3`, so nothing was broken — the documentation was, and it is the only instruction a
+  with an older cosign release than the one that signed the image. All six read `v3.1.3` when
+  that was written, so nothing was broken — the documentation was, and it is the only instruction a
   person bumping the pin follows. `CLAUDE.md`, the `200` comment and the `390` comment now
   name all six files. Two assertions in `tests/unit/test_scan_workflow.py` fail if a workflow
   in this repository gains or loses a pin, or if `CLAUDE.md` stops naming the right count and
@@ -70,6 +70,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Obsidian knowledge vault as a deliverable format** (`BUILD-02` phase 1; spec at `.kiro/specs/obsidian-second-brain/`). A new `ObsidianVaultRenderer` (`cna/report_engine/obsidian_vault.py`) turns a reviewed `FindingsReport` into an Obsidian vault — a folder of linked Markdown notes (one per finding, affected resource, recommendation and framework, plus a README entry note) that opens as a navigable knowledge graph and also reads as plain Markdown in any editor. Finding notes carry YAML front-matter (severity, cloud, domain, framework) and keep observed facts separate from recommendations (DD-002); cost figures keep their `[VERIFY]` marker; no secret is ever written. It is a new renderer in the existing pipeline — opt-in via `RenderOptions.render_obsidian` (default off), gated by the same `DD-009` review gate as every other format, recorded in the `DeliverableManifest` as `format="obsidian"`, and shipped as a `<engagement_id>_vault_<ts>.zip` the delivery portal uploads (`.zip` added to the portal's content-type map). The vault absorbs the former Phase E knowledge-transfer package: its README is the how-to-read guide and its `Frameworks/` notes are the framework links per finding (the `knowledge_transfer.py` stub now points at the renderer). 14 unit tests cover structure, front-matter, the observed/recommended split, the cost marker, a wiki-link audit, the zip, the pipeline manifest record, the review-gate block and write-isolation. The AI second-brain half of `BUILD-02` (retrieval from a per-customer vault) is designed but gated on a privacy review and not built. Core-only; no appliance change.
 
 ### Security
+- **cosign `v3.1.3` → `v3.1.6` in all six pins, and Grype `v0.118.0` → `v0.122.1`.** cosign
+  v3.1.6 fixes four advisories, and two of them are about the path this platform's deploy gate
+  stands on. [GHSA-m887-h3mp-ww97](https://github.com/sigstore/cosign/security/advisories/GHSA-m887-h3mp-ww97):
+  for an attestation in the legacy `sha256-<digest>.att` format — the format `cosign attest`
+  writes here — cosign read the DSSE envelope with two different JSON decoders, one
+  case-insensitive. An envelope carrying both `"payload"` and `"Payload"` is verified on one
+  and type-checked and policy-checked on the other, so whoever can write to the registry can
+  make `cosign verify-attestation --type slsaprovenance02` succeed over a predicate the signer
+  never signed. The reporter's own proof of concept defeats a policy that pins
+  `predicate.builder.id`, which is exactly what the appliances check, and it needs no key: one
+  genuine DSSE envelope on the image is enough, and a plain `cosign sign` by this repository
+  leaves one.
+  [GHSA-vv3j-mww7-7h5p](https://github.com/sigstore/cosign/security/advisories/GHSA-vv3j-mww7-7h5p)
+  is the same shape for RFC3161 timestamps on attestations. The other two
+  ([GHSA-2x42-5f92-cm4x](https://github.com/sigstore/cosign/security/advisories/GHSA-2x42-5f92-cm4x),
+  [GHSA-8984-84r5-8mvx](https://github.com/sigstore/cosign/security/advisories/GHSA-8984-84r5-8mvx))
+  cover local OCI layouts and `cosign verify` accepting an image that the trusted identity had
+  only attested, never signed; neither is reachable from these workflows, which verify remote
+  digests and check the signature and the attestation separately.
+  All six pins move together (contract item 5): `200-build-images.yml` and `390-scan-images.yml`
+  here, `210-deploy.yml` and `220-fast-redeploy.yml` in each appliance. The appliance pull
+  requests are linked to this one; a signature made by v3.1.3 verifies under v3.1.6, and that
+  was not assumed — see the verification note below.
+  **Grype `v0.118.0` → `v0.122.1`, which also repairs a drift that had already happened.**
+  `GRYPE_VERSION` is pinned deliberately rather than left to the action's default, and is
+  chosen to equal that default. Dependabot bumped `anchore/scan-action` from v7.4.2 to v7.4.3
+  and cannot see `GRYPE_VERSION`, so the pin stayed at v0.118.0 while the action it runs
+  through defaults to v0.122.1: the bundled installer and the release the action was asked to
+  fetch disagreed, and nothing reported it. The comment in `390` claiming which action release
+  the pin tracks is now asserted against the pin itself
+  (`tests/unit/test_scan_workflow.py::TestScanner::test_the_action_version_the_grype_pin_claims_is_the_one_actually_pinned`),
+  so the next bump of the action alone fails the build instead of drifting. v7.4.3 also removes
+  a mutable `install.sh` reference from the action's own supply chain.
 - **The migrator image ships production dependencies only** (`TODO.md` → T-716, board `CORE T-716`).
   The stage copied the builder's whole `node_modules`, so `eslint`, `typescript`, `vite`, `vitest`
   and every transitive `minimatch` / `brace-expansion` copy reached Docker Hub inside an image

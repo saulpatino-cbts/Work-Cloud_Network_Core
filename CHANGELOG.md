@@ -10,26 +10,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **Migration and image smoke tests in CI** (`TODO.md` → T-716, board `CORE T-716`).
-  `300-test-codebase.yml` gains a `migrations` job: a digest-pinned PostgreSQL 16 service
-  (the major version both appliances provision), against which `prisma/migrate.sh` — the
-  migrator image's own entrypoint — applies all 16 migrations to an empty database, is run a
-  second time to prove it is a no-op, and is followed by `prisma migrate status`. Until now
-  `prisma migrate deploy` ran for the first time against a customer appliance's database from
-  workflow `210`. A non-gating step reports drift between `prisma/migrations` and
-  `prisma/schema.prisma`; the repository already carries drift at this commit (`CloudCredential`
-  array-column defaults, a `Finding` index), so clearing it and making the step a gate is
-  follow-up work. The **v0.8 snapshot** half of the issue is **not done**: this repository holds
-  no such dump, and a fabricated one would test a fiction.
-  `300` also now runs the real headless draw.io export chain inside the built API image
-  (`scripts/ci/drawio_export_smoke.py`, a pytest-free driver for the two assertions in
-  `TestRealDrawioExport`, which skips everywhere the CLI is absent and so had never run), and
-  checks that the migrator image's Prisma CLI resolves and that no dev dependency shipped.
-  `200-build-images.yml` now starts the **API** image (`/health` answers) and the **migrator**
-  image (CLI version, no dev dependencies, entrypoint reaching `P1001`) before either is signed
-  or tagged; previously only the web image was ever started. The `210` rollback half of the issue
-  belongs to the appliance repositories — the core owns no `210` — and is left for an appliance
-  issue.
+- **The core gains `380-project-board`, and 380 no longer fails an item in any repository**
+  (board issue #162).
+  The board is user-owned, and a GitHub App installation token cannot write a user-owned
+  Projects v2 board: `gh project item-add` exits non-zero with `unknown owner type`. The add
+  step let that exit propagate, so every newly opened issue and pull request got a red
+  `380 · Project Board` run that said nothing about the item. Every run that reached the add has failed in both appliances — 38 of 38 in AWS, 26 of 26 in Azure, with 74 and 51 more skipped for an unset board variable. 380 is bookkeeping and
+  gates nothing, so a board that will not accept the item is now a `::warning::` carrying
+  `gh`'s own message, and the run succeeds. The entitlement gap is unchanged and board issue
+  #162 stays open; this stops it reporting as a build failure, and it does not file the items.
+  A failure that is *not* that gap says so instead of citing #162, a malformed
+  `PROJECT_BOARD_URL` still fails the run, and a credential pasted into that variable is
+  redacted before it reaches the log (a repository variable is never masked the way a secret
+  is). The success line also reported nothing useful: it read `.content.url`, which belongs to
+  `item-list`'s shape, while `item-add` exports `{id, title, body, type, url}` — so jq returned
+  null and the item URL was silently dropped. Eight cases in `tests/unit/test_project_board_workflow.py` run the step's own shell
+  body against a mocked `gh`; reverting the step fails two of them, and the field set is pinned
+  separately. The job, its `contents: read` permission and its shell body are byte-identical in all three repositories, the header comment aside. `CLAUDE.md`'s workflow-ownership list is updated: the core now owns `380` as well.
 - **Prepared optional Docker Scout review:** `390-scout-review.yml` is a separate
   main-only manual workflow over the five immutable catalog digests, pinned to
   Scout action v1.29.0. It requires approved `SCOUT_DOCKERHUB_USER` /

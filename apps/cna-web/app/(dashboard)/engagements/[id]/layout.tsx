@@ -1,5 +1,5 @@
-import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
+import { requireEngagement } from "@/lib/engagement-authz";
 import { notFound } from "next/navigation";
 import Link from "next/link";
 import { StatusBadge } from "@/components/ui/status-badge";
@@ -13,17 +13,15 @@ interface LayoutProps {
 
 export default async function EngagementLayout({ children, params }: LayoutProps) {
   const { id } = await params;
-  const session = await auth();
+
+  await requireEngagement(id, "engagement:read");
 
   const engagement = await prisma.engagement.findUnique({
     where: { id },
-    include: { members: true },
+    select: { name: true, clientOrg: true, status: true },
   });
 
   if (!engagement) notFound();
-
-  const isMember = engagement.members.some((m) => m.userId === session?.user?.id);
-  if (!isMember) notFound();
 
   return (
     <div className="flex min-h-[calc(100vh-5rem)] flex-col">

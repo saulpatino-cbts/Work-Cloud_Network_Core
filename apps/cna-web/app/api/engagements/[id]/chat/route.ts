@@ -1,4 +1,4 @@
-import { auth } from "@/lib/auth";
+import { authorizeEngagement, requireSession } from "@/lib/engagement-authz";
 import { prisma } from "@/lib/prisma";
 import { sanitizeBackendDetail } from "@/lib/summarize-error";
 import { apiHeaders } from "@/lib/api-client";
@@ -14,8 +14,8 @@ export async function POST(
   req: Request,
   { params }: { params: Promise<{ id: string }> },
 ) {
-  const session = await auth();
-  if (!session?.user?.id) {
+  const caller = await requireSession();
+  if (!caller) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
@@ -23,13 +23,15 @@ export async function POST(
 
   const engagement = await prisma.engagement.findUnique({
     where: { id },
-    include: { members: true },
+    select: { id: true },
   });
   if (!engagement) {
     return NextResponse.json({ error: "Not found" }, { status: 404 });
   }
-  const isMember = engagement.members.some((m) => m.userId === session.user!.id);
-  if (!isMember) {
+
+  // The copilot answers over every finding in the engagement, published or not.
+  const gate = await authorizeEngagement(id, "engagement:readInternal", caller);
+  if (!gate.ok) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
 

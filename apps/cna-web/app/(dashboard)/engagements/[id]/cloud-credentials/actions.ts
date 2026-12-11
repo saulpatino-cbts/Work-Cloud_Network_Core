@@ -1,6 +1,7 @@
 "use server";
 
-import { auth } from "@/lib/auth";
+import { authorizeAnyEngagement, authorizeEngagement, denialMessage } from "@/lib/engagement-authz";
+import { checkRateLimit } from "@/lib/rate-limit";
 import { prisma } from "@/lib/prisma";
 import { encrypt } from "@/lib/crypto";
 import { sanitizeBackendDetail } from "@/lib/summarize-error";
@@ -13,9 +14,6 @@ export async function addCloudCredential(
   _prev: { error?: string; success?: boolean } | null,
   formData: FormData,
 ): Promise<{ error?: string; success?: boolean }> {
-  const session = await auth();
-  if (!session?.user?.id) return { error: "Not authenticated." };
-
   const engagementId = formData.get("engagementId") as string | null;
   const label = (formData.get("label") as string | null)?.trim() ?? "";
   const tenantId = (formData.get("tenantId") as string | null)?.trim() ?? "";
@@ -30,10 +28,8 @@ export async function addCloudCredential(
     return { error: "Service Principal Client ID and Secret are required." };
   }
 
-  const member = await prisma.engagementMember.findUnique({
-    where: { engagementId_userId: { engagementId, userId: session.user.id } },
-  });
-  if (!member) return { error: "Access denied." };
+  const gate = await authorizeEngagement(engagementId, "credential:manage");
+  if (!gate.ok) return { error: denialMessage(gate) };
 
   const subscriptionIds = subscriptionIdsRaw
     ? subscriptionIdsRaw.split(",").map((s) => s.trim()).filter(Boolean)
@@ -73,9 +69,6 @@ export async function addBulkCredentials(params: {
   spClientSecret: string;
   subscriptions: { name: string; subscriptionId: string; tenantId?: string }[];
 }): Promise<{ error?: string; success?: boolean; count?: number }> {
-  const session = await auth();
-  if (!session?.user?.id) return { error: "Not authenticated." };
-
   const { engagementId, tenantId, spClientId, spClientSecret, subscriptions } = params;
 
   if (!engagementId || !tenantId || !spClientId || !spClientSecret) {
@@ -85,10 +78,8 @@ export async function addBulkCredentials(params: {
     return { error: "Add at least one subscription." };
   }
 
-  const member = await prisma.engagementMember.findUnique({
-    where: { engagementId_userId: { engagementId, userId: session.user.id } },
-  });
-  if (!member) return { error: "Access denied." };
+  const gate = await authorizeEngagement(engagementId, "credential:manage");
+  if (!gate.ok) return { error: denialMessage(gate) };
 
   const spSecretEnc = encrypt(spClientSecret);
 
@@ -132,17 +123,12 @@ export async function deleteCloudCredential(
   formData: FormData,
 ): Promise<{ error?: string; deleted?: boolean }> {
   try {
-    const session = await auth();
-    if (!session?.user?.id) return { error: "Not authenticated." };
-
     const credentialId = formData.get("credentialId") as string | null;
     const engagementId = formData.get("engagementId") as string | null;
     if (!credentialId || !engagementId) return { error: "Missing parameters." };
 
-    const member = await prisma.engagementMember.findUnique({
-      where: { engagementId_userId: { engagementId, userId: session.user.id } },
-    });
-    if (!member) return { error: "Access denied." };
+    const gate = await authorizeEngagement(engagementId, "credential:manage");
+    if (!gate.ok) return { error: denialMessage(gate) };
 
     // SEC-002 / C5: authorise on the *target row's* engagement, not the
     // caller-supplied engagementId alone. Confirm the credential actually
@@ -179,8 +165,14 @@ export async function testAzureConnection(params: {
   spClientId: string;
   spClientSecret: string;
 }): Promise<{ ok: boolean; subscriptions?: string[]; error?: string }> {
-  const session = await auth();
-  if (!session?.user?.id) return { ok: false, error: "Not authenticated." };
+  // No engagement id reaches this action, so authorize on the capability itself:
+  // only someone who manages credentials somewhere may use the probe, and only
+  // at a bounded rate (it reaches Azure under the appliance's identity).
+  const gate = await authorizeAnyEngagement("credential:manage");
+  if (!gate.ok) return { ok: false, error: denialMessage(gate) };
+  if (!(await checkRateLimit(gate.userId, "testConnection"))) {
+    return { ok: false, error: "Too many requests. Please wait before testing another connection." };
+  }
 
   const { tenantId, spClientId, spClientSecret } = params;
   if (!tenantId || !spClientId || !spClientSecret) {
@@ -235,9 +227,6 @@ export async function addAwsCredential(
   _prev: { error?: string; success?: boolean } | null,
   formData: FormData,
 ): Promise<{ error?: string; success?: boolean }> {
-  const session = await auth();
-  if (!session?.user?.id) return { error: "Not authenticated." };
-
   const engagementId = formData.get("engagementId") as string | null;
   const label = (formData.get("label") as string | null)?.trim() ?? "";
   const awsRoleArn = (formData.get("awsRoleArn") as string | null)?.trim() ?? "";
@@ -246,7 +235,12 @@ export async function addAwsCredential(
   const awsAccessKeyId = (formData.get("awsAccessKeyId") as string | null)?.trim() ?? "";
   const awsSecretAccessKey = (formData.get("awsSecretAccessKey") as string | null)?.trim() ?? "";
 
-  if (!engagementId || !label || !awsRoleArn) {
+  if (!engagementId) return { error: "Label and read-only Role ARN are required." };
+
+  const gate = await authorizeEngagement(engagementId, "credential:manage");
+  if (!gate.ok) return { error: denialMessage(gate) };
+
+  if (!label || !awsRoleArn) {
     return { error: "Label and read-only Role ARN are required." };
   }
   if (!/^arn:aws[a-z-]*:iam::\d{12}:role\/.+$/.test(awsRoleArn)) {
@@ -255,11 +249,6 @@ export async function addAwsCredential(
   if (!awsAccessKeyId || !awsSecretAccessKey) {
     return { error: "Access Key ID and Secret Access Key are required." };
   }
-
-  const member = await prisma.engagementMember.findUnique({
-    where: { engagementId_userId: { engagementId, userId: session.user.id } },
-  });
-  if (!member) return { error: "Access denied." };
 
   const awsRegions = awsRegionsRaw
     ? awsRegionsRaw.split(",").map((s) => s.trim()).filter(Boolean)
@@ -301,8 +290,11 @@ export async function testAwsConnection(params: {
   accessKeyId: string;
   secretAccessKey: string;
 }): Promise<{ ok: boolean; callerAccount?: string; assumedRoleArn?: string; error?: string }> {
-  const session = await auth();
-  if (!session?.user?.id) return { ok: false, error: "Not authenticated." };
+  const gate = await authorizeAnyEngagement("credential:manage");
+  if (!gate.ok) return { ok: false, error: denialMessage(gate) };
+  if (!(await checkRateLimit(gate.userId, "testConnection"))) {
+    return { ok: false, error: "Too many requests. Please wait before testing another connection." };
+  }
 
   const { roleArn, externalId, accessKeyId, secretAccessKey } = params;
   if (!roleArn || !accessKeyId || !secretAccessKey) {

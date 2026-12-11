@@ -1,5 +1,5 @@
-import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
+import { requireEngagement } from "@/lib/engagement-authz";
 import { notFound } from "next/navigation";
 import Link from "next/link";
 import Image from "next/image";
@@ -64,7 +64,6 @@ export default async function ReportBookModePage({ params, searchParams }: PageP
   const { id } = await params;
   const { edition: editionParam } = await searchParams;
   const edition = editionParam === "expanded" ? "expanded" : "condensed";
-  const session = await auth();
 
   const engagement = await prisma.engagement.findUnique({
     where: { id },
@@ -74,8 +73,7 @@ export default async function ReportBookModePage({ params, searchParams }: PageP
     },
   });
   if (!engagement) notFound();
-  const isMember = engagement.members.some((m) => m.userId === session?.user?.id);
-  if (!isMember) notFound();
+  await requireEngagement(id, "engagement:readInternal");
 
   const { topology, jobDate } = await getMergedTopology(id);
   const findings = engagement.findings as Finding[];

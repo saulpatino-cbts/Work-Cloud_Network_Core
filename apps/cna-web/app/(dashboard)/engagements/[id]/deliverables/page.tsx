@@ -1,6 +1,6 @@
-import { auth } from "@/lib/auth";
 import { EmptyState } from "@/components/ui/empty-state";
 import { prisma } from "@/lib/prisma";
+import { requireEngagement } from "@/lib/engagement-authz";
 import { notFound } from "next/navigation";
 import { deleteDeliverable } from "./actions";
 import { GenerateDeliverableForm } from "./generate-form";
@@ -52,7 +52,6 @@ const TYPE_META: Record<string, { label: string; icon: string; audience: string 
 
 export default async function AssessmentsPage({ params }: PageProps) {
   const { id } = await params;
-  const session = await auth();
 
   const engagement = await prisma.engagement.findUnique({
     where: { id },
@@ -74,8 +73,7 @@ export default async function AssessmentsPage({ params }: PageProps) {
     },
   });
   if (!engagement) notFound();
-  const isMember = engagement.members.some((m) => m.userId === session?.user?.id);
-  if (!isMember) notFound();
+  await requireEngagement(id, "engagement:readInternal");
 
   const { deliverables, findings } = engagement;
 

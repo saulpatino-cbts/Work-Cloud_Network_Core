@@ -1,5 +1,5 @@
-import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
+import { requireEngagement } from "@/lib/engagement-authz";
 import { notFound } from "next/navigation";
 import Link from "next/link";
 import { StatusBadge } from "@/components/ui/status-badge";
@@ -24,7 +24,6 @@ const COST_CATEGORY_RE = /cost|finops|optimi[sz]ation|spend/i;
 
 export default async function FinOpsPage({ params }: PageProps) {
   const { id } = await params;
-  const session = await auth();
 
   const engagement = await prisma.engagement.findUnique({
     where: { id },
@@ -34,8 +33,7 @@ export default async function FinOpsPage({ params }: PageProps) {
     },
   });
   if (!engagement) notFound();
-  const isMember = engagement.members.some((m) => m.userId === session?.user?.id);
-  if (!isMember) notFound();
+  await requireEngagement(id, "engagement:readInternal");
 
   const { topology, jobDate } = await getMergedTopology(id);
   const subs = (topology?.subscriptions ?? []) as unknown as FinOpsSubscription[];

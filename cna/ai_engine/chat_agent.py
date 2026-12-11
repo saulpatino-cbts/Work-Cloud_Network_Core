@@ -39,9 +39,12 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
+import time
 from collections.abc import Mapping
+from contextvars import ContextVar
 
 import httpx
 from pydantic import BaseModel, Field
@@ -51,6 +54,8 @@ from tenacity import (
     stop_after_attempt,
     wait_exponential_jitter,
 )
+
+from cna.core.throttle import classify_transient
 
 logger = logging.getLogger("cna.chat_agent")
 
@@ -91,7 +96,123 @@ BEDROCK_MODEL_ENV = "CNA_BEDROCK_MODEL_ID"
 BEDROCK_PROFILE_ENV = "CNA_BEDROCK_INFERENCE_PROFILE_ARN"
 
 MAX_COMPLETION_TOKENS = 1200
-REQUEST_TIMEOUT_SECONDS = 60.0
+
+# --------------------------------------------------------- request budget
+# The browser aborts every AI call after 90 s — AbortSignal.timeout(90_000) in
+# apps/cna-web (chat/route.ts, deliverables/actions.ts, diagram/actions.ts).
+# Anything this agent spends past that is spent on an answer nobody receives.
+#
+# The budget is a single wall-clock DEADLINE, not a per-attempt timeout
+# multiplied by an attempt count. `answer()` stamps the deadline once; every
+# attempt is then given only the time that is actually left, so retries can
+# never extend past it and a single slow completion may still use nearly the
+# whole budget. Before T-715 it was 60 s per attempt x 3 attempts + backoff —
+# 185 s measured against a 90 s abort, so the retries could never be delivered
+# and a request that overran was paid for twice.
+#
+# `assert_budget_fits_client_abort()` below fails at import if the arithmetic
+# stops holding, and the pairing is pinned from the other side too:
+# tests/unit/test_retry_and_timeout_budgets.py reads the literal out of the
+# three TypeScript call sites, so raising one without the other fails.
+#
+# Caveat, recorded honestly: the per-attempt value is handed to httpx and
+# botocore, where it is a per-operation (connect/read) timeout, not a total.
+# A response that trickles one byte at a time can still outlive the deadline.
+# Bounding that needs a watchdog around each provider call; see the follow-up
+# on the board. The deadline removes the multiplication, which was the defect.
+CLIENT_ABORT_SECONDS = 90.0
+# Grounding build, DB reads, credential acquisition, citation extraction and
+# serialisation around the provider call, plus transit to the browser.
+BUDGET_SAFETY_MARGIN_SECONDS = 6.0
+TRANSPORT_MAX_ATTEMPTS = 3
+TRANSPORT_BACKOFF_MULTIPLIER_SECONDS = 0.5
+TRANSPORT_BACKOFF_MAX_SECONDS = 2.0
+TRANSPORT_BACKOFF_JITTER_SECONDS = 1.0
+# Floor for an attempt's timeout. Below this a call cannot plausibly succeed,
+# so the deadline check gives up instead of issuing a doomed request.
+MIN_ATTEMPT_SECONDS = 5.0
+
+
+def worst_case_backoff_seconds(attempts: int | None = None) -> float:
+    """Upper bound on total sleep between `attempts` tries.
+
+    Mirrors tenacity's wait_exponential_jitter, which computes
+    ``multiplier * exp_base ** (attempt_number - 1) + uniform(0, jitter)``
+    clamped to ``max``. Jitter is taken at its maximum, so this is a true
+    bound. `attempts` is resolved at call time, never frozen as a default.
+    """
+    attempts = TRANSPORT_MAX_ATTEMPTS if attempts is None else attempts
+    return sum(
+        min(
+            TRANSPORT_BACKOFF_MAX_SECONDS,
+            TRANSPORT_BACKOFF_MULTIPLIER_SECONDS * (2**n) + TRANSPORT_BACKOFF_JITTER_SECONDS,
+        )
+        for n in range(max(0, attempts - 1))
+    )
+
+
+def transport_budget_seconds() -> float:
+    """Wall-clock time one `answer()` may spend on the provider, in total."""
+    return CLIENT_ABORT_SECONDS - BUDGET_SAFETY_MARGIN_SECONDS
+
+
+# Default attempt timeout when no deadline is in force (a direct call to a
+# _complete_* method outside answer(), as the unit tests make). Leaves room
+# for the backoff so the bound holds even without a deadline.
+REQUEST_TIMEOUT_SECONDS = float(
+    math.floor(transport_budget_seconds() - worst_case_backoff_seconds())
+)
+
+_deadline: ContextVar[float | None] = ContextVar("cna_ai_deadline", default=None)
+
+
+def remaining_seconds() -> float:
+    """Timeout for the next attempt: what is left of the deadline."""
+    deadline = _deadline.get()
+    if deadline is None:
+        return REQUEST_TIMEOUT_SECONDS
+    return max(MIN_ATTEMPT_SECONDS, deadline - time.monotonic())
+
+
+def _budget_exhausted() -> bool:
+    deadline = _deadline.get()
+    return deadline is not None and (deadline - time.monotonic()) < MIN_ATTEMPT_SECONDS
+
+
+def worst_case_request_budget_seconds() -> float:
+    """Longest a single provider attempt may run, plus the backoff before it.
+
+    With a deadline in force the total is capped by `transport_budget_seconds`;
+    this is the bound that must fit when no deadline applies.
+    """
+    return REQUEST_TIMEOUT_SECONDS + worst_case_backoff_seconds()
+
+
+def assert_budget_fits_client_abort() -> None:
+    """Raise if the server-side AI budget could outlive the browser's abort."""
+    allowed = transport_budget_seconds()
+    actual = worst_case_request_budget_seconds()
+    if REQUEST_TIMEOUT_SECONDS < MIN_ATTEMPT_SECONDS or actual > allowed + 1e-9:
+        raise ValueError(
+            f"AI request budget {actual:.1f}s exceeds the client abort "
+            f"{CLIENT_ABORT_SECONDS:.0f}s less a {BUDGET_SAFETY_MARGIN_SECONDS:.0f}s margin "
+            f"({allowed:.1f}s). Raise CLIENT_ABORT_SECONDS here and the matching "
+            "AbortSignal.timeout() in apps/cna-web together, or lower the attempt count."
+        )
+
+
+assert_budget_fits_client_abort()
+
+# ------------------------------------------------------------ bedrock wire
+# botocore's defaults are 60 s connect and 60 s read with its own retry layer
+# on top, which silently multiplied the budget above (T-715 / REL-004). Pin
+# these as named settings — this repository forbids literals at the call site.
+# botocore's retries are off because `_transport_retry` is the single retry
+# layer, and `_is_transient` classifies botocore's transport exceptions
+# (via cna.core.throttle) so turning them off loses no coverage.
+BEDROCK_CONNECT_TIMEOUT_SECONDS = 5.0
+BEDROCK_RETRY_MODE = "standard"
+BEDROCK_MAX_ATTEMPTS = 1  # 1 = no botocore-internal retry
 
 # Token budget for the grounding block (≈4 chars per token heuristic)
 DEFAULT_CONTEXT_TOKEN_BUDGET = 6000
@@ -103,11 +224,10 @@ _SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFORMATION
 # Same rule-id pattern as cna/core/stat_masters.py
 _RULE_ID_RE = re.compile(r"\b([A-Z]{2,5}-[A-Z]{2,10}-\d{1,4})\b")
 
+# Bedrock-specific codes that cna.core.throttle does not know about. The
+# generic throttling and 5xx families are classified there; only the
+# model-lifecycle one is local.
 _BOTO_TRANSIENT_CODES = {
-    "ThrottlingException",
-    "TooManyRequestsException",
-    "ServiceUnavailableException",
-    "InternalServerException",
     "ModelNotReadyException",
 }
 
@@ -484,28 +604,48 @@ def _is_transient(exc: BaseException) -> bool:
 
     Covers httpx (Azure OpenAI), the anthropic/openai SDKs (both expose
     ``status_code`` on status errors and use the APIConnectionError /
-    APITimeoutError class names) and botocore ClientError (Bedrock).
+    APITimeoutError class names) and, via cna.core.throttle, every botocore
+    exception Bedrock can raise — including the transport ones
+    (ReadTimeoutError, ConnectTimeoutError, EndpointConnectionError,
+    ConnectionClosedError) that carry neither a status nor a response dict.
+    Sharing that classifier matters because BEDROCK_MAX_ATTEMPTS turns
+    botocore's own retry layer off: this is the only one left.
+
+    Every completion is a fresh request to a stateless endpoint, so the
+    idempotency split the discovery layer needs does not apply here — both
+    classes are retried.
     """
     if isinstance(exc, httpx.TransportError | httpx.TimeoutException):
         return True
     if isinstance(exc, httpx.HTTPStatusError):
         status = exc.response.status_code
         return status == _HTTP_TOO_MANY_REQUESTS or status >= _HTTP_SERVER_ERROR
+    if type(exc).__name__ in {"APIConnectionError", "APITimeoutError"}:
+        return True
     status_code = getattr(exc, "status_code", None)
     if isinstance(status_code, int):
         return status_code == _HTTP_TOO_MANY_REQUESTS or status_code >= _HTTP_SERVER_ERROR
-    if type(exc).__name__ in {"APIConnectionError", "APITimeoutError"}:
-        return True
     response = getattr(exc, "response", None)
-    if isinstance(response, dict):
-        return response.get("Error", {}).get("Code") in _BOTO_TRANSIENT_CODES
-    return False
+    if isinstance(response, Mapping):
+        error = response.get("Error")
+        if isinstance(error, Mapping) and error.get("Code") in _BOTO_TRANSIENT_CODES:
+            return True
+    return classify_transient(exc) is not None
+
+
+def _retry_if_transient_and_in_budget(exc: BaseException) -> bool:
+    """Retry a transient failure only while the request deadline allows one."""
+    return _is_transient(exc) and not _budget_exhausted()
 
 
 _transport_retry = retry(
-    retry=retry_if_exception(_is_transient),
-    stop=stop_after_attempt(3),
-    wait=wait_exponential_jitter(initial=1.0, max=15.0),
+    retry=retry_if_exception(_retry_if_transient_and_in_budget),
+    stop=stop_after_attempt(TRANSPORT_MAX_ATTEMPTS),
+    wait=wait_exponential_jitter(
+        multiplier=TRANSPORT_BACKOFF_MULTIPLIER_SECONDS,
+        max=TRANSPORT_BACKOFF_MAX_SECONDS,
+        jitter=TRANSPORT_BACKOFF_JITTER_SECONDS,
+    ),
     reraise=True,
 )
 
@@ -587,14 +727,20 @@ class GroundedChatAgent:
         if not turns:
             turns = [{"role": "user", "content": ""}]
 
-        if self.engine == ENGINE_ANTHROPIC:
-            text = self._complete_anthropic(system_prompt, turns)
-        elif self.engine == ENGINE_OPENAI:
-            text = self._complete_openai(system_prompt, turns)
-        elif self.engine == ENGINE_BEDROCK:
-            text = self._complete_bedrock(system_prompt, turns)
-        else:
-            text = self._complete_azure(system_prompt, turns)
+        # One wall-clock deadline for the whole call, retries included (T-715).
+        # Every attempt below reads what is left of it via remaining_seconds().
+        token = _deadline.set(time.monotonic() + transport_budget_seconds())
+        try:
+            if self.engine == ENGINE_ANTHROPIC:
+                text = self._complete_anthropic(system_prompt, turns)
+            elif self.engine == ENGINE_OPENAI:
+                text = self._complete_openai(system_prompt, turns)
+            elif self.engine == ENGINE_BEDROCK:
+                text = self._complete_bedrock(system_prompt, turns)
+            else:
+                text = self._complete_azure(system_prompt, turns)
+        finally:
+            _deadline.reset(token)
 
         return ChatAnswer(
             text=text,
@@ -635,7 +781,7 @@ class GroundedChatAgent:
                 "messages": [{"role": "system", "content": system_prompt}, *turns],
                 "max_completion_tokens": MAX_COMPLETION_TOKENS,
             },
-            timeout=REQUEST_TIMEOUT_SECONDS,
+            timeout=remaining_seconds(),
         )
         response.raise_for_status()
         data = response.json()
@@ -656,8 +802,16 @@ class GroundedChatAgent:
             raise ChatConfigError(self._unconfigured_message(ENGINE_BEDROCK))
 
         import boto3
+        from botocore.config import Config
 
-        client = boto3.client("bedrock-runtime")
+        client = boto3.client(
+            "bedrock-runtime",
+            config=Config(
+                connect_timeout=BEDROCK_CONNECT_TIMEOUT_SECONDS,
+                read_timeout=remaining_seconds(),
+                retries={"max_attempts": BEDROCK_MAX_ATTEMPTS, "mode": BEDROCK_RETRY_MODE},
+            ),
+        )
         response = client.converse(
             modelId=model_id,
             system=[{"text": system_prompt}],
@@ -685,9 +839,7 @@ class GroundedChatAgent:
 
         import anthropic
 
-        client = anthropic.Anthropic(
-            api_key=api_key, max_retries=0, timeout=REQUEST_TIMEOUT_SECONDS
-        )
+        client = anthropic.Anthropic(api_key=api_key, max_retries=0, timeout=remaining_seconds())
         response = client.messages.create(
             model=self._byo_model(ENGINE_ANTHROPIC, ANTHROPIC_MODEL_ENV, DEFAULT_ANTHROPIC_MODEL),
             max_tokens=MAX_COMPLETION_TOKENS,
@@ -713,7 +865,7 @@ class GroundedChatAgent:
 
         from openai import OpenAI
 
-        client = OpenAI(api_key=api_key, max_retries=0, timeout=REQUEST_TIMEOUT_SECONDS)
+        client = OpenAI(api_key=api_key, max_retries=0, timeout=remaining_seconds())
         response = client.chat.completions.create(
             model=self._byo_model(ENGINE_OPENAI, OPENAI_MODEL_ENV, DEFAULT_OPENAI_MODEL),
             messages=[{"role": "system", "content": system_prompt}, *turns],

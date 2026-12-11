@@ -170,7 +170,10 @@ class FlowLogAnalyzer:
         try:
             # Bounded: a single, short Insights query. Start/stop/results only —
             # all read-only against the log data.
-            start = with_retry()(self.logs.start_query)(
+            # Non-idempotent and billable: Logs Insights charges per GB
+            # scanned, and only the last queryId is kept, so a retried start
+            # leaves an unobserved query running and billing (T-715).
+            start = with_retry(idempotent=False)(self.logs.start_query)(
                 logGroupName=group,
                 startTime=0,
                 endTime=1,
@@ -221,7 +224,9 @@ class ReachabilityAnalyzer:
         path_id = None
         analysis_id = None
         try:
-            created = with_retry()(self.ec2.create_network_insights_path)(
+            # Non-idempotent and billable: a blind retry would leave an
+            # orphaned insights path behind (T-715).
+            created = with_retry(idempotent=False)(self.ec2.create_network_insights_path)(
                 Source=source,
                 Destination=destination,
                 Protocol="tcp",
@@ -233,7 +238,9 @@ class ReachabilityAnalyzer:
                 ],
             )
             path_id = created["NetworkInsightsPath"]["NetworkInsightsPathId"]
-            started = with_retry()(self.ec2.start_network_insights_analysis)(
+            # Non-idempotent and billable, same reasoning as the create above:
+            # only the id of the last start is captured for teardown (T-715).
+            started = with_retry(idempotent=False)(self.ec2.start_network_insights_analysis)(
                 NetworkInsightsPathId=path_id,
                 TagSpecifications=[
                     {

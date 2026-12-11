@@ -10,6 +10,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **The core gains `380-project-board`, and 380 no longer fails an item in any repository**
+  (board issue #162).
+  The board is user-owned, and a GitHub App installation token cannot write a user-owned
+  Projects v2 board: `gh project item-add` exits non-zero with `unknown owner type`. The add
+  step let that exit propagate, so every newly opened issue and pull request got a red
+  `380 · Project Board` run that said nothing about the item. Every run that reached the add has failed in both appliances — 38 of 38 in AWS, 26 of 26 in Azure, with 74 and 51 more skipped for an unset board variable. 380 is bookkeeping and
+  gates nothing, so a board that will not accept the item is now a `::warning::` carrying
+  `gh`'s own message, and the run succeeds. The entitlement gap is unchanged and board issue
+  #162 stays open; this stops it reporting as a build failure, and it does not file the items.
+  A failure that is *not* that gap says so instead of citing #162, a malformed
+  `PROJECT_BOARD_URL` still fails the run, and a credential pasted into that variable is
+  redacted before it reaches the log (a repository variable is never masked the way a secret
+  is). The success line also reported nothing useful: it read `.content.url`, which belongs to
+  `item-list`'s shape, while `item-add` exports `{id, title, body, type, url}` — so jq returned
+  null and the item URL was silently dropped. Eight cases in `tests/unit/test_project_board_workflow.py` run the step's own shell
+  body against a mocked `gh`; reverting the step fails two of them, and the field set is pinned
+  separately. The job, its `contents: read` permission and its shell body are byte-identical in all three repositories, the header comment aside. `CLAUDE.md`'s workflow-ownership list is updated: the core now owns `380` as well.
 - **Prepared optional Docker Scout review:** `390-scout-review.yml` is a separate
   main-only manual workflow over the five immutable catalog digests, pinned to
   Scout action v1.29.0. It requires approved `SCOUT_DOCKERHUB_USER` /
@@ -36,29 +53,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Obsidian knowledge vault as a deliverable format** (`BUILD-02` phase 1; spec at `.kiro/specs/obsidian-second-brain/`). A new `ObsidianVaultRenderer` (`cna/report_engine/obsidian_vault.py`) turns a reviewed `FindingsReport` into an Obsidian vault — a folder of linked Markdown notes (one per finding, affected resource, recommendation and framework, plus a README entry note) that opens as a navigable knowledge graph and also reads as plain Markdown in any editor. Finding notes carry YAML front-matter (severity, cloud, domain, framework) and keep observed facts separate from recommendations (DD-002); cost figures keep their `[VERIFY]` marker; no secret is ever written. It is a new renderer in the existing pipeline — opt-in via `RenderOptions.render_obsidian` (default off), gated by the same `DD-009` review gate as every other format, recorded in the `DeliverableManifest` as `format="obsidian"`, and shipped as a `<engagement_id>_vault_<ts>.zip` the delivery portal uploads (`.zip` added to the portal's content-type map). The vault absorbs the former Phase E knowledge-transfer package: its README is the how-to-read guide and its `Frameworks/` notes are the framework links per finding (the `knowledge_transfer.py` stub now points at the renderer). 14 unit tests cover structure, front-matter, the observed/recommended split, the cost marker, a wiki-link audit, the zip, the pipeline manifest record, the review-gate block and write-isolation. The AI second-brain half of `BUILD-02` (retrieval from a per-customer vault) is designed but gated on a privacy review and not built. Core-only; no appliance change.
 
 ### Security
-- **Azure discovery guidance no longer tells clients to grant a write role** (`CORE ARCH-01`, core #191).
-  The in-app Service Principal help asked for **Network Contributor** on every subscription — `Microsoft.Network/*`
-  with no NotActions, i.e. full write **and delete** on every network resource — and justified it with two claims
-  that are false: that virtual network gateways "require Network Contributor to enumerate" (they are listed with
-  `net.virtual_network_gateways.list(rg_name)`, a plain read) and that NSG / route-table detail needs it (both are
-  `.../read`, inside Reader's `*/read`). The API's blocked-subscription recommendation carried the second claim.
-  Discovery only reads: **Reader** is now the documented minimum everywhere, including the month-to-date cost
-  query (`Microsoft.CostManagement/query/read`, a read action — the "Billing Reader" and "Cost Management Reader"
-  hints were both wrong at subscription scope). The only operations Reader cannot cover are three optional
-  virtual-network-gateway BGP POST actions (`getBgpPeerStatus`, `getLearnedRoutes`, `getAdvertisedRoutes`), each
-  already wrapped in its own `try` block; without them discovery still completes and only BGP peer status and
-  learned/advertised routes are left empty. The help modal now offers a copyable least-privilege custom role
-  ("CNA Gateway BGP Reader") for those three, and names Network Contributor only as a built-in alternative with
-  its write-and-delete cost stated. Every role name and action string in user-facing guidance now resolves at
-  runtime from one source per language — `apps/cna-web/lib/azure-discovery-permissions.ts` and
-  `cna/modules/network/discovery/azure_permissions.py` (`cna/modules/network/module.yaml` remains a separate
-  module manifest, not guidance). The two are pinned by a shared vector table in
-  `azure-discovery-permissions.test.ts` and `tests/unit/test_azure_permissions.py`, each of which also reads the
-  *other* language's source so a rename on either side fails a suite; the Python suite additionally asserts via
-  `inspect.getsource` that the three action strings still match the SDK calls the engine makes. Guidance and wording only: no discovery
-  behaviour, SDK call or deployed permission changed. Evidence: Microsoft Learn RBAC built-in roles, role-definition
-  grammar and networking permissions references, checked 2026-12-10. Core-only; no appliance change.
-
+- **The four application roles are now enforced** (`CORE ARCH-04`, issue #194). `UserRole`
+  (`ANALYST`, `REVIEWER`, `CLIENT`, `ADMIN`) existed on both `User` and `EngagementMember` since the
+  first schema, but outside three hand-written platform-`ADMIN` checks (admin AI engine, admin
+  updates, engagement teardown) every server action, route handler and page authorized on *"an
+  `EngagementMember` row exists"* and never read either role column. A member holding the read-only
+  `CLIENT` role could add cloud credentials, start discovery against them, run AI analysis, upload
+  and delete documents, edit diagrams, generate and **publish** deliverables, publish the client
+  portal, export raw discovery CSVs, query the AI copilot over unpublished findings, and read every
+  findings/inventory/report/presentation page. The reported scope was credentials and discovery; the
+  audit found the gap was wider — it covered the whole engagement surface, pages included.
+  The decision now lives in one declarative table (`apps/cna-web/lib/authz.ts`): ten capabilities
+  mapped to roles, typed `Record<Capability, readonly UserRole[]>` so a capability added without a
+  policy entry is a compile error, and `roleCan` refuses an unknown or absent role rather than
+  defaulting open. No call site names a role; each names the capability it needs.
+  `apps/cna-web/lib/engagement-authz.ts` is the single choke point: `authorizeEngagement` resolves
+  the caller's membership, elevates a platform `ADMIN`, and returns a discriminated union whose
+  identity fields are unreachable until the caller narrows on `ok`; `requireEngagement` is the
+  server-component form and answers `notFound()`. Applied to 24 server actions, 4 API routes, 20
+  engagement pages and 2 layouts. `CLIENT` now holds `engagement:read` alone — the engagement
+  overview plus **published** deliverables, with `/api/deliverables/[id]` refusing an unpublished
+  one. `REVIEWER` is a superset of `ANALYST` plus `deliverable:publish` (see the rationale in
+  `authz.ts`: the `REVIEW` stage sits after `ANALYSIS`, so a reviewer who cannot regenerate cannot
+  act on their own review). Also closed: any signed-in user could create an engagement and take the
+  `ADMIN` membership it grants its creator (now `engagement:create`, denied to `CLIENT`), and the
+  Azure/AWS credential test probes were behind sign-in alone, letting any account validate stolen
+  credentials at an unlimited rate under the appliance's egress identity (now `credential:manage`
+  plus a rate limit). Covered by 272 new tests: the full capability×role vector table, every
+  protected entry point against every role asserting denied roles reach no write, unauthenticated
+  and non-member paths, and a structural guard that fails if an engagement page or layout ships
+  without a gate — which caught one ungated layout during development. No schema change (both role
+  columns already existed) and no migration. No appliance change: this touches none of the five
+  core↔appliance contract items and adds no runtime environment variable. Verified by static
+  analysis and the test suite only — nothing was exercised against a running application.
 - **Break-glass login is rate-limited on a connection-derived client address per cloud, and fails
   closed** (`CORE T-712`, issue #168). `apps/cna-web/app/api/local-admin/route.ts` keyed its limiter
   on `x-azure-clientip` with a `"unknown"` fallback. Two defects, both on the most sensitive
@@ -175,6 +202,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The migrator image no longer runs as root** (IMG-002). It executed `prisma migrate deploy` as uid 0 with the database-owner connection string; it now runs as uid 1001 through `prisma/migrate.sh`. The web runner's `HEALTHCHECK` probes `/api/health` instead of rendering `/` (IMG-009), and `apps/cna-web/.dockerignore` fences the build context.
 
 ### Fixed
+- **The retry layer now retries the errors the SDKs actually raise, and every timeout budget fits
+  inside the caller that is waiting** (`CORE T-715`, issue #170). Five defects, each confirmed by
+  running the code at base before changing it. (1) `with_retry` caught only `CNARateLimitError`,
+  which nothing in the codebase raises — every call site wraps a raw boto3/Azure call that throws
+  `ClientError` / `HttpResponseError`, so a real throttle was never retried. `classify_transient`
+  now splits transients into **rejected** (the service refused before acting: throttling, HTTP 429,
+  connect-phase failures), always retried, and **ambiguous** (may already have been applied: any
+  5xx, read timeouts, mid-flight resets), retried only where the caller declares idempotence;
+  three billable non-idempotent sites (`create_network_insights_path`,
+  `start_network_insights_analysis`, `logs.start_query`) now pass `idempotent=False`. (2) The
+  Bedrock client took no botocore `Config`, so it used library defaults; it now takes explicit
+  connect/read timeouts and attempt counts from declared constants, never call-site literals.
+  (3) The AI path budgeted 60s × 3 attempts + 5s backoff = **185s** against the web's
+  `AbortSignal.timeout(90_000)`, so a retry storm always outlived the caller. It is now one
+  84s wall-clock deadline that attempts *share* — retries shrink rather than multiply — with an
+  import-time guard rejecting a configuration that cannot fit, and a test that reads the `90_000`
+  literal out of all three `.ts` call sites so raising one side alone fails. (4) The draw.io export
+  timeout did not merely orphan Electron: the surviving grandchild held the stdout pipes, so
+  `subprocess.run`'s post-kill `communicate()` blocked and the call **never returned**. The child
+  now runs in its own process group and the whole tree is killed. (5) Two `mkdtemp` directories
+  were never removed, and a `NamedTemporaryFile(delete=False)` leaked on every failed PDF render;
+  all three clean up from `finally`. 82 new tests; coverage 82.39% → 83.22%. The POSIX `killpg`
+  branch of (4) is exercised by no test on a Windows developer machine and is unverified in the
+  Linux container images.
 - **`.env.example` matches the variables the code actually reads, and a test keeps it that way**
   (`TODO.md` → T-711). `CLAUDE.md` makes `.env.example` the authoritative inventory of the runtime
   environment contract, so what it omits or misnames the appliances do not inject. Eight variables

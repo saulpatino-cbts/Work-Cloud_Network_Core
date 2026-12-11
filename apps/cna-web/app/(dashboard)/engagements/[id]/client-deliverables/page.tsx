@@ -1,5 +1,5 @@
-import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
+import { requireEngagement } from "@/lib/engagement-authz";
 import { notFound } from "next/navigation";
 import Link from "next/link";
 import { deleteDeliverableFromPortal, deleteDocument } from "./actions";
@@ -48,7 +48,6 @@ const DOC_ICON = "M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01
 
 export default async function ClientDeliverablesPage({ params }: PageProps) {
   const { id } = await params;
-  const session = await auth();
 
   const engagement = await prisma.engagement.findUnique({
     where: { id },
@@ -68,8 +67,7 @@ export default async function ClientDeliverablesPage({ params }: PageProps) {
   });
   if (!engagement) notFound();
 
-  const isMember = engagement.members.some((m) => m.userId === session?.user?.id);
-  if (!isMember) notFound();
+  await requireEngagement(id, "engagement:readInternal");
 
   // Interactive assessments use either storage backend; external publishing
   // remains separately gated until the Python API supports S3.

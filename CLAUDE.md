@@ -26,9 +26,9 @@ The appliances contain only their cloud's Terraform and deploy/update workflows.
 They are structurally identical to each other; a feature lands **once, here**, in
 the images, and both appliances pick it up. There is no Terraform and no deploy
 workflow in this repository; the core keeps only `200-build-images`,
-`300-test-codebase`, `310-release-version`, `370-registry-cleanup` and
-`390-scan-images`. A deployment fix belongs in the appliance (and its sibling),
-never here.
+`300-test-codebase`, `310-release-version`, `370-registry-cleanup`,
+`380-project-board` and `390-scan-images`. A deployment fix belongs in the
+appliance (and its sibling), never here.
 
 ## Cross-repo change notification (mandatory)
 
@@ -164,7 +164,11 @@ or leave linked board issues open naming them — never leave one side implied.
 - **Workflows are numbered in bands** (`000` bootstrap, `100` validation, `200`
   build/deploy, `300` test/release/ops). Numbers are stable across core and
   both appliances; never renumber, reference by filename. The core owns `200`,
-  `300`, `310`, `370`, `390`; every other number belongs to the appliances.
+  `300`, `310`, `370`, `380`, `390`; every other number belongs to the
+  appliances. `380-project-board` is the one workflow all three repositories
+  share: same number, same job, same shell body, differing only in the header
+  comment, because each repository files its own issues and pull requests on
+  the one shared board. It gates nothing and must never fail an item.
 - **Every GitHub Action is pinned to a SHA digest.** `detect-secrets` fails the
   build on any finding not in `.secrets.baseline`; `gitleaks` is advisory.
 - **Secrets** travel as GitHub secrets → OIDC / Key Vault / Secrets Manager →

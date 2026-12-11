@@ -1,5 +1,5 @@
-import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
+import { requireEngagement } from "@/lib/engagement-authz";
 import { notFound } from "next/navigation";
 import {
   buildRemediationPlan,
@@ -19,7 +19,6 @@ const PHASE_ACCENTS = [
 
 export default async function RemediationPage({ params }: PageProps) {
   const { id } = await params;
-  const session = await auth();
 
   const engagement = await prisma.engagement.findUnique({
     where: { id },
@@ -29,8 +28,7 @@ export default async function RemediationPage({ params }: PageProps) {
     },
   });
   if (!engagement) notFound();
-  const isMember = engagement.members.some((m) => m.userId === session?.user?.id);
-  if (!isMember) notFound();
+  await requireEngagement(id, "engagement:readInternal");
 
   const findings = engagement.findings as Finding[];
   const phases = buildRemediationPlan(findings);

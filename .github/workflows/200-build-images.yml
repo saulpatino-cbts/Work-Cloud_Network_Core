@@ -56,9 +56,11 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # cosign release that signs every image. One of SIX pins that move together
+  # cosign release that signs every image. One of EIGHT pins that move together
   # (CLAUDE.md contract item 5): this file and 390-scan-images here, plus
-  # 210-deploy and 220-fast-redeploy in each of the two appliances.
+  # 210-deploy, 220-fast-redeploy and 320-publish-portal in each of the two
+  # appliances. Count files, not workflows and not repositories: the AWS
+  # appliance's 320 pin drifted while this comment said six.
   COSIGN_VERSION: v3.1.6
 
 # No workflow-wide grants: each job declares the least it needs below. The build

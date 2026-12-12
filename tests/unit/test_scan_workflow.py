@@ -1,4 +1,4 @@
-"""Structure tests for .github/workflows/390-scan-images.yml (TODO.md T-719).
+"""Structure tests for .github/workflows/390-scan-images.yml (CORE T-719, issue #173).
 
 390 cannot run before it is on the default branch, so these tests pin the wiring
 that a first run would otherwise discover: the trigger name that must match
@@ -214,6 +214,30 @@ class TestPinsAgreeWithWorkflow200:
             assert re.search(rf"{re.escape(stem)}(?![A-Za-z0-9-])", contract), (
                 f"CLAUDE.md does not name {name}"
             )
+
+    @pytest.mark.parametrize("path", [BUILD_FILE, SCAN_FILE], ids=lambda p: p.name)
+    def test_the_pin_comment_states_the_count_claude_md_states(self, path: Path) -> None:
+        """CORE T-719. CLAUDE.md was corrected from six files to eight, and the
+        comment beside each `COSIGN_VERSION:` pin -- the text a bumper actually
+        reads at the moment of bumping -- was left saying SIX and omitting each
+        appliance's `320-publish-portal`. The count only helps if it is right
+        where the pin is, so assert it in the file that carries the pin, not only
+        in CLAUDE.md.
+        """
+        text = path.read_text(encoding="utf-8")
+        head = text.split("COSIGN_VERSION:", 1)[0]
+        comment = head[head.rindex("\nenv:") :]
+
+        assert "One of SIX" not in comment, (
+            f"{path.name} still documents the cosign pin count as six; it is eight files."
+        )
+        assert "EIGHT" in comment or "eight" in comment, (
+            f"{path.name} must say how many files carry the cosign pin (eight)."
+        )
+        for named in ("390-scan-images", "210-deploy", "220-fast-redeploy", "320-publish-portal"):
+            if named in path.name:
+                continue
+            assert named in comment, f"{path.name}'s pin comment does not name {named}"
 
     def test_the_verified_identity_is_workflow_200_on_main(self, scan: dict) -> None:
         identity = scan["env"]["IMAGE_SIGNING_IDENTITY"]

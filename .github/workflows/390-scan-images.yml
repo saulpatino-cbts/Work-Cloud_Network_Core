@@ -49,8 +49,9 @@ name: "390 · Scan Published Images"
 # verdict), then on main by a dispatch (run 40329327255) and by a run that the
 # workflow_run trigger started itself after a 200 publish (run 40330428668): Docker
 # Hub's OIDC rule accepting that token, the SARIF upload and one code-scanning category
-# per image. NOT yet exercised: the weekly schedule trigger (first due Monday
-# 2026-11-02 07:00 UTC). See TODO.md T-719.
+# per image. The weekly schedule trigger has since run on its own (for example runs
+# 42661821549, 45243916270, 46500774361 and 47912036402), so all three triggers are
+# exercised. See CORE T-719 on the CNA Total Workboard (issue #173).
 
 on:
   workflow_run:
@@ -73,16 +74,19 @@ permissions:
   contents: read
 
 env:
-  # cosign release that verifies every image. One of SIX pins that move together
-  # (CLAUDE.md contract item 5): 200-build-images here (signs), and 210-deploy
-  # and 220-fast-redeploy in each of the two appliances (verify).
+  # cosign release that verifies every image. One of EIGHT pins that move together
+  # (CLAUDE.md contract item 5): 200-build-images here (signs), and 210-deploy,
+  # 220-fast-redeploy and 320-publish-portal in each of the two appliances (verify).
+  # Count files, not workflows and not repositories: documenting this as six left
+  # each appliance's 320 pin out, and the AWS one drifted a release behind while
+  # every guard stayed green (tests/unit/test_scan_workflow.py pins the count here).
   COSIGN_VERSION: v3.1.6
   # Grype release the scan runs. It is pinned here, and not left to the action's
   # default, because the action fetches Grype's installer by this release tag and runs
   # it in a job that holds an OIDC token and a Docker Hub credential. v0.122.1 is the
   # default of the pinned anchore/scan-action v7.4.3 (GrypeVersion.js and its bundled
   # dist/index.js at that commit). Dependabot cannot see it: bump it deliberately,
-  # together with the action, from the Grype release notes (TODO.md T-719).
+  # together with the action, from the Grype release notes (CORE T-719, issue #173).
   #
   # Keeping the two in step is not cosmetic, and it is not automatic: Dependabot
   # bumped the action from v7.4.2 to v7.4.3 on its own and left this value behind

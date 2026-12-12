@@ -46,6 +46,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   covers deleting Docker Hub tags by hand.
 
 ### Changed
+- **`390-scan-images` is green again on the published digests, and the stale notes beside the
+  pins it carries are corrected** (board
+  [CORE T-719](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/173)).
+  The policy violations that kept `390` red from 2026-11-23 to 2026-12-10 were cleared by
+  changes already on `main` — most recently `effect` 3.22.6
+  ([#189](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/pull/189), clearing HIGH
+  `CVE-2026-121707`, the last fixable HIGH, in the migrator image). Every `390` run on `main`
+  since
+  [48513738008](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/actions/runs/48513738008)
+  has passed; the latest,
+  [48930168916](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/actions/runs/48930168916),
+  scanned all four digests of `latest-build.json` and reported **0 fixable findings at HIGH or
+  above** in `cli`, `api`, `web` and `migrator`. No gate was weakened and no finding was
+  suppressed: `390` has no suppression mechanism, and needs none today, because its policy
+  counts only Grype's `fix.state == "fixed"` matches. The HIGH and CRITICAL alerts still open in
+  code scanning have no upstream fix, and the `api` and `cli` images each carry 8 fixable
+  findings below HIGH, which gate nothing. This change cannot alter an already published image:
+  the next `200` publish from `main` is what re-proves the result.
+  It also corrects the comment beside each `COSIGN_VERSION:` pin, which still said "One of SIX
+  pins" and omitted each appliance's `320-publish-portal` after `CLAUDE.md` was corrected to
+  eight, and replaces the `390` header's retired `TODO.md` references and its "weekly schedule
+  trigger NOT yet exercised" note (it has run on its own since 2026-11-09).
+  `tests/unit/test_scan_workflow.py` now asserts the count in the file that carries the pin, so
+  the next correction to `CLAUDE.md` cannot leave the pin comments behind.
 - **Azure discovery discriminates Azure SDK errors instead of catching everything**
   (board [CORE T-404](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/158)).
   `cna/modules/network/discovery/azure_discovery.py` held 42 bare `except Exception`

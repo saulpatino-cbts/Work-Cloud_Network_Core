@@ -237,9 +237,28 @@ def verify(
     # annotation is absent or different, so this does not depend on the shape or
     # key casing of `--output json`. Dropping it would silently restore the gap
     # CORE #207 closed — any role would pass for any digest.
-    stdout = cosign_with_either_timestamp(
-        runner, ["verify", *identity_args, "-a", f"role={role}", "--output", "json", ref]
-    )
+    try:
+        stdout = cosign_with_either_timestamp(
+            runner, ["verify", *identity_args, "-a", f"role={role}", "--output", "json", ref]
+        )
+    except VerifyError as annotated_failure:
+        # Attribute the failure before reporting it. `cosign_with_either_timestamp`
+        # retries under both signing-time policies, so its message blames the
+        # timestamp, which for the two expected causes here — a digest published
+        # before CORE #207, and a genuine role transposition — points an operator
+        # at Rekor instead of at the role. One extra call, on the failure path only.
+        try:
+            cosign_with_either_timestamp(
+                runner, ["verify", *identity_args, "--output", "json", ref]
+            )
+        except VerifyError:
+            raise annotated_failure from None
+        raise VerifyError(
+            f"{ref} is signed by the expected identity but not as role {role!r}: the "
+            "signature carries no matching `role` annotation. Either the digest was "
+            "published before CORE #207 (no annotation at all) or it is the image of "
+            f"another role. cosign said:\n{annotated_failure}"
+        ) from None
     check_signatures(stdout, digest)
 
     print("verifying SLSA provenance attestation")

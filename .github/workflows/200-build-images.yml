@@ -61,6 +61,10 @@ env:
   # 210-deploy, 220-fast-redeploy and 320-publish-portal in each of the two
   # appliances. Count files, not workflows and not repositories: the AWS
   # appliance's 320 pin drifted while this comment said six.
+  # Lower bound v3.0.3: cosign 3.0 made the new Sigstore bundle format the
+  # default, and v3.0.3 shipped "Fix signing/verifying annotations for new
+  # bundle". The signed `role` annotation (CORE #207) depends on that fix, so
+  # these pins must never move below v3.0.3.
   COSIGN_VERSION: v3.1.6
 
 # No workflow-wide grants: each job declares the least it needs below. The build

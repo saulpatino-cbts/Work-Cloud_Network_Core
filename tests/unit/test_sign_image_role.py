@@ -3,9 +3,11 @@
 All four images are pushed by digest into the one repository `docker.io/<ns>/cna`
 (`push-by-digest=true`, no `tags:`), so every role's signed subject name is identical
 and only the digest differs; the role tags are applied afterwards by `tag-images`, as
-registry metadata. Nothing in the signature therefore said which role a digest is, and
-the appliances' `verify_image_signature.sh` says so in its own comments: "a web digest
-passes every check when handed in under role `cli`".
+registry metadata. Nothing in the signature therefore said which role a digest is. The
+appliances' `verify_image_signature.sh` does check the role, against the reference's tag
+prefix, and states that check's limit itself: "a consistency check on the reference, not
+cryptographic proof of the role: a tag is metadata the registry holds, not something the
+core signed." These tests cover making the role signed material.
 
 The fix signs the role as a cosign annotation (`cosign sign -a role=<role>`), which
 `cosign verify -a role=<role>` then requires. `cosign attest` has no `-a` flag, so the
@@ -141,6 +143,21 @@ class TestTheWorkflowsPassTheRightRole:
         # wrong image with a signature that proves the right role.
         assert "DIGEST_WEB" in web and web.endswith(" web"), web
         assert "DIGEST_MIGRATOR" in migrator and migrator.endswith(" migrator"), migrator
+        # The call lines name variables, so the inversion can also hide one level
+        # up, in the `env:` mapping. `DIGEST_WEB: steps.build_migrator…` would sign
+        # the migrator digest as `web`, pass every assertion above, and — because
+        # the recording step maps the same way — make the manifest, the tags and
+        # the signature all agree on the wrong answer, which 390 could not catch.
+        assert step["env"]["DIGEST_WEB"] == "${{ steps.build_web.outputs.digest }}"
+        assert step["env"]["DIGEST_MIGRATOR"] == "${{ steps.build_migrator.outputs.digest }}"
+
+    def test_the_recording_step_maps_the_same_digests_as_the_signing_step(self):
+        # 390 cross-checks the manifest key against the signed role, so the manifest
+        # must be built from the same outputs that were signed.
+        sign = step_named(BUILD_WORKFLOW, "build-web", "Sign and attest")
+        record = step_named(BUILD_WORKFLOW, "build-web", "Record Web and Migrator digests")
+        for key in ("DIGEST_WEB", "DIGEST_MIGRATOR"):
+            assert sign["env"][key] == record["env"][key], key
 
     def test_every_signing_call_in_the_build_workflow_passes_a_role(self):
         # Every `run:` body of every job, so a fifth image added later cannot sign
@@ -153,8 +170,9 @@ class TestTheWorkflowsPassTheRightRole:
             if "scripts/ci/sign_image.sh" in line
         ]
         assert len(calls) == 3, f"expected three signing calls, found {calls}"
+        allowed = "|".join(ROLES)
         for call in calls:
-            assert re.search(r'("\$ROLE"|\bweb|\bmigrator)$', call), (
+            assert re.search(rf'("\$ROLE"|\b({allowed}))$', call), (
                 f"a signing call passes no role, so it would exit 1: {call!r}"
             )
 
@@ -172,10 +190,18 @@ class TestTheVerifierRequiresTheRole:
     def test_the_accepted_roles_match_the_signing_script(self):
         assert verify_published_image.ROLES == ROLES
 
-    def test_the_docstring_records_why_the_flag_is_used_instead_of_json(self):
-        doc = verify_published_image.__doc__ or ""
-        assert "must exist and match" in doc, (
-            "the reason `-a` is trusted over parsing cosign's JSON is not recorded"
+    @pytest.mark.parametrize("path", [BUILD_WORKFLOW, SCAN_WORKFLOW])
+    def test_the_cosign_pin_stays_above_the_annotation_fix(self, path: Path):
+        # cosign 3.0 made the new Sigstore bundle format the default and v3.0.3
+        # shipped "Fix signing/verifying annotations for new bundle". Below that,
+        # `-a` can misbehave under the default format — and a `verify` that ignores
+        # `-a` leaves 390 green while proving nothing. The eight-pin contract
+        # (CLAUDE.md item 5) records no lower bound, so this is it for this file.
+        pinned = workflow(path)["env"]["COSIGN_VERSION"]
+        parts = tuple(int(n) for n in pinned.lstrip("v").split("."))
+        assert parts >= (3, 0, 3), (
+            f"{path.name} pins cosign {pinned}, below the v3.0.3 annotation fix the "
+            "signed role (CORE #207) depends on"
         )
 
 
@@ -302,12 +328,15 @@ class AnnotationAwareCosign:
     CORE #207, which carries no annotation at all.
     """
 
-    def __init__(self, signed_role: str | None):
+    def __init__(self, signed_role: str | None, *, fail_all: bool = False):
         self.signed_role = signed_role
+        self.fail_all = fail_all
         self.calls: list[list[str]] = []
 
     def __call__(self, cmd, **kwargs):
         self.calls.append(list(cmd))
+        if self.fail_all:
+            return subprocess.CompletedProcess(cmd, 1, "", "error: no matching signatures")
         wanted = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-a"]
         for pair in wanted:
             if pair != f"role={self.signed_role}":
@@ -365,6 +394,28 @@ class TestTheVerifierFailsClosedOnTheRole:
         outcome, _ = run_verify(None, "cli")
 
         assert isinstance(outcome, verify_published_image.VerifyError)
+
+    def test_a_role_failure_is_reported_as_a_role_failure(self):
+        # cosign_with_either_timestamp retries under both signing-time policies, so
+        # its own message blames the timestamp. For the two expected causes here —
+        # a pre-#207 digest and a real transposition — that would point an operator
+        # at Rekor. The cause must be named.
+        outcome, fake = run_verify("web", "cli")
+
+        assert "not as role 'cli'" in str(outcome), outcome
+        assert "published before CORE #207" in str(outcome)
+        # Attribution costs one extra call, and only on the failure path.
+        assert any("-a" not in call for call in fake.calls), fake.calls
+
+    def test_a_signature_from_another_identity_is_not_blamed_on_the_role(self):
+        # When the unannotated verify fails too, the original failure stands: the
+        # digest is not ours, which is a different and more serious finding.
+        fake = AnnotationAwareCosign("cli", fail_all=True)
+
+        with pytest.raises(verify_published_image.VerifyError) as error:
+            verify_published_image.verify(DIGEST_REF, "cli", IDENTITY, ISSUER, PREFIX, runner=fake)
+
+        assert "not as role" not in str(error.value), error.value
 
     @pytest.mark.parametrize("role", ROLES)
     def test_a_correctly_signed_digest_passes_for_each_role(self, role):

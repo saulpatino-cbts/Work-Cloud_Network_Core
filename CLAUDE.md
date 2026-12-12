@@ -110,8 +110,11 @@ or leave linked board issues open naming them — never leave one side implied.
    repository, so the signed subject name is identical for every role and the
    role tags are applied afterwards by `tag-images` — registry metadata, not
    signed material. Without the annotation a signature proves only that this
-   repository built *something*, and `verify_image_signature.sh` says so itself:
-   "a web digest passes every check when handed in under role `cli`".
+   repository built *something*. The appliances do check the role, against the
+   reference's **tag** prefix, and `verify_image_signature.sh` states that
+   check's limit itself: "a consistency check on the reference, not
+   cryptographic proof of the role: a tag is metadata the registry holds, not
+   something the core signed." The annotation makes the role signed material.
    `cosign attest` has no `-a` flag, so `sign` is the only carrier; the
    attestation cannot assert the role. The core's own `390-scan-images`
    re-verifies with `cosign verify -a role=<manifest key>`, which fails closed.

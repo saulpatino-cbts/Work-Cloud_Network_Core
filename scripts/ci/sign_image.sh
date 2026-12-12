@@ -23,12 +23,18 @@
 # (`push-by-digest=true`, no `tags:`), so every role's signed subject name is
 # identical and only the digest differs. Role tags are applied afterwards by the
 # separate `tag-images` job: registry metadata, not signed material. Nothing in
-# the signature therefore said which role a digest is, and the appliances'
-# verify_image_signature.sh admits as much in its own comments — "a web digest
-# passes every check when handed in under role `cli`". Signing the role closes
-# that: `cosign sign -a role=<role>` puts the pair in the simple-signing
-# payload's `optional` section, and `cosign verify -a role=<role>` fails closed
-# when it is absent or different.
+# the signature therefore said which role a digest is.
+#
+# The appliances do already check the role, against the reference's TAG prefix
+# (`cli` -> `sha-`, otherwise `<role>-sha-`), which catches a role/reference
+# transposition in a caller. Their own comment states the limit of that check:
+# "This is a consistency check on the reference, not cryptographic proof of the
+# role: a tag is metadata the registry holds, not something the core signed.
+# Proving the role needs the core to name it in the material it signs." That is
+# exactly what this does: `cosign sign -a role=<role>` puts the pair in the
+# simple-signing payload's `optional` section, so the role becomes signed
+# material, and `cosign verify -a role=<role>` fails closed when it is absent or
+# different.
 #
 # Sources re-verified 2026-12-12:
 #   `-a, --annotations strings   extra key=value pairs to sign` (repeatable)

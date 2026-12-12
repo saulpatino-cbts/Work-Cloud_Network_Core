@@ -82,6 +82,10 @@ env:
   # Count files, not workflows and not repositories: documenting this as six left
   # each appliance's 320 pin out, and the AWS one drifted a release behind while
   # every guard stayed green (tests/unit/test_scan_workflow.py pins the count here).
+  # Lower bound v3.0.3: cosign 3.0 made the new Sigstore bundle format the
+  # default, and v3.0.3 shipped "Fix signing/verifying annotations for new
+  # bundle". The signed `role` annotation (CORE #207) depends on that fix, so
+  # these pins must never move below v3.0.3.
   COSIGN_VERSION: v3.1.6
   # Grype release the scan runs. It is pinned here, and not left to the action's
   # default, because the action fetches Grype's installer by this release tag and runs

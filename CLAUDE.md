@@ -106,18 +106,24 @@ or leave linked board issues open naming them — never leave one side implied.
    BuildKit's SLSA v0.2 provenance as a cosign attestation (type
    `slsaprovenance02`, `predicate.builder.id` = the run URL). Both appliances
    verify all three — signature, attestation, builder — before any deploy
-   (`210`, `220`) against their `IMAGE_SIGNING_IDENTITY` variable. Renaming or
+   (`210`, `220`) and before the portal publish runs the CLI image (`320`),
+   against their `IMAGE_SIGNING_IDENTITY` variable. Renaming or
    moving this repository, this workflow file, or its default branch changes
    the identity and breaks every appliance until that variable is updated; the
-   cosign release (`COSIGN_VERSION`) is pinned in **six** workflow files that
+   cosign release (`COSIGN_VERSION`) is pinned in **eight** workflow files that
    must be bumped together: this repository's `200-build-images.yml` (signs)
-   and `390-scan-images.yml` (re-verifies), and `210-deploy.yml` and
-   `220-fast-redeploy.yml` in *each* appliance (verify before deploy). Each
+   and `390-scan-images.yml` (re-verifies), and `210-deploy.yml`,
+   `220-fast-redeploy.yml` and `320-publish-portal.yml` in *each* appliance
+   (verify before deploy, and before the publish container gets a cloud
+   session). Each
    repository guards its own pins — `tests/unit/test_scan_workflow.py` here,
    `scripts/ci/test_workflow_regressions.py` in both appliances — asserting
    that its files agree with one another and that this file still names the
    right number. Nothing compares the three repositories against each other,
-   so a bump is a human job in all three.
+   so a bump is a human job in all three. Count **files**, not workflows and
+   not repositories: the count was once documented as four (each appliance
+   counted once), and the AWS appliance's `320` pin then sat unnoticed in a
+   job's `env` and drifted a release behind while every guard stayed green.
 
 ## AI engine rules
 

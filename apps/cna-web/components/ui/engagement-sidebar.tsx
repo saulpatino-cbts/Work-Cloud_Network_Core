@@ -4,6 +4,8 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useSyncExternalStore } from "react";
 
+import type { Capability } from "@/lib/authz";
+
 // WAI-01 / W3C-02: aria-hidden on decorative icons; labels conveyed by adjacent text or Link aria-label
 const icon = (d: string) => (
   <svg aria-hidden="true" focusable="false" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
@@ -11,9 +13,18 @@ const icon = (d: string) => (
   </svg>
 );
 
+// CORE #196: the capability the page behind a nav item is gated on. Every
+// engagement sub-page today uses one of exactly these two (see
+// `requireEngagement` in each `app/(dashboard)/engagements/[id]/*/page.tsx`),
+// and the narrow type is the point: a nav item added for a page gated on some
+// third capability is a compile error here, which forces whoever adds it to
+// extend the props below rather than ship a link that answers 404.
+type NavCapability = Extract<Capability, "engagement:read" | "engagement:readInternal">;
+
 interface NavItem {
   path: string;
   label: string;
+  capability: NavCapability;
   icon: React.ReactNode;
 }
 
@@ -29,64 +40,64 @@ const NAV_GROUPS: NavGroup[] = [
     num: 1,
     label: "Discovery & Ingestion",
     items: [
-      { path: "/discovery",   label: "Ingestion Hub", icon: icon("M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z") },
-      { path: "/connections", label: "Connections",   icon: icon("M13 10V3L4 14h7v7l9-11h-7z") },
-      { path: "/documents",   label: "Documents",     icon: icon("M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z") },
-      { path: "/inventory",   label: "Inventory",     icon: icon("M4 6h16M4 10h16M4 14h16M4 18h16") },
+      { path: "/discovery",   label: "Ingestion Hub", capability: "engagement:readInternal", icon: icon("M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z") },
+      { path: "/connections", label: "Connections", capability: "engagement:readInternal",   icon: icon("M13 10V3L4 14h7v7l9-11h-7z") },
+      { path: "/documents",   label: "Documents", capability: "engagement:readInternal",     icon: icon("M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z") },
+      { path: "/inventory",   label: "Inventory", capability: "engagement:readInternal",     icon: icon("M4 6h16M4 10h16M4 14h16M4 18h16") },
     ],
   },
   {
     num: 2,
     label: "Executive Dashboard",
     items: [
-      { path: "",              label: "Overview",     icon: icon("M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6") },
-      { path: "/presentation", label: "Presentation", icon: icon("M8 13v-1m4 1v-3m4 3V8M8 21l4-4 4 4M3 4h18M4 4h16v12a1 1 0 01-1 1H5a1 1 0 01-1-1V4z") },
+      { path: "",              label: "Overview", capability: "engagement:read",     icon: icon("M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6") },
+      { path: "/presentation", label: "Presentation", capability: "engagement:readInternal", icon: icon("M8 13v-1m4 1v-3m4 3V8M8 21l4-4 4 4M3 4h18M4 4h16v12a1 1 0 01-1 1H5a1 1 0 01-1-1V4z") },
     ],
   },
   {
     num: 3,
     label: "Traffic Matrix",
     items: [
-      { path: "/traffic",  label: "Traffic Matrix", icon: icon("M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4") },
-      { path: "/findings", label: "Findings",       icon: icon("M12 9v2m0 4h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z") },
+      { path: "/traffic",  label: "Traffic Matrix", capability: "engagement:readInternal", icon: icon("M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4") },
+      { path: "/findings", label: "Findings", capability: "engagement:readInternal",       icon: icon("M12 9v2m0 4h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z") },
     ],
   },
   {
     num: 4,
     label: "FinOps",
     items: [
-      { path: "/finops", label: "Cost Analysis", icon: icon("M12 8c-1.657 0-3 .895-3 2s1.343 2 3 2 3 .895 3 2-1.343 2-3 2m0-8c1.11 0 2.08.402 2.599 1M12 8V7m0 1v8m0 0v1m0-1c-1.11 0-2.08-.402-2.599-1M21 12a9 9 0 11-18 0 9 9 0 0118 0z") },
+      { path: "/finops", label: "Cost Analysis", capability: "engagement:readInternal", icon: icon("M12 8c-1.657 0-3 .895-3 2s1.343 2 3 2 3 .895 3 2-1.343 2-3 2m0-8c1.11 0 2.08.402 2.599 1M12 8V7m0 1v8m0 0v1m0-1c-1.11 0-2.08-.402-2.599-1M21 12a9 9 0 11-18 0 9 9 0 0118 0z") },
     ],
   },
   {
     num: 5,
     label: "Observability & Resilience",
     items: [
-      { path: "/resilience", label: "Resilience", icon: icon("M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z") },
+      { path: "/resilience", label: "Resilience", capability: "engagement:readInternal", icon: icon("M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z") },
     ],
   },
   {
     num: 6,
     label: "Future State",
     items: [
-      { path: "/diagram", label: "Diagram", icon: icon("M7 8h10M7 12h7m-7 4h10M5 4h14a2 2 0 012 2v12a2 2 0 01-2 2H5a2 2 0 01-2-2V6a2 2 0 012-2z") },
+      { path: "/diagram", label: "Diagram", capability: "engagement:readInternal", icon: icon("M7 8h10M7 12h7m-7 4h10M5 4h14a2 2 0 012 2v12a2 2 0 01-2 2H5a2 2 0 01-2-2V6a2 2 0 012-2z") },
     ],
   },
   {
     num: 7,
     label: "Copilot",
     items: [
-      { path: "/copilot", label: "Copilot Chat", icon: icon("M8 10h.01M12 10h.01M16 10h.01M21 12c0 4.418-4.03 8-9 8a9.86 9.86 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z") },
-      { path: "/analysis", label: "AI Analysis", icon: icon("M9.75 17L9 20l-1 1h8l-1-1-.75-3M3 13h18M5 17h14a2 2 0 002-2V5a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z") },
+      { path: "/copilot", label: "Copilot Chat", capability: "engagement:readInternal", icon: icon("M8 10h.01M12 10h.01M16 10h.01M21 12c0 4.418-4.03 8-9 8a9.86 9.86 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z") },
+      { path: "/analysis", label: "AI Analysis", capability: "engagement:readInternal", icon: icon("M9.75 17L9 20l-1 1h8l-1-1-.75-3M3 13h18M5 17h14a2 2 0 002-2V5a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z") },
     ],
   },
   {
     num: 8,
     label: "Report",
     items: [
-      { path: "/report",              label: "Book Mode",    icon: icon("M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253") },
-      { path: "/deliverables",        label: "Assessments",  icon: icon("M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4") },
-      { path: "/client-deliverables", label: "Deliverables", icon: icon("M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4") },
+      { path: "/report",              label: "Book Mode", capability: "engagement:readInternal",    icon: icon("M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253") },
+      { path: "/deliverables",        label: "Assessments", capability: "engagement:readInternal",  icon: icon("M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4") },
+      { path: "/client-deliverables", label: "Deliverables", capability: "engagement:readInternal", icon: icon("M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4") },
     ],
   },
 ];
@@ -125,11 +136,38 @@ function writeCollapsed(next: boolean) {
   collapsedListeners.forEach((listener) => listener());
 }
 
-export function EngagementSidebar({ engagementId }: { engagementId: string }) {
+interface EngagementSidebarProps {
+  engagementId: string;
+  /**
+   * CORE #196: whether the viewer holds `engagement:readInternal`.
+   *
+   * A boolean, resolved on the server in the engagement layout — deliberately
+   * not the viewer's role and not their capability set. This component is a
+   * client component, so anything handed to it is serialised into the page; a
+   * single yes/no about navigation is all the browser needs to know.
+   *
+   * Hiding an item is usability, not authorization: every page behind these
+   * links keeps its own `requireEngagement` gate, unchanged.
+   */
+  canReadInternal: boolean;
+}
+
+export function EngagementSidebar({ engagementId, canReadInternal }: EngagementSidebarProps) {
   const pathname = usePathname();
   const base = `/engagements/${engagementId}`;
 
   const isCollapsed = useSyncExternalStore(subscribeCollapsed, readCollapsed, () => false);
+
+  // Default deny, matching `roleCan`: an item is shown only when its declared
+  // capability is one this viewer is known to hold.
+  const holds = (capability: NavCapability): boolean =>
+    capability === "engagement:read" ? true : canReadInternal;
+
+  // Groups whose every item is hidden would otherwise render a bare heading.
+  const visibleGroups = NAV_GROUPS.map((group) => ({
+    ...group,
+    items: group.items.filter((item) => holds(item.capability)),
+  })).filter((group) => group.items.length > 0);
 
   function toggle() {
     writeCollapsed(!isCollapsed);
@@ -185,7 +223,7 @@ export function EngagementSidebar({ engagementId }: { engagementId: string }) {
 
         {/* WAI-17: id matches aria-controls on toggle button; aria-label names this nav region */}
         <nav id="engagement-nav" aria-label="Engagement sections" className="flex flex-col gap-0.5 overflow-y-auto p-1.5">
-          {NAV_GROUPS.map((group, gi) => (
+          {visibleGroups.map((group, gi) => (
             <div key={group.num} className="flex flex-col gap-0.5">
               {/* ── Numbered journey group header ── */}
               {isCollapsed ? (

@@ -1,6 +1,11 @@
 import type { CSSProperties } from "react";
 import { prisma } from "@/lib/prisma";
 import { requireEngagement } from "@/lib/engagement-authz";
+import {
+  SEVERITY_ORDER,
+  buildEngagementOverview,
+  type EngagementOverviewView,
+} from "@/lib/engagement-overview-view";
 import { notFound } from "next/navigation";
 import Link from "next/link";
 
@@ -14,8 +19,6 @@ const makeStyle = (props: Record<string, string>): { style: CSSProperties } => (
 interface PageProps {
   params: Promise<{ id: string }>;
 }
-
-const SEV_ORDER = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFORMATIONAL"] as const;
 
 const SEV_COLORS: Record<string, { bar: string; text: string; bg: string }> = {
   CRITICAL:      { bar: "bg-red-500",    text: "text-red-600    dark:text-red-400",    bg: "bg-red-50    dark:bg-red-900/20" },
@@ -33,27 +36,24 @@ const PHASE_STEPS = [
   { key: "DELIVERED", label: "Delivered" },
 ];
 
-const QUICK_LINKS = [
-  { label: "Connections",   desc: "Cloud credentials & discovery runs", href: "connections",   icon: "M13 10V3L4 14h7v7l9-11h-7z" },
-  { label: "Findings",      desc: "Security risk matrix & AI analysis",  href: "findings",      icon: "M12 9v2m0 4h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z" },
-  { label: "Inventory",     desc: "VNets, NSGs, IPs & resources",        href: "inventory",     icon: "M4 6h16M4 10h16M4 14h16M4 18h16" },
-  { label: "Diagram",       desc: "Build and export architecture diagrams", href: "diagram",     icon: "M7 8h10M7 12h7m-7 4h10M5 4h14a2 2 0 012 2v12a2 2 0 01-2 2H5a2 2 0 01-2-2V6a2 2 0 012-2z" },
-  { label: "Documents",     desc: "Upload configs & architecture notes",  href: "documents",     icon: "M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" },
-  { label: "Deliverables",  desc: "Generate & publish reports",          href: "deliverables",  icon: "M5 8h14M5 8a2 2 0 110-4h14a2 2 0 110 4M5 8v10a2 2 0 002 2h10a2 2 0 002-2V8m-9 4h4" },
-  { label: "Presentation",  desc: "Interactive full-report view",         href: "presentation",  icon: "M8 13v-1m4 1v-3m4 3V8M8 21l4-4 4 4M3 4h18M4 4h16v12a1 1 0 01-1 1H5a1 1 0 01-1-1V4z" },
-];
-
 export default async function EngagementOverviewPage({ params }: PageProps) {
   const { id } = await params;
 
   // This page carried no authorization of its own and relied on the layout.
   // A layout is not a dependable authorization boundary, so gate it here too.
-  await requireEngagement(id, "engagement:read");
+  const role = await requireEngagement(id, "engagement:read");
 
+  // CORE #196: `members: { include: { user: true } }` used to be selected here.
+  // Nothing on this page ever read it, but `include: { user: true }` selects
+  // every `User` column — including `passwordHash`, the break-glass local admin
+  // PBKDF2 hash, and `isLocalAdmin`. That loaded credential material into
+  // server memory on every request to a page a CLIENT may open, one careless
+  // `base.members` away from reaching a browser. There is no consumer, so the
+  // include is gone rather than narrowed.
   const base = await prisma.engagement.findUnique({
     where: { id },
-    include: {
-      members:      { include: { user: true } },
+    select: {
+      status:       true,
       findings:     { select: { severity: true, aiGenerated: true } },
       deliverables: { orderBy: { createdAt: "desc" }, select: { id: true, title: true, type: true, publishedAt: true, createdAt: true } },
       documents:    { select: { id: true } },
@@ -61,22 +61,24 @@ export default async function EngagementOverviewPage({ params }: PageProps) {
   });
   if (!base) notFound();
 
-  let jobSummary: { completedAt: Date | null; findingsCount: number | null } | null = null;
+  let jobSummary: { completedAt: Date | null } | null = null;
   try {
     jobSummary = await prisma.discoveryJob.findFirst({
       where:  { engagementId: id, status: "COMPLETED" },
       orderBy: { completedAt: "desc" },
-      select:  { completedAt: true, findingsCount: true },
+      select:  { completedAt: true },
     });
   } catch { /* table not migrated yet */ }
 
-  const bySev = Object.fromEntries(
-    SEV_ORDER.map((s) => [s, base.findings.filter((f) => f.severity === s).length]),
-  );
-  const liveCount = base.findings.filter((f) => !f.aiGenerated).length;
-  const aiCount   = base.findings.filter((f) => f.aiGenerated).length;
-  const totalFindings = base.findings.length;
-  const maxSev = Math.max(...SEV_ORDER.map((s) => bySev[s]));
+  // CORE #196 Decision 2: everything the viewer may not see is removed here,
+  // on the server, before any JSX exists. The render below reads only `view`.
+  const view: EngagementOverviewView = buildEngagementOverview(role, {
+    engagementId: id,
+    findings: base.findings,
+    deliverables: base.deliverables,
+    documentCount: base.documents.length,
+    lastDiscoveryAt: jobSummary?.completedAt ?? null,
+  });
 
   const currentPhaseIdx = PHASE_STEPS.findIndex((p) => p.key === base.status);
 
@@ -150,60 +152,48 @@ export default async function EngagementOverviewPage({ params }: PageProps) {
       </div>
 
       {/* ── Bento stat row ── */}
-      <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-        {[
-          { label: "Total findings", value: totalFindings, href: "findings",     accent: totalFindings > 0 },
-          { label: "Documents",      value: base.documents.length,   href: "documents",    accent: false },
-          { label: "Deliverables",   value: base.deliverables.length, href: "deliverables", accent: false },
-          {
-            label: jobSummary ? "Last discovery" : "Discovery",
-            value: jobSummary
-              ? new Date(jobSummary.completedAt!).toLocaleDateString()
-              : "Not run",
-            href:  "connections",
-            accent: !!jobSummary,
-          },
-        ].map((card) => (
-          <Link
-            key={card.href}
-            href={`/engagements/${id}/${card.href}`}
-            className="glass glass-hover p-5"
-          >
-            <p
-              className={[
-                "text-3xl font-black tracking-tight",
-                card.accent
-                  ? "text-navy-800 dark:text-navy-50"
-                  : "text-navy-400 dark:text-navy-400",
-              ].join(" ")}
-            >
-              {card.value}
-            </p>
-            <p className="mt-1 text-xs font-semibold text-navy-400 dark:text-navy-400">
-              {card.label}
-            </p>
-          </Link>
-        ))}
-      </div>
+      {view.statCards.length > 0 && (
+        <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+          {view.statCards.map((card) => (
+            <Link key={card.key} href={card.href} className="glass glass-hover p-5">
+              <p
+                className={[
+                  "text-3xl font-black tracking-tight",
+                  card.accent
+                    ? "text-navy-800 dark:text-navy-50"
+                    : "text-navy-400 dark:text-navy-400",
+                ].join(" ")}
+              >
+                {card.value}
+              </p>
+              <p className="mt-1 text-xs font-semibold text-navy-400 dark:text-navy-400">
+                {card.label}
+              </p>
+            </Link>
+          ))}
+        </div>
+      )}
 
       {/* ── Bottom bento: findings + deliverables side-by-side ── */}
-      {(totalFindings > 0 || base.deliverables.length > 0) && (
+      {((view.findings?.total ?? 0) > 0 || view.deliverables.items.length > 0) && (
         <div className="grid gap-4 lg:grid-cols-2">
           {/* Findings breakdown */}
-          {totalFindings > 0 && (
+          {view.findings && view.findings.total > 0 && (
             <div className="glass p-6">
               <div className="mb-4 flex items-center justify-between">
                 <h3 className="label-caps text-navy-400 dark:text-navy-300">
                   Findings Breakdown
                 </h3>
-                <Link href={`/engagements/${id}/findings`} className="text-xs font-semibold text-teal-600 hover:underline dark:text-teal-400">
+                <Link href={view.findings.viewAllHref} className="text-xs font-semibold text-teal-600 hover:underline dark:text-teal-400">
                   View all →
                 </Link>
               </div>
               <div className="space-y-2.5">
-                {SEV_ORDER.filter((s) => bySev[s] > 0).map((sev) => {
+                {SEVERITY_ORDER.filter((s) => view.findings!.bySeverity[s] > 0).map((sev) => {
                   const c = SEV_COLORS[sev];
-                  const pct = maxSev > 0 ? Math.round((bySev[sev] / maxSev) * 100) : 0;
+                  const count = view.findings!.bySeverity[sev];
+                  const max = view.findings!.maxSeverityCount;
+                  const pct = max > 0 ? Math.round((count / max) * 100) : 0;
                   return (
                     <div key={sev} className="flex items-center gap-3">
                       <span className={`w-20 text-right text-xs font-semibold ${c.text}`}>
@@ -216,7 +206,7 @@ export default async function EngagementOverviewPage({ params }: PageProps) {
                         />
                       </div>
                       <span className="w-5 text-right text-xs font-bold text-navy-700 dark:text-navy-200">
-                        {bySev[sev]}
+                        {count}
                       </span>
                     </div>
                   );
@@ -224,28 +214,30 @@ export default async function EngagementOverviewPage({ params }: PageProps) {
               </div>
               <div className="mt-4 flex gap-4 border-t border-navy-100/40 pt-3 dark:border-navy-700/40">
                 <span className="text-xs text-navy-400 dark:text-navy-400">
-                  <span className="font-semibold text-navy-600 dark:text-navy-200">{liveCount}</span> from discovery
+                  <span className="font-semibold text-navy-600 dark:text-navy-200">{view.findings.liveCount}</span> from discovery
                 </span>
                 <span className="text-xs text-navy-400 dark:text-navy-400">
-                  <span className="font-semibold text-navy-600 dark:text-navy-200">{aiCount}</span> from AI analysis
+                  <span className="font-semibold text-navy-600 dark:text-navy-200">{view.findings.aiCount}</span> from AI analysis
                 </span>
               </div>
             </div>
           )}
 
           {/* Latest deliverables */}
-          {base.deliverables.length > 0 && (
+          {view.deliverables.items.length > 0 && (
             <div className="glass p-6">
               <div className="mb-4 flex items-center justify-between">
                 <h3 className="label-caps text-navy-400 dark:text-navy-300">
                   Latest Deliverables
                 </h3>
-                <Link href={`/engagements/${id}/deliverables`} className="text-xs font-semibold text-teal-600 hover:underline dark:text-teal-400">
-                  View all →
-                </Link>
+                {view.deliverables.viewAllHref && (
+                  <Link href={view.deliverables.viewAllHref} className="text-xs font-semibold text-teal-600 hover:underline dark:text-teal-400">
+                    View all →
+                  </Link>
+                )}
               </div>
               <ul className="divide-y divide-navy-100/40 dark:divide-navy-700/40">
-                {base.deliverables.slice(0, 4).map((d) => (
+                {view.deliverables.items.map((d) => (
                   <li key={d.id} className="flex items-center justify-between gap-3 py-2.5">
                     <div className="min-w-0">
                       <p className="truncate text-sm font-semibold text-navy-700 dark:text-navy-100">
@@ -271,15 +263,16 @@ export default async function EngagementOverviewPage({ params }: PageProps) {
       )}
 
       {/* ── Quick links bento ── */}
+      {view.quickLinks.length > 0 && (
       <div>
         <h2 className="label-caps mb-3 text-navy-400 dark:text-navy-300">
           Jump to
         </h2>
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-          {QUICK_LINKS.map((item) => (
+          {view.quickLinks.map((item) => (
             <Link
               key={item.href}
-              href={`/engagements/${id}/${item.href}`}
+              href={item.href}
               className="glass glass-hover flex items-start gap-3 p-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-1"
             >
               <div className="mt-0.5 flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-lg bg-teal-50 dark:bg-teal-900/30">
@@ -299,6 +292,7 @@ export default async function EngagementOverviewPage({ params }: PageProps) {
           ))}
         </div>
       </div>
+      )}
     </div>
   );
 }

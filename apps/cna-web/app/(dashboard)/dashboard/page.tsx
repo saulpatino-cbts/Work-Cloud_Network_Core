@@ -3,27 +3,44 @@ import { prisma } from "@/lib/prisma";
 import Link from "next/link";
 import { StatusBadge } from "@/components/ui/status-badge";
 import { DeleteEngagementButton } from "@/components/ui/delete-engagement-button";
-
-type DashboardEngagement = {
-  id: string;
-  name: string;
-  clientOrg: string;
-  status: string;
-  updatedAt: Date;
-  _count: {
-    findings: number;
-    documents: number;
-  };
-};
+import { effectiveEngagementRole, roleCan } from "@/lib/authz";
+import { buildEngagementCardView } from "@/lib/engagement-overview-view";
 
 export default async function DashboardPage() {
   const session = await auth();
+  const userId = session!.user!.id!;
+  const platformRole = session?.user?.role ?? null;
 
-  const engagements: DashboardEngagement[] = await prisma.engagement.findMany({
-    where: { members: { some: { userId: session!.user!.id! } } },
-    include: { _count: { select: { findings: true, documents: true } } },
+  // CORE #196 Decision 2: the findings and documents counts on each card are
+  // work in progress, so the viewer's role in *that* engagement decides whether
+  // they are read at all. Selecting the membership row here is what makes the
+  // per-card decision possible; it was not fetched before, which is why every
+  // member saw every number.
+  const rows = await prisma.engagement.findMany({
+    where: { members: { some: { userId } } },
+    include: {
+      _count: { select: { findings: true, documents: true } },
+      members: { where: { userId }, select: { role: true } },
+    },
     orderBy: { updatedAt: "desc" },
   });
+
+  const engagements = rows.map((row) =>
+    buildEngagementCardView(effectiveEngagementRole(platformRole, row.members[0]?.role ?? null), {
+      id: row.id,
+      name: row.name,
+      clientOrg: row.clientOrg,
+      status: row.status,
+      updatedAt: row.updatedAt,
+      findingCount: row._count.findings,
+      documentCount: row._count.documents,
+    }),
+  );
+
+  // `engagement:create` is a platform capability, resolved against the platform
+  // role alone (see lib/authz). `createEngagement` already refuses a CLIENT and
+  // throws; this stops offering the control that will throw.
+  const canCreateEngagement = roleCan(platformRole, "engagement:create");
 
   const activeCount = engagements.filter(
     (e) => e.status !== "DELIVERED" && e.status !== "DRAFT",
@@ -46,12 +63,14 @@ export default async function DashboardPage() {
             </p>
           )}
         </div>
-        <Link href="/engagements/new" className="btn-teal">
-          <svg aria-hidden="true" focusable="false" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
-            <path strokeLinecap="round" strokeLinejoin="round" d="M12 4v16m8-8H4" />
-          </svg>
-          New engagement
-        </Link>
+        {canCreateEngagement && (
+          <Link href="/engagements/new" className="btn-teal">
+            <svg aria-hidden="true" focusable="false" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
+              <path strokeLinecap="round" strokeLinejoin="round" d="M12 4v16m8-8H4" />
+            </svg>
+            New engagement
+          </Link>
+        )}
       </div>
 
       {/* ── Empty state ── */}
@@ -100,30 +119,28 @@ export default async function DashboardPage() {
                   </div>
                   <div className="flex shrink-0 items-center gap-2">
                     <StatusBadge value={eng.status} variant="status" />
-                    <div className="z-10 opacity-0 group-hover:opacity-100 transition-opacity">
-                      <DeleteEngagementButton
-                        engagementId={eng.id}
-                        engagementName={eng.name}
-                        variant="inline"
-                      />
-                    </div>
+                    {eng.canDelete && (
+                      <div className="z-10 opacity-0 group-hover:opacity-100 transition-opacity">
+                        <DeleteEngagementButton
+                          engagementId={eng.id}
+                          engagementName={eng.name}
+                          variant="inline"
+                        />
+                      </div>
+                    )}
                   </div>
                 </div>
 
                 {/* Stats row */}
                 <div className="mt-auto flex items-center gap-3 pt-3 border-t border-navy-100/50 dark:border-navy-700/50">
-                  <div className="flex items-center gap-1.5 text-xs text-navy-400 dark:text-navy-300">
-                    <svg aria-hidden="true" focusable="false" className="h-3.5 w-3.5 text-teal-500" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                      <path strokeLinecap="round" strokeLinejoin="round" d="M12 9v2m0 4h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z" />
-                    </svg>
-                    <span className="font-semibold text-navy-700 dark:text-navy-100">{eng._count.findings}</span> findings
-                  </div>
-                  <div className="flex items-center gap-1.5 text-xs text-navy-400 dark:text-navy-300">
-                    <svg aria-hidden="true" focusable="false" className="h-3.5 w-3.5 text-teal-500" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                      <path strokeLinecap="round" strokeLinejoin="round" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
-                    </svg>
-                    <span className="font-semibold text-navy-700 dark:text-navy-100">{eng._count.documents}</span> docs
-                  </div>
+                  {eng.stats.map((stat) => (
+                    <div key={stat.key} className="flex items-center gap-1.5 text-xs text-navy-400 dark:text-navy-300">
+                      <svg aria-hidden="true" focusable="false" className="h-3.5 w-3.5 text-teal-500" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                        <path strokeLinecap="round" strokeLinejoin="round" d={stat.icon} />
+                      </svg>
+                      <span className="font-semibold text-navy-700 dark:text-navy-100">{stat.value}</span> {stat.label}
+                    </div>
+                  ))}
                   <p className="ml-auto text-xs text-navy-400 dark:text-navy-300">
                     {new Date(eng.updatedAt).toLocaleDateString()}
                   </p>
@@ -140,6 +157,7 @@ export default async function DashboardPage() {
           ))}
 
           {/* "New" tile */}
+          {canCreateEngagement && (
           <Link
             href="/engagements/new"
             className="glass glass-hover flex flex-col items-center justify-center gap-3 py-14 text-center opacity-60 hover:opacity-100"
@@ -153,6 +171,7 @@ export default async function DashboardPage() {
               New engagement
             </p>
           </Link>
+          )}
         </div>
       )}
     </div>

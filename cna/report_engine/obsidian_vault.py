@@ -17,7 +17,8 @@ Design (the retired Kiro spec `obsidian-second-brain`; recover it from git histo
   - Plain Markdown only — no required Obsidian plugin.
   - Absorbs the Phase E knowledge-transfer package: the README is the
     how-to-read guide and the framework notes are the framework links per
-    finding (knowledge_transfer.py stub is superseded by this).
+    finding. This replaces the Phase E knowledge-transfer package outright;
+    its `knowledge_transfer.py` pointer stub was deleted by CORE T-714.
   - Self-contained like HtmlPreviewRenderer: needs no PDF toolchain and no
     network. Output is a vault folder plus a .zip of it for delivery.
 

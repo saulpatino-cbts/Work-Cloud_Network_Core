@@ -30,7 +30,10 @@ dependencies = [
     # Was only ever a transitive dependency of azure-identity; declared so a
     # future azure-identity bump cannot silently drop it.
     "cryptography>=50.0.2",
-    "diagrams>=0.25.1",
+    # `diagrams` (mingrammer) was dropped with cna/diagram_engine/diagrams_generator.py
+    # (CORE T-714): that module was the only importer and nothing ever called it.
+    # The shipping diagram formats are draw.io (drawio_generator) and Mermaid
+    # (mermaid_generator), neither of which needs it.
     "n2g>=0.3.3",
     "matplotlib>=3.10.9",
     "python-docx>=1.2.0",
@@ -184,7 +187,6 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["S", "N"]   # relax security + naming rules in tests
-"cna/diagram_engine/diagrams_generator.py" = ["N811"]  # VPC imported as SubnetNode is a deliberate alias
 
 [tool.coverage.run]
 source = ["cna"]
@@ -200,14 +202,15 @@ omit = [
     # code in the package out of the fail_under gate. Both are measured now
     # (TODO.md T-408). Do not add them back.
 
-    # Diagram generation — require graphviz binary + drawio runtime
-    # (Round 3: add `apt-get install graphviz` to CI and remove these)
-    "cna/diagram_engine/diagrams_generator.py",
-    "cna/modules/network/diagrams/*",
-    "cna/modules/landingzone/diagrams/*",
+    # The diagram-generation omissions are gone with CORE T-714. They covered
+    # `diagrams_generator.py` (deleted — nothing imported it), and the
+    # `cna/modules/{network,landingzone}/diagrams/*` wrappers. The landingzone
+    # wrapper is deleted; what remains under network/diagrams is
+    # `account_hierarchy.py`, which emits a Mermaid string and needs neither
+    # graphviz nor the drawio runtime, so it is measured. Do not add them back.
 
-    # Modules registry (pure config, no logic)
-    "cna/modules/registry.py",
+    # `registry.py` was omitted as "pure config, no logic" while nothing called
+    # it. It is wired into `cna module list` now (T-714) and is measured.
 ]
 
 [tool.coverage.report]

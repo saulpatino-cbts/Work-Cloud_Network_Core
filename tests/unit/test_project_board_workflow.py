@@ -29,30 +29,9 @@ ITEM_URL = "https://github.com/synthetic-owner/synthetic-repo/issues/1"
 TOKEN = "synthetic-value-not-a-real-credential"
 
 
-def _bash_runs() -> bool:
-    """True when `bash` on PATH can actually execute a script.
+from tests.unit.shell_support import BASH, needs_bash  # noqa: E402
 
-    On a Windows checkout `bash` usually resolves to the WSL stub, which is on
-    PATH but cannot run anything (`execvpe(/bin/bash) failed`). These tests
-    need a real shell; everywhere CI runs them, they get one.
-    """
-    try:
-        return (
-            subprocess.run(["bash", "-c", "exit 0"], capture_output=True, timeout=10).returncode
-            == 0
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
-BASH_RUNS = _bash_runs()
-
-# Skipping is a developer convenience on a machine without a usable shell. In
-# CI it would silently delete the only guard this fix has, so there it fails.
-needs_bash = pytest.mark.skipif(
-    not BASH_RUNS and not os.environ.get("CI"),
-    reason="no usable bash on PATH (this is an error under CI)",
-)
+BASH_RUNS = BASH is not None
 
 
 def test_ci_has_a_usable_shell_to_run_these_guards_with() -> None:
@@ -108,7 +87,7 @@ def run_add(
         }
     )
     return subprocess.run(
-        ["bash", "-e", "-c", script],
+        [BASH, "-e", "-c", script],
         capture_output=True,
         text=True,
         timeout=10,

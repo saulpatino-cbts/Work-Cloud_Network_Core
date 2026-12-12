@@ -24,6 +24,9 @@ BUILD_FILE = WORKFLOWS / "200-build-images.yml"
 SHA_PINNED = re.compile(r"^[\w.-]+/[\w./-]+@[0-9a-f]{40}$")
 
 
+from tests.unit.shell_support import BASH, assert_bash_available, needs_bash  # noqa: E402
+
+
 def load(path: Path) -> dict:
     return yaml.safe_load(path.read_text(encoding="utf-8"))
 
@@ -281,7 +284,7 @@ class TestBuildPublisherSafety:
         env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT") if key in os.environ}
         env.update({"RUN_SHA": sha if current else "0" * 40, "GITHUB_OUTPUT": str(output)})
         result = subprocess.run(
-            ["bash", "-e", "-c", guard["run"]],
+            [BASH, "-e", "-c", guard["run"]],
             cwd=REPO_ROOT,
             env=env,
             capture_output=True,
@@ -293,7 +296,9 @@ class TestBuildPublisherSafety:
         assert output.read_text().strip() == f"current={str(current).lower()}"
         assert ("::warning::" in result.stdout) is not current
 
+    @needs_bash
     def test_freshness_guard_fails_closed_when_git_fails(self, build: dict, tmp_path: Path) -> None:
+        assert_bash_available()
         guard = next(
             step for step in build["jobs"]["tag-images"]["steps"] if step.get("id") == "freshness"
         )
@@ -301,7 +306,7 @@ class TestBuildPublisherSafety:
         env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT") if key in os.environ}
         env.update({"RUN_SHA": "0" * 40, "GITHUB_OUTPUT": str(output)})
         result = subprocess.run(
-            ["bash", "-e", "-c", guard["run"]],
+            [BASH, "-e", "-c", guard["run"]],
             cwd=tmp_path,
             env=env,
             capture_output=True,

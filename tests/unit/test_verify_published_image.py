@@ -34,6 +34,7 @@ IDENTITY = "https://github.com/acme/core/.github/workflows/200-build-images.yml@
 ISSUER = "https://token.actions.githubusercontent.com"
 PREFIX = "https://github.com/acme/core/actions/runs/"
 BUILDER = PREFIX + "42/attempts/1"
+ROLE = "api"
 
 
 def signature_output(digest: str = DIGEST) -> str:
@@ -82,8 +83,8 @@ class FakeCosign:
         return subprocess.CompletedProcess(cmd, 0, out, "")
 
 
-def verify(fake: FakeCosign) -> str:
-    return verify_published_image.verify(REF, IDENTITY, ISSUER, PREFIX, runner=fake)
+def verify(fake: FakeCosign, role: str = ROLE) -> str:
+    return verify_published_image.verify(REF, role, IDENTITY, ISSUER, PREFIX, runner=fake)
 
 
 class TestVerify:
@@ -127,7 +128,7 @@ class TestVerify:
             raise FileNotFoundError("cosign")
 
         with pytest.raises(verify_published_image.VerifyError, match="cosign is not installed"):
-            verify_published_image.verify(REF, IDENTITY, ISSUER, PREFIX, runner=missing)
+            verify_published_image.verify(REF, ROLE, IDENTITY, ISSUER, PREFIX, runner=missing)
 
     @pytest.mark.parametrize(
         "verify_out",
@@ -251,7 +252,7 @@ class TestVerify:
         fake = FakeCosign()
 
         with pytest.raises(verify_published_image.UsageError):
-            verify_published_image.verify(ref, IDENTITY, ISSUER, PREFIX, runner=fake)
+            verify_published_image.verify(ref, ROLE, IDENTITY, ISSUER, PREFIX, runner=fake)
 
         assert fake.calls == [], "cosign must not run for a malformed reference"
 
@@ -297,12 +298,22 @@ class TestEntryPoint:
     def test_refuses_to_run_without_a_well_formed_trust_policy(
         self, override: dict[str, str | None]
     ) -> None:
-        result = run_main(override, REF)
+        result = run_main(override, REF, ROLE)
 
         assert result.returncode == 2, result.stdout + result.stderr
         assert "::error::" in result.stdout
 
-    @pytest.mark.parametrize("args", [[], [REF, REF], ["docker.io/acme-org/cna:latest"]])
+    @pytest.mark.parametrize(
+        "args",
+        [
+            [],
+            [REF],
+            [REF, ROLE, ROLE],
+            ["docker.io/acme-org/cna:latest", ROLE],
+            [REF, "clie"],
+            [REF, ""],
+        ],
+    )
     def test_refuses_the_wrong_arguments(self, args: list[str]) -> None:
         result = run_main({}, *args)
 

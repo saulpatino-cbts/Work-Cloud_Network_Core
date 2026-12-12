@@ -104,7 +104,26 @@ or leave linked board issues open naming them — never leave one side implied.
    `https://github.com/<owner>/<this repo>/.github/workflows/200-build-images.yml@refs/heads/main`
    (issuer `https://token.actions.githubusercontent.com`), and attaches
    BuildKit's SLSA v0.2 provenance as a cosign attestation (type
-   `slsaprovenance02`, `predicate.builder.id` = the run URL). Both appliances
+   `slsaprovenance02`, `predicate.builder.id` = the run URL). It also signs the
+   image's **role** as a cosign annotation, `cosign sign -a role=<cli|api|web|
+   migrator>` (CORE #207). All four images are pushed by digest into the one
+   repository, so the signed subject name is identical for every role and the
+   role tags are applied afterwards by `tag-images` — registry metadata, not
+   signed material. Without the annotation a signature proves only that this
+   repository built *something*. The appliances do check the role, against the
+   reference's **tag** prefix, and `verify_image_signature.sh` states that
+   check's limit itself: "a consistency check on the reference, not
+   cryptographic proof of the role: a tag is metadata the registry holds, not
+   something the core signed." The annotation makes the role signed material.
+   `cosign attest` has no `-a` flag, so `sign` is the only carrier; the
+   attestation cannot assert the role. The core's own `390-scan-images`
+   re-verifies with `cosign verify -a role=<manifest key>`, which fails closed.
+   **Requiring the role in an appliance is a separate, opt-in phase.** Every
+   digest published before CORE #207 carries no annotation, so an appliance that
+   demanded one could not deploy or roll back to any of them — an unprovable
+   control turned into an outage during an incident rollback. Each appliance
+   gains the requirement behind a variable defaulting to off, flipped only once
+   the oldest rollback-reachable digest carries the annotation. Both appliances
    verify all three — signature, attestation, builder — before any deploy
    (`210`, `220`) and before the portal publish runs the CLI image (`320`),
    against their `IMAGE_SIGNING_IDENTITY` variable. Renaming or

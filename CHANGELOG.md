@@ -11,6 +11,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Every published digest is now signed with the role it was built as (#207).** All four
+  images are pushed by digest into the one Docker Hub repository `<ns>/cna`
+  (`push-by-digest=true`, no `tags:`), so the SLSA subject name is identical for `cli`,
+  `api`, `web` and `migrator` and only the digest differs; the role tags are applied
+  afterwards by the separate `tag-images` job, as registry metadata rather than signed
+  material. A signature therefore proved that this repository built the image, never
+  *which* image it is. `scripts/ci/verify_image_signature.sh` — byte-identical in both
+  appliances and called from six places (`210`, `220`, `320` in each) — does check the role,
+  but against the reference's **tag** prefix (`cli` → `sha-`, otherwise `<role>-sha-`), and
+  it states that check's limit itself: "a consistency check on the reference, not
+  cryptographic proof of the role: a tag is metadata the registry holds, not something the
+  core signed. Proving the role needs the core to name it in the material it signs." That is
+  what this change does; a role transposition in a caller was already caught, and what is new
+  is that the role is now cryptographically bound to the digest rather than to a mutable tag.
+  `scripts/ci/sign_image.sh` now takes the role as a second argument, validated
+  against exactly `cli|api|web|migrator`, and signs it as a cosign annotation
+  (`cosign sign -a role=<role>`); `200-build-images.yml` passes the matrix key for CLI and
+  API and the literals `web` and `migrator` in the web job; and `390-scan-images` re-verifies
+  each digest with `cosign verify -a role=<manifest key>`, which fails closed on a missing
+  or different annotation with `no matching claims: invalid or missing annotation in claim`.
+  The annotation route is enforced inside cosign rather than by parsing `--output json`,
+  whose key casing the documentation gives inconsistently; and `cosign attest` has no `-a`
+  flag, so the attestation neither carries nor asserts the role. Signing a role-*tagged*
+  reference would have proved nothing: `critical.identity.docker-reference` "is ignored"
+  (all re-verified 2026-12-12 against
+  <https://github.com/sigstore/cosign/blob/main/doc/cosign_sign.md>,
+  <https://github.com/sigstore/cosign/blob/main/doc/cosign_attest.md>,
+  <https://docs.sigstore.dev/cosign/verifying/verify/> and
+  <https://github.com/sigstore/cosign/blob/main/specs/SIGNATURE_SPEC.md>).
+  **This is phase 1 and the appliances are unchanged on purpose.** Every digest published
+  before this change carries no `role` annotation, so an appliance that required one today
+  could not deploy or roll back to any of them — closing an unprovable control by causing an
+  outage during an incident rollback. Phase 2 adds the requirement to each appliance behind
+  an explicit opt-in variable defaulting to off, flipped only once the oldest
+  rollback-reachable digest carries the annotation, tracked by
+  <https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/125> and
+  <https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/86>. Old
+  and new images both deploy in the meantime. The role is now part of the core ↔ appliance
+  contract (CLAUDE.md item 5). No change to the OIDC signing identity, to `COSIGN_VERSION`
+  or to `provenance:`.
+
 - Dependabot alert 83 (low, `minimatch`): the `minimatch@^10` override pinned 11.0.8, which is inside the
   vulnerable range `>= 11.0.6, <= 11.0.9`. Both selector overrides now pin 11.0.12, so every resolved
   `minimatch` 11.x in `apps/cna-web` is patched. The nested 3.1.5 copy that `eslint-config-next` needs is

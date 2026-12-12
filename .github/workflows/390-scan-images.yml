@@ -36,8 +36,10 @@ name: "390 · Scan Published Images"
 # every `github.event.*` value to scripts through `env:`, never into a shell line.
 #
 # Signature check: each scanned digest is also verified with cosign (the release
-# pinned below) against the identity the appliances trust, and its SLSA provenance
-# must name a run of this repository (scripts/ci/verify_published_image.py). A pass
+# pinned below) against the identity the appliances trust, must carry the signed
+# `role` annotation matching the manifest key it is listed under (CORE #207), and
+# its SLSA provenance must name a run of this repository
+# (scripts/ci/verify_published_image.py). A pass
 # proves exactly that, with that cosign release. It does NOT run the appliances' own
 # verify scripts (210/220), which parse cosign's output themselves, so it is not
 # proof that they will accept the digest; the log records which attestation shape
@@ -80,6 +82,10 @@ env:
   # Count files, not workflows and not repositories: documenting this as six left
   # each appliance's 320 pin out, and the AWS one drifted a release behind while
   # every guard stayed green (tests/unit/test_scan_workflow.py pins the count here).
+  # Lower bound v3.0.3: cosign 3.0 made the new Sigstore bundle format the
+  # default, and v3.0.3 shipped "Fix signing/verifying annotations for new
+  # bundle". The signed `role` annotation (CORE #207) depends on that fix, so
+  # these pins must never move below v3.0.3.
   COSIGN_VERSION: v3.1.6
   # Grype release the scan runs. It is pinned here, and not left to the action's
   # default, because the action fetches Grype's installer by this release tag and runs
@@ -209,8 +215,16 @@ jobs:
 
       # Independent of the scan below: a signing problem is red even when the scan
       # is clean, and a scan problem is red even when the signature is good.
-      - name: Verify signature and provenance
-        run: python3 scripts/ci/verify_published_image.py "$IMAGE_REF"
+      #
+      # IMAGE_KEY is the manifest key this digest is listed under in `digests{}`
+      # (resolve_scan_targets.py builds the matrix from exactly those keys), which
+      # is the role 200-build-images signed as a cosign annotation. Passing it makes
+      # this re-verification prove the digest is the image the manifest says it is,
+      # not merely an image this repository signed (CORE #207). Digests published
+      # before #207 carry no role annotation and fail here; 390 runs after 200 has
+      # published, so that detects rather than gates.
+      - name: Verify signature, role and provenance
+        run: python3 scripts/ci/verify_published_image.py "$IMAGE_REF" "$IMAGE_KEY"
 
       # The scan runs twice over the same immutable digest because the action emits
       # ONE format per invocation, and the two outputs need different things:

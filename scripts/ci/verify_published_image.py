@@ -5,8 +5,10 @@
 workflow (COSIGN_VERSION). A pass proves exactly this, using that cosign release:
 
     1. `cosign verify` finds a keyless signature on the digest whose certificate
-       carries exactly IMAGE_SIGNING_IDENTITY and SIGSTORE_OIDC_ISSUER, and the
-       signed payload names the digest being checked.
+       carries exactly IMAGE_SIGNING_IDENTITY and SIGSTORE_OIDC_ISSUER, the signed
+       payload names the digest being checked, and the signed payload carries the
+       annotation `role=<role>` for the role this digest is listed under in the
+       build manifest (CORE #207).
     2. `cosign verify-attestation --type slsaprovenance02` finds a SLSA v0.2
        provenance attestation under the same identity.
     3. One of those statements has the digest as its subject and a
@@ -22,6 +24,22 @@ not accept an envelope. So the shape cosign printed is recorded for each digest
 ("attestation shape: dsse-envelope" or "attestation shape: in-toto statement"), which
 makes the first real run's log the evidence for any such mismatch.
 
+The role is enforced by passing `-a role=<role>` to `cosign verify`, not by reading
+cosign's JSON: "every specified key-value pair must exist and match in the verified
+payload" (https://docs.sigstore.dev/cosign/verifying/verify/, re-verified 2026-12-12),
+and a missing or different pair fails with `no matching claims: invalid or missing
+annotation in claim`. That keeps the check independent of cosign's output shape, which
+the documentation gives inconsistently (a lowercase top-level array in one example,
+capitalised `Critical`/`Optional` keys in another). `cosign attest` has no `-a` flag
+(https://github.com/sigstore/cosign/blob/main/doc/cosign_attest.md), so the role is
+proven by the signature alone; check 2 below does not and cannot assert it.
+
+Only digests published after CORE #207 carry the annotation. A digest published before
+it fails check 1 here — correctly, because the role genuinely was never signed for it.
+390 is detective, not gating (it runs after 200 has published), so that failure cannot
+block a deploy. The appliances are a different matter: requiring the role there must be
+opt-in, because an appliance that demanded it could not roll back to an older digest.
+
 cosign 3 accepts exactly one proof of signing time per verification: an RFC 3161
 signed timestamp (`--use-signed-timestamps`) or Rekor's integrated timestamp (the
 default). The appliances accept either, so this script tries the timestamp form
@@ -34,12 +52,16 @@ the image or the manifest):
     EXPECTED_BUILDER_PREFIX https://github.com/<owner>/<repo>/actions/runs/
 
 Usage:
-    verify_published_image.py docker.io/<namespace>/cna@sha256:<64 hex>
+    verify_published_image.py docker.io/<namespace>/cna@sha256:<64 hex> <role>
+
+where <role> is the manifest key the digest is listed under: cli, api, web or
+migrator (the `digests{}`/`images{}` keys of .deployment-catalog/latest-build.json,
+which 390 hands in as the scan matrix's `key`).
 
 cosign needs Docker CLI registry credentials (a global `docker login`) to read the
 signature and attestation from the private repository.
 
-Exit 0: signature, attestation, subject and builder all verified by cosign.
+Exit 0: signature, role, attestation, subject and builder all verified by cosign.
 Exit 1: any check failed.
 Exit 2: the script was invoked with missing or malformed input.
 """
@@ -64,6 +86,10 @@ IDENTITY_PATTERN = re.compile(
 PREFIX_PATTERN = re.compile(
     r"^https://[A-Za-z0-9_.:-]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/actions/runs/$"
 )
+# The four published images, and the only values sign_image.sh will sign as a role.
+# Closed on purpose: a role this script would accept but sign_image.sh would refuse
+# could never verify, and a typo must fail here rather than in an appliance.
+ROLES = ("cli", "api", "web", "migrator")
 PROVENANCE_TYPE = "slsaprovenance02"
 PROVENANCE_PREDICATE = "https://slsa.dev/provenance/v0.2"
 TIMESTAMP_FLAG = "--use-signed-timestamps"
@@ -191,6 +217,7 @@ def check_attestations(stdout: str, digest: str, builder_prefix: str) -> tuple[s
 
 def verify(
     ref: str,
+    role: str,
     identity: str,
     issuer: str,
     builder_prefix: str,
@@ -200,12 +227,18 @@ def verify(
     match = REF_PATTERN.fullmatch(ref)
     if not match:
         raise UsageError(f"expected docker.io/<namespace>/cna@sha256:<64 hex>, got {ref!r}")
+    if role not in ROLES:
+        raise UsageError(f"expected a role of {', '.join(ROLES)}, got {role!r}")
     digest = match.group(1)
     identity_args = ["--certificate-identity", identity, "--certificate-oidc-issuer", issuer]
 
-    print(f"verifying signature on {ref}")
+    print(f"verifying signature on {ref} as role {role}")
+    # `-a role=<role>` is the role check: cosign itself rejects a payload whose
+    # annotation is absent or different, so this does not depend on the shape or
+    # key casing of `--output json`. Dropping it would silently restore the gap
+    # CORE #207 closed — any role would pass for any digest.
     stdout = cosign_with_either_timestamp(
-        runner, ["verify", *identity_args, "--output", "json", ref]
+        runner, ["verify", *identity_args, "-a", f"role={role}", "--output", "json", ref]
     )
     check_signatures(stdout, digest)
 
@@ -240,19 +273,23 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
     args = sys.argv[1:] if argv is None else argv
     environment = os.environ if env is None else env
     try:
-        if len(args) != 1:
+        if len(args) != 2:
             raise UsageError(
-                "usage: verify_published_image.py docker.io/<namespace>/cna@sha256:<64 hex>"
+                "usage: verify_published_image.py docker.io/<namespace>/cna@sha256:<64 hex> "
+                f"<{'|'.join(ROLES)}>"
             )
         identity, issuer, prefix = read_settings(environment)
-        builder_id = verify(args[0], identity, issuer, prefix)
+        builder_id = verify(args[0], args[1], identity, issuer, prefix)
     except UsageError as exc:
         print(f"::error::{escape_data(str(exc))}")
         return 2
     except VerifyError as exc:
         print(f"::error title=Image signature or provenance not verified::{escape_data(str(exc))}")
         return 1
-    print(f"signature and provenance verified - identity {identity}, builder {builder_id}")
+    print(
+        f"signature, role {args[1]} and provenance verified - "
+        f"identity {identity}, builder {builder_id}"
+    )
     return 0
 
 

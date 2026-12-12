@@ -5,7 +5,7 @@
 # by tag. cosign and `docker buildx imagetools` need Docker CLI registry
 # credentials (a global `docker login`), not just the Buildx-scoped login:
 #
-#   scripts/ci/sign_image.sh docker.io/<namespace>/cna@sha256:<64>
+#   scripts/ci/sign_image.sh docker.io/<namespace>/cna@sha256:<64> <role>
 #
 # Keyless: cosign obtains a short-lived certificate from Fulcio for this
 # workflow run's OIDC identity (the job needs `id-token: write`) and records the
@@ -16,6 +16,40 @@
 #   OIDC issuer            https://token.actions.githubusercontent.com
 #   attestation type       slsaprovenance02 (https://slsa.dev/provenance/v0.2)
 #   predicate.builder.id   https://github.com/<owner>/<core>/actions/runs/<run_id>/attempts/<n>
+#   signature annotation   role=<cli|api|web|migrator>   (CORE #207, see below)
+#
+# ── Why the role is signed (CORE #207) ───────────────────────────────────────
+# All four images are pushed by digest into the ONE repository docker.io/<ns>/cna
+# (`push-by-digest=true`, no `tags:`), so every role's signed subject name is
+# identical and only the digest differs. Role tags are applied afterwards by the
+# separate `tag-images` job: registry metadata, not signed material. Nothing in
+# the signature therefore said which role a digest is, and the appliances'
+# verify_image_signature.sh admits as much in its own comments — "a web digest
+# passes every check when handed in under role `cli`". Signing the role closes
+# that: `cosign sign -a role=<role>` puts the pair in the simple-signing
+# payload's `optional` section, and `cosign verify -a role=<role>` fails closed
+# when it is absent or different.
+#
+# Sources re-verified 2026-12-12:
+#   `-a, --annotations strings   extra key=value pairs to sign` (repeatable)
+#     https://github.com/sigstore/cosign/blob/main/doc/cosign_sign.md
+#   "Annotations made in the original signature (`cosign sign -a foo=bar`) are
+#   present under the `Optional` section of the payload" and, for verify, "every
+#   specified key-value pair must exist and match in the verified payload"
+#   (error `no matching claims: invalid or missing annotation in claim`)
+#     https://docs.sigstore.dev/cosign/verifying/verify/
+#   `cosign attest` has NO `-a` flag, so `sign` is the only route for this pair
+#     https://github.com/sigstore/cosign/blob/main/doc/cosign_attest.md
+#   Signing a role-tagged reference instead would prove nothing: "The
+#   `critical.identity.docker-reference` field is ignored."
+#     https://github.com/sigstore/cosign/blob/main/specs/SIGNATURE_SPEC.md
+#
+# This is phase 1: the core starts signing the role, and no appliance requires
+# it yet. Every digest published before this change carries no `role`
+# annotation, so an appliance that demanded one today could not deploy or roll
+# back to any of them. Phase 2 (one issue per appliance) turns the requirement
+# on behind an opt-in variable, once the oldest rollback-reachable digest has
+# the annotation.
 #
 # The provenance predicate is BuildKit's own (build-push-action
 # `provenance: true`), read back from the attestation manifest buildx attached
@@ -30,6 +64,14 @@ if ! [[ "$REF" =~ ^docker\.io/[a-z0-9][a-z0-9._-]*/cna@sha256:[0-9a-f]{64}$ ]]; 
   echo "::error::sign_image.sh expects a digest reference docker.io/<namespace>/cna@sha256:<64> (got '${REF}')." >&2
   exit 1
 fi
+# The role is signed, so it is part of the contract the appliances verify: it is
+# closed to exactly the four published images, never free text. A typo here
+# would publish a signature no appliance can ever match.
+ROLE="${2:-}"
+if ! [[ "$ROLE" =~ ^(cli|api|web|migrator)$ ]]; then
+  echo "::error::sign_image.sh expects a role of cli, api, web or migrator as its second argument (got '${ROLE}')." >&2
+  exit 1
+fi
 for v in GITHUB_SERVER_URL GITHUB_REPOSITORY GITHUB_RUN_ID; do
   if [ -z "${!v:-}" ]; then
     echo "::error::${v} is not set; sign_image.sh runs inside GitHub Actions only." >&2
@@ -41,8 +83,8 @@ EXPECTED_BUILDER_PREFIX="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-echo "Signing ${REF}"
-cosign sign --yes "$REF"
+echo "Signing ${REF} as role ${ROLE}"
+cosign sign --yes -a role="$ROLE" "$REF"
 
 # BuildKit stores the provenance as an in-toto statement in an attestation
 # manifest next to the image; imagetools unwraps it. A single-platform build
@@ -73,4 +115,4 @@ fi
 
 echo "Attesting SLSA provenance (builder ${BUILDER_ID})"
 cosign attest --yes --type slsaprovenance02 --predicate "$WORK/predicate.json" "$REF"
-echo "Signed and attested ${REF}"
+echo "Signed and attested ${REF} as role ${ROLE}"

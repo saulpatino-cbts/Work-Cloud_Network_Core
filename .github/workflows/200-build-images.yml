@@ -256,11 +256,16 @@ jobs:
           echo "API smoke test passed (status=${status})"
 
       # Sign by digest: the signature is what the appliances verify before a
-      # deploy (scripts/ci/sign_image.sh).
+      # deploy (scripts/ci/sign_image.sh). The second argument is the role, signed
+      # as a cosign annotation (`-a role=<role>`) because all four images share one
+      # repository and one signed subject name — the digest is the only thing that
+      # differs, and the role tags are applied later by `tag-images`, so without
+      # this the signature says nothing about which image a digest is (CORE #207).
       - name: Sign and attest ${{ matrix.name }} image
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
-        run: scripts/ci/sign_image.sh "docker.io/${DOCKERHUB_NAMESPACE}/cna@${DIGEST}"
+          ROLE: ${{ matrix.key }}
+        run: scripts/ci/sign_image.sh "docker.io/${DOCKERHUB_NAMESPACE}/cna@${DIGEST}" "$ROLE"
 
       - name: Record ${{ matrix.name }} digest and tag list for tag-images
         id: digest
@@ -533,15 +538,17 @@ jobs:
           echo "Migrator smoke test passed"
 
       # Web has passed its smoke test; sign both digests by digest
-      # (scripts/ci/sign_image.sh) — same step as the CLI/API job.
+      # (scripts/ci/sign_image.sh) — same step as the CLI/API job, and the same
+      # signed `role` annotation (CORE #207). This job has no matrix, so the two
+      # roles are literals; they must stay in step with the digest each one names.
       - name: Sign and attest Web and Migrator images
         env:
           DIGEST_WEB: ${{ steps.build_web.outputs.digest }}
           DIGEST_MIGRATOR: ${{ steps.build_migrator.outputs.digest }}
         run: |
           set -euo pipefail
-          scripts/ci/sign_image.sh "docker.io/${DOCKERHUB_NAMESPACE}/cna@${DIGEST_WEB}"
-          scripts/ci/sign_image.sh "docker.io/${DOCKERHUB_NAMESPACE}/cna@${DIGEST_MIGRATOR}"
+          scripts/ci/sign_image.sh "docker.io/${DOCKERHUB_NAMESPACE}/cna@${DIGEST_WEB}" web
+          scripts/ci/sign_image.sh "docker.io/${DOCKERHUB_NAMESPACE}/cna@${DIGEST_MIGRATOR}" migrator
 
       - name: Record Web and Migrator digests and tag lists for tag-images
         id: digest

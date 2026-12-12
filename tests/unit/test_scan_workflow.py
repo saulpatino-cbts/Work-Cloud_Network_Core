@@ -485,7 +485,7 @@ class TestNothingCanMakeThePolicySilentlyGreen:
         self, scan: dict
     ) -> None:
         steps = {s.get("id") or s["name"]: s for s in all_steps(scan)}
-        verify = steps["Verify signature and provenance"]
+        verify = steps["Verify signature, role and provenance"]
 
         assert "scripts/ci/verify_published_image.py" in verify["run"]
         assert "continue-on-error" not in verify

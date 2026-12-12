@@ -39,18 +39,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # package itself with `--no-build-isolation` so the build backend is the
 # hash-checked `build` group rather than whatever pip would fetch unpinned.
 #
-# PyYAML 6.0.3, the newest release, has no wheel for Python 3.15 yet (yaml/pyyaml#951, checked 2026-11-12), so it
-# is built here from its hash-checked source archive. The build group goes in first so PyYAML is built with it
-# (`--no-build-isolation-package`) rather than with a build backend fetched unpinned, and PYYAML_FORCE_LIBYAML=0
-# builds the plain-Python version: this stage has no C compiler, and nothing here imports yaml.CLoader. Every
-# other package installs as a prebuilt wheel. Drop both once a PyYAML release ships cp315 wheels (TODO.md T-726).
+# Every *dependency* installs as a prebuilt wheel, so this stage needs no C compiler (only the pure-Python
+# `cna` package itself is built, below). PyYAML 6.0.4 ships cp315 manylinux wheels (TODO.md T-726 closed), so it
+# is an ordinary wheel like the rest and `yaml.__with_libyaml__` is True in the image
+# (tests/unit/test_pyyaml_build.py).
 # The lockfile job in 300-test-codebase.yml runs the same commands.
 COPY --from=uv /uv /usr/local/bin/uv
 COPY pyproject.toml uv.lock ./
 RUN uv export --locked --only-group build -o /tmp/build-requirements.txt \
  && uv pip install --system --no-cache --require-hashes --no-deps -r /tmp/build-requirements.txt \
  && uv export --locked --no-default-groups --no-emit-project -o /tmp/requirements.txt \
- && PYYAML_FORCE_LIBYAML=0 uv pip install --system --no-cache --require-hashes --no-deps --no-build-isolation-package pyyaml \
+ && uv pip install --system --no-cache --require-hashes --no-deps \
       --prefix=/install -r /tmp/requirements.txt
 COPY cna/ cna/
 RUN uv pip install --system --no-cache --no-deps --no-build-isolation --prefix=/install . \

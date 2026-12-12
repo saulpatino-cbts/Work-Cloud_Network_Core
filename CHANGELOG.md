@@ -42,6 +42,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   optional phase-2 scans, and the Log Analytics row parser — and each now carries a comment
   saying so. Discovery's successful-path output is unchanged. No appliance consumes these
   handlers, so no contract item moves and no mirror is required.
+- **PyYAML installs as a wheel again; the source-build workaround is gone**
+  (board [CORE T-726](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/178)).
+  PyYAML shipped no CPython 3.15 wheel until **6.0.4** (2026-11-20, yaml/pyyaml#951), so both
+  Python Dockerfiles and the `lockfile` job of `300-test-codebase.yml` built it from its
+  hash-checked source archive with `PYYAML_FORCE_LIBYAML=0` (the builder stage has no C
+  compiler) and lifted that job's `--only-binary :all:` for PyYAML alone with
+  `--no-binary pyyaml --no-build-isolation-package pyyaml`. 6.0.4 publishes 18 cp315 artifacts
+  including `manylinux_2_28` wheels for `x86_64` and `aarch64`, which `uv.lock` already
+  resolves, so all of that is removed: every package in every install set is now a prebuilt,
+  hash-checked wheel, and `--only-binary :all:` has no exception left — the hole that let
+  Dependabot's 3.14 → 3.15 base bump pass CI with a lock that had no cp315 wheels is closed.
+  Nothing else in the lock moved (`uv lock --upgrade-package pyyaml` changed no bytes;
+  `uv lock --check` passes).
+  **Behaviour change:** without `PYYAML_FORCE_LIBYAML=0` the wheel's own setting applies, so
+  `yaml.__with_libyaml__` is now `True` in the images and `yaml.safe_load` runs libyaml's C
+  loader instead of the pure-Python one. This is intended and low risk — the repository's only
+  YAML use is `safe_load`/`safe_dump`/`dump` of module manifests and workflow files, and
+  nothing names `CLoader`, `CSafeLoader` or the flag. New `tests/unit/test_pyyaml_build.py`
+  pins the expectation, forbids any build file from reintroducing the workaround, and requires
+  the lock to keep cp315 manylinux wheels for both image architectures.
+  Core-only: no appliance-facing contract item changes.
 - **Contract item 5: the cosign pin inventory is eight files, not six.** Each appliance's
   `320-publish-portal` became a signature-verification site — it resolves the CLI digest from
   this repository's `latest-build.json` and hands the container a cloud session, so it verifies

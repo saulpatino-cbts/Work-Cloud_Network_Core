@@ -505,15 +505,9 @@ jobs:
   # quietly build must fail here as it fails in 200. Without both, Dependabot's
   # python 3.14 -> 3.15 base bump (PR #104) passed this job while uv.lock had
   # no cp315 wheels for markupsafe/httptools/numpy, and 200 broke on main.
-  #
-  # The one exception is PyYAML 6.0.3, which has no cp315 wheel yet
-  # (yaml/pyyaml#951; TODO.md T-726). As in the Dockerfiles, the build group is
-  # installed first and PyYAML is built from its hash-checked source archive
-  # with it (`--no-build-isolation-package pyyaml`), as plain Python
-  # (PYYAML_FORCE_LIBYAML=0). `--no-binary pyyaml` lifts `--only-binary :all:`
-  # for PyYAML alone; every other package must still be a wheel (checked with
-  # uv 0.13.7 on CPython 3.15.2 with CC=/bin/false, 2026-11-12: the previous
-  # lock still fails on httptools 0.8.0). Drop both PyYAML flags with T-726.
+  # There is no longer an exception: PyYAML 6.0.4 ships cp315 manylinux wheels
+  # (TODO.md T-726 closed), so every package in every set must be a wheel here,
+  # exactly as in the images.
   lockfile:
     name: Python Lockfile Consistency
     runs-on: ubuntu-latest
@@ -569,11 +563,9 @@ jobs:
       - name: uv.lock matches pyproject.toml
         run: uv lock --check
       - name: Every image install set installs from the lock with verified hashes
-        env:
-          PYYAML_FORCE_LIBYAML: "0"  # the plain-Python PyYAML build, as in the Dockerfiles
         run: |
           set -euo pipefail
-          # The build group first, into the job's Python, as the Dockerfiles do: PyYAML is built with it below.
+          # The build group first, into the job's Python, as the Dockerfiles do.
           uv export --locked --only-group build -o "${RUNNER_TEMP}/build-backend.txt"
           uv pip install --system --require-hashes --no-deps --only-binary :all: -r "${RUNNER_TEMP}/build-backend.txt"
           # (label, export flags) — one line per Python Dockerfile plus the build group.
@@ -582,7 +574,6 @@ jobs:
             # shellcheck disable=SC2086  # flags are a deliberate word list
             uv export --locked --no-emit-project ${flags} -o "${RUNNER_TEMP}/${label}.txt"
             uv pip install --system --require-hashes --no-deps --only-binary :all: \
-              --no-binary pyyaml --no-build-isolation-package pyyaml \
               --prefix "${RUNNER_TEMP}/prefix-${label}" -r "${RUNNER_TEMP}/${label}.txt"
             echo "::endgroup::"
           done <<'SETS'

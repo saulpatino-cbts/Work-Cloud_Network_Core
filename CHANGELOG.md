@@ -9,6 +9,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Contract item 5: the cosign pin inventory is eight files, not six.** Each appliance's
+  `320-publish-portal` became a signature-verification site — it resolves the CLI digest from
+  this repository's `latest-build.json` and hands the container a cloud session, so it verifies
+  signature, provenance and builder before it runs, exactly as `210` and `220` do — and each
+  therefore carries a `COSIGN_VERSION` pin. The inventory is now `200-build-images.yml` and
+  `390-scan-images.yml` here, plus `210-deploy.yml`, `220-fast-redeploy.yml` and
+  `320-publish-portal.yml` in *each* appliance.
+  This is written down because miscounting it has gone wrong twice. It was once documented as
+  **four**, which is what you get by counting each appliance once instead of counting files
+  (CORE ARCH-05). Then the AWS appliance's `320` pin was written inside a job's `env`, where
+  that appliance's inventory guard — which read only the workflow-level `env` — could not see
+  it: the platform quietly held seven pins while every `CLAUDE.md` said six, and the cosign
+  `v3.1.6` bump moved the six the guards knew about and left `320` on `v3.1.3`. A prod-capable
+  workflow spent that window verifying signatures with a release carrying
+  [GHSA-m887-h3mp-ww97](https://github.com/sigstore/cosign/security/advisories/GHSA-m887-h3mp-ww97),
+  an attack on that very check. Both appliances now read pins at job and step level too, and
+  `CLAUDE.md` here says **count files, not workflows and not repositories**.
+  `tests/unit/test_scan_workflow.py` asserts the new total, and its check that `CLAUDE.md`
+  names each pinned file is anchored at the end of the name — a plain substring test was
+  satisfied by `320-publish-portalX`, which mutation testing caught.
+  Mirrored in
+  [AWS #111](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/pull/111) and
+  [Azure #73](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/pull/73).
+
 ### Added
 - **A guard over this repository's `COSIGN_VERSION` pins, and the real count in `CLAUDE.md`**
   (board [CORE ARCH-05](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/198)).

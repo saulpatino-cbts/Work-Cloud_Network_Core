@@ -161,11 +161,16 @@ class TestPinsAgreeWithWorkflow200:
         assert installer["with"]["cosign-release"] == "${{ env.COSIGN_VERSION }}"
 
     def test_this_repository_holds_exactly_the_two_pins_claude_md_names(self) -> None:
-        """CORE ARCH-05. The cosign release is pinned in six workflow files across
-        three repositories, and only a human keeps them equal. The count was
-        documented as four, which is what you get by counting each appliance once
-        instead of counting files; a reader bumping "all four" would leave two
-        behind. Nothing here can see the appliances, so this asserts what this
+        """CORE ARCH-05. The cosign release is pinned in eight workflow files
+        across three repositories, and only a human keeps them equal. The count
+        was documented as four, which is what you get by counting each appliance
+        once instead of counting files; a reader bumping "all four" would leave
+        two behind. It was then six, which was right until each appliance's
+        `320-publish-portal` became a verification site -- and the AWS one's pin,
+        written in a job's `env` where that appliance's inventory did not look,
+        drifted a release behind with every guard green. Count files.
+
+        Nothing here can see the appliances, so this asserts what this
         repository can prove: which of its own files carry a pin, that they agree,
         and that CLAUDE.md still names the right number and the right files.
         """
@@ -183,19 +188,32 @@ class TestPinsAgreeWithWorkflow200:
     def test_claude_md_names_every_file_that_carries_a_pin(self) -> None:
         contract = (REPO_ROOT / "CLAUDE.md").read_text(encoding="utf-8")
         here = {BUILD_FILE.name, SCAN_FILE.name}
-        # Two files here, and 210-deploy + 220-fast-redeploy in each of the two
-        # appliances. Those four are unreachable from this repository, so their
-        # own guards assert them; this asserts the number a reader bumps by.
-        appliance_files = {"210-deploy.yml", "220-fast-redeploy.yml"}
+        # Two files here, and 210-deploy + 220-fast-redeploy + 320-publish-portal
+        # in each of the two appliances. 320 verifies the CLI image before the
+        # publish container is handed a cloud session, so it is a verification
+        # site like the other two. Those six are unreachable from this
+        # repository, so their own guards assert them; this asserts the number a
+        # reader bumps by.
+        appliance_files = {
+            "210-deploy.yml",
+            "220-fast-redeploy.yml",
+            "320-publish-portal.yml",
+        }
         expected_total = len(here) + 2 * len(appliance_files)
 
-        assert expected_total == 6
-        assert "**six**" in contract, (
+        assert expected_total == 8
+        assert "**eight**" in contract, (
             "CLAUDE.md contract item 5 must state how many files carry the pin"
         )
         for name in here | appliance_files:
             stem = name.removesuffix(".yml")
-            assert stem in contract, f"CLAUDE.md does not name {name}"
+            # Anchored at the end: a plain `in` is satisfied by any longer name
+            # that starts the same way, so CLAUDE.md naming `320-publish-portalX`
+            # would pass as `320-publish-portal`. The extension is optional
+            # because the prose names some of these without it.
+            assert re.search(rf"{re.escape(stem)}(?![A-Za-z0-9-])", contract), (
+                f"CLAUDE.md does not name {name}"
+            )
 
     def test_the_verified_identity_is_workflow_200_on_main(self, scan: dict) -> None:
         identity = scan["env"]["IMAGE_SIGNING_IDENTITY"]

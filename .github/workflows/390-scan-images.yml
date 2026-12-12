@@ -76,14 +76,22 @@ env:
   # cosign release that verifies every image. One of SIX pins that move together
   # (CLAUDE.md contract item 5): 200-build-images here (signs), and 210-deploy
   # and 220-fast-redeploy in each of the two appliances (verify).
-  COSIGN_VERSION: v3.1.3
+  COSIGN_VERSION: v3.1.6
   # Grype release the scan runs. It is pinned here, and not left to the action's
   # default, because the action fetches Grype's installer by this release tag and runs
-  # it in a job that holds an OIDC token and a Docker Hub credential. v0.118.0 is the
-  # default of the pinned anchore/scan-action v7.4.2 (GrypeVersion.js and its bundled
+  # it in a job that holds an OIDC token and a Docker Hub credential. v0.122.1 is the
+  # default of the pinned anchore/scan-action v7.4.3 (GrypeVersion.js and its bundled
   # dist/index.js at that commit). Dependabot cannot see it: bump it deliberately,
   # together with the action, from the Grype release notes (TODO.md T-719).
-  GRYPE_VERSION: v0.118.0
+  #
+  # Keeping the two in step is not cosmetic, and it is not automatic: Dependabot
+  # bumped the action from v7.4.2 to v7.4.3 on its own and left this value behind
+  # at v0.118.0, so the action's bundled installer and the release it was asked to
+  # fetch disagreed for as long as that drift lasted. The action version named in
+  # the comment above is now asserted against the pin itself
+  # (tests/unit/test_scan_workflow.py), so the next unaccompanied bump of the
+  # action fails the build here instead of drifting silently.
+  GRYPE_VERSION: v0.122.1
   # Lowest severity that fails the job when the finding is fixable.
   SCAN_FAIL_ON: high
   # The identity 200-build-images signs under and the builder id its provenance

@@ -15,13 +15,24 @@ icon. The catalog shipped that form until 2026-08-28.
 
 Run from repo root:
     python scripts/validate_shape_catalog.py
+
+Catalog paths are arguments with `DEFAULT_CATALOG_PATHS` as the resolved
+default, so the guard can be pointed at a fixture catalog and its *failing*
+path exercised (board CORE T-406 — it previously had only a pass-on-the-real-
+repo test, which proves nothing about the violation branch):
+
+    python scripts/validate_shape_catalog.py path/to/catalog.json
+
+A path beginning with `-` needs the usual `--` separator.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 ALLOWED_LIBS = {"azure2", "aws4"}
@@ -31,11 +42,13 @@ IMAGE_RE = re.compile(r"image=img/lib/([a-z0-9]+)/", re.IGNORECASE)
 STENCIL_LIBS = {"aws4"}
 
 ROOT = Path(__file__).resolve().parent.parent
-TARGETS = [
+# Resolved from __file__, not the working directory, so the guard validates the
+# same tree wherever it is invoked from — the same rule as its two siblings.
+DEFAULT_CATALOG_PATHS: tuple[Path, ...] = (
     ROOT / "cna" / "diagram_engine" / "data" / "azure_shapes.json",
     ROOT / "cna" / "diagram_engine" / "data" / "aws_shapes.json",
     ROOT / "apps" / "cna-web" / "lib" / "drawio-mcp" / "shape-index.json",
-]
+)
 
 
 def lib_of(style: str) -> str | None:
@@ -80,17 +93,39 @@ def check(path: Path) -> list[str]:
     return violations
 
 
-def main() -> int:
+def validate(targets: Sequence[Path]) -> int:
     all_violations: list[str] = []
-    for target in TARGETS:
+    for target in targets:
         all_violations.extend(check(target))
     if all_violations:
         print("Shape catalog validation FAILED:", file=sys.stderr)
         for v in all_violations:
             print(f"  - {v}", file=sys.stderr)
         return 1
-    print(f"Shape catalog OK ({len(TARGETS)} files, libs={sorted(ALLOWED_LIBS)})")
+    print(f"Shape catalog OK ({len(targets)} files, libs={sorted(ALLOWED_LIBS)})")
     return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        # The docstring is the explanation of the two valid reference forms;
+        # the default formatter reflows it into one unreadable blob.
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
+    )
+    parser.add_argument(
+        "catalog",
+        nargs="*",
+        type=Path,
+        help=(
+            "Catalog JSON files to validate. Defaults to this repository's three"
+            " catalogs, resolved from the script's own location."
+        ),
+    )
+    args = parser.parse_args(argv)
+    targets: Sequence[Path] = args.catalog or DEFAULT_CATALOG_PATHS
+    return validate(targets)
 
 
 if __name__ == "__main__":

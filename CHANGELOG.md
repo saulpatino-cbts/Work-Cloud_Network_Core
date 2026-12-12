@@ -9,6 +9,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **`200-build-images` now verifies that every tag it applied resolves to the digest that
+  was signed (T-722).** `docker buildx imagetools create` exiting 0 says the registry
+  accepted the call; it does not say the tag now points where it was asked to. A concurrent
+  publish, a retry that landed after a partial write, or a registry that accepted the request
+  and applied something else would all have looked like success, and nothing downstream would
+  have caught it: the appliances deploy the combined `<tag>@<digest>` form, so the digest
+  still decides which bytes run, and `390-scan-images` re-verifies signatures against the
+  manifest's `digests{}` rather than its tags. The tag would simply have been a lie about
+  what is deployed.
+  The tag step now reads every tag back after the last one is written and compares it with
+  the built-and-signed digest. Both failure paths fail the job before
+  `publish-build-manifest` can run: a mismatch, and a tag that could not be resolved at all —
+  an unreadable tag must not pass as a verified one. The read is given the same bounded retry
+  as the write.
+  `tests/unit/test_tag_digest_verification.py` pins it structurally (the verification exists,
+  runs after the last tag is applied, covers every component and every tag including the
+  floating ones, and exits non-zero on a mismatch) and behaviourally (the loop is extracted
+  and run under `bash` against a fake `docker` and the real `jq`, proving it accepts a
+  matching digest and rejects a different one). The behavioural pair skips on a machine with
+  no usable `bash` or `jq` and is a hard failure under CI, so the evidence cannot quietly
+  vanish. Verified on Linux in a container: 9 tests, all pass, none skipped.
+  **No tag was applied and no registry was contacted.** The first run of `200` on `main` is
+  what exercises this against Docker Hub. The two legacy CLI tags T-722 also names
+  (`3cb68dc`, `18b8752`) are **not** removed — deleting a tag needs registry credentials
+  these workflows do not hold; that half stays on the worker-retirement item, which already
+  covers deleting Docker Hub tags by hand.
+
 ### Changed
 - **`390-scan-images` is green again on the published digests, and the stale notes beside the
   pins it carries are corrected** (board
@@ -34,6 +62,88 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   trigger NOT yet exercised" note (it has run on its own since 2026-11-09).
   `tests/unit/test_scan_workflow.py` now asserts the count in the file that carries the pin, so
   the next correction to `CLAUDE.md` cannot leave the pin comments behind.
+- **Azure discovery discriminates Azure SDK errors instead of catching everything**
+  (board [CORE T-404](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/158)).
+  `cna/modules/network/discovery/azure_discovery.py` held 42 bare `except Exception`
+  handlers where AWS discovery maps `botocore` `ClientError` codes precisely. 30 of them now
+  catch the type the guarded call actually raises — `azure.core.exceptions.AzureError` for an
+  ARM call, `(OSError, ValueError)` for the private-endpoint DNS resolution,
+  `(ValueError, TypeError)` for the VNet address-space arithmetic, and the attribute-access
+  errors for the Defender for Cloud model readers. The hierarchy was checked against
+  azure-core 1.41.0, the version this repository locks: `HttpResponseError`,
+  `ClientAuthenticationError` and `ResourceNotFoundError` descend from `AzureError`, and so
+  do the transport errors `ServiceRequestError` and `ServiceResponseError`, so one
+  `AzureError` arm covers every SDK failure while a fault in our own mapping code no longer
+  disappears into a debug log.
+  Three of those handlers change behaviour, all in the same direction — a rejected credential
+  is an auth failure, not a missing resource:
+  - a collector failing with `ClientAuthenticationError` (401) used to be recorded as that
+    one collector's warning, after which discovery carried on and checkpointed an
+    all-but-empty topology as a discovered subscription; it now raises `CNAAuthError`,
+    matching AWS `_discover_region`, which raises `CNAAuthError` on `AuthFailure`;
+  - `ClientAuthenticationError` while building a subscription's ARM clients used to mark that
+    one subscription blocked and let the run repeat the same failure for every other
+    subscription; it now raises `CNAAuthError`;
+  - `ClientAuthenticationError` on the `validate_access` pre-flight `subscriptions.get` used
+    to print "subscription … NOT accessible — verify the SP has the Reader role", sending the
+    operator after an RBAC assignment when the credential itself had been rejected; it now
+    raises `CNAAuthError`.
+
+  The 12 remaining broad handlers are sweep boundaries that must not let one bad item abort a
+  run — the generic pager guard, the per-collector and per-subscription boundaries, the five
+  optional phase-2 scans, and the Log Analytics row parser — and each now carries a comment
+  saying so. Discovery's successful-path output is unchanged. No appliance consumes these
+  handlers, so no contract item moves and no mirror is required.
+- **`validate_shape_catalog.py` takes its catalogs as arguments**
+  (board [CORE T-406](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/159)).
+  The three target paths were a module constant with no seam, so the only test the guard could
+  have was "it passes against the real tree" — which says nothing about whether the failing
+  branch still fails. `main()` now parses positional catalog paths, with the repository's own
+  three catalogs as the resolved default (`DEFAULT_CATALOG_PATHS`, built from `__file__`, so a
+  bare invocation from any working directory still checks this tree). No call site changed:
+  CI and the new hook both invoke it with no arguments.
+- **The `ty` hook's comment now records a verified finding count, and the hook stays
+  manual-stage**
+  (board [CORE T-410](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/160)).
+  The comment claimed 2 remaining diagnostics, both an `azure-ai-projects` lazy-import stub
+  artifact. Re-run on 2026-12-12 against the locked environment (`uv sync --locked
+  --all-extras --all-groups`, ty 0.0.107), `ty check cna/` exits 1 with **10** diagnostics, and
+  none of them is that artifact: four are `AgentsOperations` missing `.threads` / `.messages` /
+  `.runs` in `foundry_agent_client.py` under the azure-ai-projects **2.x** the lock installs,
+  three are the `azure-mgmt-managementgroups` / `-monitor` / `-costmanagement` renames that
+  `pyproject.toml`'s own `enrichment` comment already describes, two are `list[dict]` turn
+  lists passed to the anthropic and openai SDKs' TypedDict message parameters, and one is a
+  mypy-style `# type: ignore` in `throttle.py` that ty does not read. T-410 says to record the
+  finding as accepted rather than force a green, so nothing was suppressed and the hook keeps
+  `stages: [manual]`.
+  Two of those are worse than "accepted type-check noise" and are called out in the comment:
+  the comment above the azure-ai-projects pin still opens "Pinned to 1.x deliberately" while
+  the constraint below it is `>=2.11.0,<3`, so `FoundryAgentClient` calls an operation surface
+  the declared bound does not provide; and `azure-mgmt-monitor` sits in the **`api`** extra as
+  well as `enrichment`, so `MonitorManagementClient.diagnostic_settings` is missing in the
+  shipped `cna-api` image, not only on a path a user may never install. Neither is fixed here
+  — this change only corrects the record — and both are filed for their own change.
+- **PyYAML installs as a wheel again; the source-build workaround is gone**
+  (board [CORE T-726](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/178)).
+  PyYAML shipped no CPython 3.15 wheel until **6.0.4** (2026-11-20, yaml/pyyaml#951), so both
+  Python Dockerfiles and the `lockfile` job of `300-test-codebase.yml` built it from its
+  hash-checked source archive with `PYYAML_FORCE_LIBYAML=0` (the builder stage has no C
+  compiler) and lifted that job's `--only-binary :all:` for PyYAML alone with
+  `--no-binary pyyaml --no-build-isolation-package pyyaml`. 6.0.4 publishes 18 cp315 artifacts
+  including `manylinux_2_28` wheels for `x86_64` and `aarch64`, which `uv.lock` already
+  resolves, so all of that is removed: every package in every install set is now a prebuilt,
+  hash-checked wheel, and `--only-binary :all:` has no exception left — the hole that let
+  Dependabot's 3.14 → 3.15 base bump pass CI with a lock that had no cp315 wheels is closed.
+  Nothing else in the lock moved (`uv lock --upgrade-package pyyaml` changed no bytes;
+  `uv lock --check` passes).
+  **Behaviour change:** without `PYYAML_FORCE_LIBYAML=0` the wheel's own setting applies, so
+  `yaml.__with_libyaml__` is now `True` in the images and `yaml.safe_load` runs libyaml's C
+  loader instead of the pure-Python one. This is intended and low risk — the repository's only
+  YAML use is `safe_load`/`safe_dump`/`dump` of module manifests and workflow files, and
+  nothing names `CLoader`, `CSafeLoader` or the flag. New `tests/unit/test_pyyaml_build.py`
+  pins the expectation, forbids any build file from reintroducing the workaround, and requires
+  the lock to keep cp315 manylinux wheels for both image architectures.
+  Core-only: no appliance-facing contract item changes.
 - **Contract item 5: the cosign pin inventory is eight files, not six.** Each appliance's
   `320-publish-portal` became a signature-verification site — it resolves the CLI digest from
   this repository's `latest-build.json` and hands the container a cloud session, so it verifies
@@ -59,6 +169,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [Azure #73](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/pull/73).
 
 ### Added
+- **A ratchet over bare `except Exception` in Azure discovery**
+  (board [CORE T-404](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/158)).
+  `tests/unit/test_azure_broad_except_guard.py` parses the module with `ast` and fails if the
+  number of bare handlers differs from the pin (12), or if any remaining one lacks a comment
+  marking it deliberate, on its own line or the line above. The pin is lowered when a handler
+  is narrowed and never raised. Proven by mutation: adding one uncommented bare handler fails
+  both assertions.
+- **Characterization tests for Azure discovery error handling**
+  (`tests/unit/test_azure_discovery_error_handling.py`). Each pins what one guarded call does
+  when the SDK raises a realistic type — a 403 denial, a 404, a 401 credential rejection, a
+  `ServiceRequestError`/`ServiceResponseError` transport failure, a 429 throttle — rather than
+  the stand-in `RuntimeError` the older tests used. The 12 existing tests that used that
+  stand-in now raise the real type too, which is what makes the narrowing meaningful.
+- **The three repository guardrails run as pre-commit hooks**
+  (board [CORE T-406](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/159)).
+  `validate_documentation_model.py`, `validate_module_deps.py` and `validate_shape_catalog.py`
+  ran only in CI's `repository-guardrails` job, so a stray `docs/NOTES.md` or a broken
+  `depends_on` surfaced after a push. All three are now `repo: local` hooks
+  (`language: system`, `always_run`, `pass_filenames: false` — each validates the whole tree,
+  and the documentation model reads `git ls-files`, so a staged-file filter would miss the
+  deletions and renames they exist to catch). Measured 0.525 s wall for all three on this
+  tree, before pre-commit's own per-hook overhead. The hooks need `python` on PATH to be the
+  project environment — stated in the config, because a minimal Debian or Ubuntu clone
+  without `python-is-python3` has no bare `python`. CI is unaffected: the
+  `repository-guardrails` job invokes the scripts directly.
+- **Tests that the shape-catalog guard actually fails, and that no guardrail hook can be
+  dropped.** `TestShapeCatalog` now runs the guard against fixture catalogs in `tmp_path`:
+  the `shape=mxgraph.azure2.*` blue-box regression, a library outside `ALLOWED_LIBS`, a
+  list-shaped index entry with no pinned library, a missing file and invalid JSON each exit 1
+  with the diagnostic named, and a valid fixture exits 0. `TestPreCommitGuardrailHooks` reads
+  `.pre-commit-config.yaml` and fails if any of the three hooks is missing, stops invoking
+  exactly `python scripts/<guard>.py`, stops being `always_run` / `pass_filenames: false` /
+  `language: system`, or gains a `stages:` key. Both classes were proved non-vacuous against
+  mutants of a scratch copy of the config: dropping a hook, repointing an entry, flipping
+  each flag and adding `stages: [manual]` are all caught, and the entry assertion is an exact
+  match rather than a substring because `echo scripts/validate_module_deps.py` satisfied a
+  substring test.
 - **A guard over this repository's `COSIGN_VERSION` pins, and the real count in `CLAUDE.md`**
   (board [CORE ARCH-05](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/198)).
   Contract item 5 said the cosign release is "pinned identically in all three, and again in

@@ -8,8 +8,13 @@ importable slice of it.
 
 The documentation-model cases also cover T-605 (missing required documents),
 T-606 (mixed-case and non-.md documents), and T-608 (untracked build artifacts).
+
+`TestPreCommitGuardrailHooks` covers the other half of board CORE T-406: all
+three guards are declared as `repo: local` pre-commit hooks, so none can be
+quietly dropped or neutered.
 """
 
+import json
 import shutil
 import subprocess
 import sys
@@ -238,12 +243,152 @@ class TestModuleDependencies:
 
 
 class TestShapeCatalog:
-    def test_passes_against_this_repository(self) -> None:
-        """The catalog guard has no fixture seam yet; assert the real tree stays clean."""
-        result = subprocess.run(
-            [sys.executable, str(SCRIPTS_DIR / SHAPE_CATALOG_SCRIPT)],
+    """T-406: the guard took its targets from a module constant with no seam, so
+    only the passing branch could ever be tested. It now accepts catalog paths
+    as arguments, with the repository's own catalogs as the resolved default.
+    """
+
+    @staticmethod
+    def run_on(*catalogs: Path) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / SHAPE_CATALOG_SCRIPT), *(str(c) for c in catalogs)],
             capture_output=True,
             text=True,
             cwd=REPO_ROOT,
         )
+
+    def test_passes_against_this_repository(self) -> None:
+        """No arguments means the default targets: this repository's three catalogs."""
+        result = self.run_on()
         assert result.returncode == 0, result.stderr or result.stdout
+        assert "Shape catalog OK (3 files" in result.stdout
+
+    def test_defaults_are_resolved_from_the_script_not_the_working_directory(
+        self, tmp_path: Path
+    ) -> None:
+        """The default catalog paths stay absolute; an unrelated cwd changes nothing."""
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        result = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / SHAPE_CATALOG_SCRIPT)],
+            capture_output=True,
+            text=True,
+            cwd=elsewhere,
+        )
+        assert result.returncode == 0, result.stderr or result.stdout
+        assert "Shape catalog OK (3 files" in result.stdout
+
+    def test_passes_on_a_valid_fixture_catalog(self, tmp_path: Path) -> None:
+        catalog = tmp_path / "valid.json"
+        catalog.write_text(
+            json.dumps(
+                {
+                    "vpc": "shape=mxgraph.aws4.resourceIcon;resIcon=mxgraph.aws4.vpc;",
+                    "firewall": "image=img/lib/azure2/networking/Firewalls.svg;",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        result = self.run_on(catalog)
+        assert result.returncode == 0, result.stderr
+        assert "Shape catalog OK (1 files" in result.stdout
+
+    def test_fails_on_the_mxgraph_azure2_blue_box_regression(self, tmp_path: Path) -> None:
+        """The exact form that shipped until 2026-08-28 and rendered as blank boxes."""
+        catalog = tmp_path / "violating.json"
+        catalog.write_text(
+            json.dumps({"firewall": "shape=mxgraph.azure2.firewall;"}), encoding="utf-8"
+        )
+
+        result = self.run_on(catalog)
+        assert result.returncode == 1
+        assert "Shape catalog validation FAILED" in result.stderr
+        assert "'firewall' references no pinned icon library" in result.stderr
+        assert "mxgraph.azure2 is not a real stencil set" in result.stderr
+        assert result.stdout.strip() == ""
+
+    def test_fails_on_a_library_outside_the_allow_list(self, tmp_path: Path) -> None:
+        catalog = tmp_path / "foreign.json"
+        catalog.write_text(
+            json.dumps({"thing": "image=img/lib/gcp2/compute/Thing.svg;"}), encoding="utf-8"
+        )
+
+        result = self.run_on(catalog)
+        assert result.returncode == 1
+        assert "uses library 'gcp2' outside ALLOWED_LIBS" in result.stderr
+
+    def test_fails_on_a_list_shaped_catalog_entry_without_a_pinned_library(
+        self, tmp_path: Path
+    ) -> None:
+        """The MCP shape index is a list of objects, not a mapping."""
+        catalog = tmp_path / "index.json"
+        catalog.write_text(
+            json.dumps([{"name": "orphan", "style": "rounded=1;fillColor=#ffffff;"}]),
+            encoding="utf-8",
+        )
+
+        result = self.run_on(catalog)
+        assert result.returncode == 1
+        assert "'orphan' references no pinned icon library" in result.stderr
+
+    def test_fails_on_a_missing_catalog(self, tmp_path: Path) -> None:
+        result = self.run_on(tmp_path / "absent.json")
+        assert result.returncode == 1
+        assert "missing" in result.stderr
+
+    def test_fails_on_invalid_json(self, tmp_path: Path) -> None:
+        catalog = tmp_path / "broken.json"
+        catalog.write_text("{not json", encoding="utf-8")
+
+        result = self.run_on(catalog)
+        assert result.returncode == 1
+        assert "invalid JSON" in result.stderr
+
+
+class TestPreCommitGuardrailHooks:
+    """T-406: the three guards ran only in CI, so a violation surfaced after a push.
+
+    Asserting the hook ids and their entries keeps one of the three from being
+    quietly dropped from `.pre-commit-config.yaml` later.
+    """
+
+    GUARDRAIL_HOOKS = {
+        "validate-documentation-model": DOC_MODEL_SCRIPT,
+        "validate-module-deps": MODULE_DEPS_SCRIPT,
+        "validate-shape-catalog": SHAPE_CATALOG_SCRIPT,
+    }
+
+    @pytest.fixture
+    def local_hooks(self) -> dict[str, dict]:
+        config = yaml.safe_load((REPO_ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"))
+        return {
+            hook["id"]: hook
+            for repo in config["repos"]
+            if repo["repo"] == "local"
+            for hook in repo["hooks"]
+        }
+
+    def test_every_guardrail_script_has_a_local_hook(self, local_hooks: dict[str, dict]) -> None:
+        missing = sorted(set(self.GUARDRAIL_HOOKS) - set(local_hooks))
+        assert not missing, f"guardrail hook(s) dropped from .pre-commit-config.yaml: {missing}"
+
+    @pytest.mark.parametrize(("hook_id", "script"), sorted(GUARDRAIL_HOOKS.items()))
+    def test_hook_runs_the_matching_script(
+        self, local_hooks: dict[str, dict], hook_id: str, script: str
+    ) -> None:
+        hook = local_hooks[hook_id]
+        # Exact, not a substring: `echo scripts/validate_module_deps.py` and
+        # `python scripts/validate_module_deps.py || true` both satisfy a
+        # substring test while neutering the guard.
+        assert hook["entry"] == f"python scripts/{script}"
+        assert (SCRIPTS_DIR / script).exists()
+        # Each guard validates the whole tree, so a staged-file filter would let
+        # a deletion or a rename through.
+        assert hook["always_run"] is True
+        assert hook["pass_filenames"] is False
+        # `language: system` runs the project environment's interpreter; an
+        # isolated hook venv would not have the PyYAML these scripts import.
+        assert hook["language"] == "system"
+        # Gating, unlike the manual-stage `ty` hook in the same file.
+        assert "stages" not in hook

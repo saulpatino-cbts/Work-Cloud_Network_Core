@@ -9,6 +9,101 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- **The AWS Reachability Analyzer collector is gone; discovery is read-only again, and
+  now provably so (#192, CORE ARCH-02).** `ReachabilityAnalyzer` in
+  `cna/modules/network/discovery/aws_network_depth.py` (BUILD-01 "C6") created a
+  `network-insights-path` and an analysis in the customer's own account, tagged both,
+  and deleted them again — the only code in the product that wrote to the account it
+  was assessing, with a `finally` teardown whose failure was merely logged, so a lost
+  delete left a billable resource behind. It had no caller: the only constructions in
+  the tree were in its own tests, and `AWSDiscovery._collect_surpass_depth` deliberately
+  skipped it. Removed with its five EC2 write actions, the `AWSReachabilityPath` schema
+  record and the `AWSRegionTopology.reachability_paths` field it filled, the beehive
+  graph branch that turned those records into `kind="reachable"` edges labelled
+  "Live-verified", and its tests. Nothing produced that record, so no edge could ever
+  carry the claim; checkpoints written earlier still deserialise, because pydantic
+  ignores the dropped field. `cna/core/throttle.py`'s billable-call-site note and
+  `test_billable_aws_call_sites_declare_themselves_non_idempotent` now cover
+  `logs:StartQuery` alone.
+
+### Changed
+
+- **Both module permission lists are rebuilt from the calls the code actually makes
+  (#192).** `cna/modules/network/module.yaml` and `cna/modules/security/module.yaml`
+  were stale in both directions. The network list named `ec2:DescribeVpnConnections`,
+  `ec2:DescribeCustomerGateways`, `networkmanager:GetNetworkTopology`,
+  `cloudwatch:GetMetricData` and `directconnect:DescribeVirtualInterfaces`, none of
+  which the code calls, while omitting `sts:AssumeRole`, `sts:GetCallerIdentity`,
+  `organizations:ListAccounts`, `ec2:DescribeRegions`, `ec2:DescribeInternetGateways`,
+  `network-firewall:ListFirewalls`, `network-firewall:DescribeLoggingConfiguration` and
+  `wafv2:ListResourcesForWebACL`, which it does. The security list named nine actions —
+  security groups, NACLs, Network Firewall, WAF, Shield — that belong to the *network*
+  module's collectors, and omitted `guardduty:ListDetectors` and
+  `config:DescribeComplianceByConfigRule`, which `aws_security.py` calls. The lists are
+  now generated from the resolved boto3 call sites under each module and from botocore's
+  own service models, so the IAM spelling is authoritative rather than guessed
+  (`wafv2:ListWebACLs`, not `ListWebAcls`). The Azure list is pinned to
+  `cna/modules/network/discovery/azure_permissions.py`, which already resolves Azure's
+  RBAC facts at runtime: the built-in Reader role (`*/read`) plus the three optional
+  gateway BGP POST actions. The security module declares no Azure permissions, because
+  it has no Azure collector.
+
+### Added
+
+- **A guard that would have caught ARCH-02, and fails if discovery ever gains a mutating
+  call again (#192).** `tests/unit/test_discovery_is_read_only.py` walks every `.py`
+  under `cna/modules/` and *discovers* the call sites rather than listing them — a listed
+  inventory is exactly what went stale here.
+
+  Its primary check needs no knowledge of which variable holds which client: it builds,
+  from botocore, every operation of every AWS service this repository uses whose name
+  does **not** begin with a read verb, and fails on any attribute of that name, so a
+  write cannot hide behind a receiver the resolver fails to type. The read allow-list is
+  deliberate: a denylist of mutating verbs cannot be complete, and the gaps are not
+  obscure — `securityhub:BatchUpdateFindings`, `guardduty:ArchiveFindings` and
+  `organizations:CloseAccount` each start with a verb nobody thinks to add. 1019
+  operation names are currently forbidden, with no false positive in the tree. The check
+  sees through `get_paginator("...")`, `with_retry()(client.op)` and a literal
+  `getattr(client, "create_vpc")`.
+
+  A second check resolves each receiver back to its `.client("<service>")` string —
+  through helper parameters, constructor arguments stored on `self`, and inline
+  `session.client(...)` — and fails if a manifest drifts from the code in either
+  direction. A third refuses to let that one be satisfied by making the code *less*
+  analyzable: any attribute that is a known operation name but whose receiver could not
+  be traced fails, naming the file and line, so an untraceable client cannot quietly
+  shrink the derived list. A fourth vets the IAM prefix of every service in use, because
+  the prefix is usually but not always the `boto3.client()` string (`elbv2` is
+  `elasticloadbalancing`), and a wrong guess would put a non-existent action into a
+  customer's role.
+
+  For Azure, any `begin_*` call that is not one of the three gateway BGP lookups fails.
+  That rule needs no receiver typing either, and it is aimed squarely at Azure's
+  equivalent of the collector just removed: Network Watcher's `begin_check_connectivity`
+  sends live probes and `begin_get_troubleshooting` writes results to a storage account,
+  despite the `get`. The allow-list comes from `azure_permissions.py` rather than being
+  restated, and a test asserts it is exactly the set of `begin_*` methods the code calls.
+
+  Nine negative self-tests prove the guards can fail: fed the removed collector's write
+  path, the guard names `ec2:CreateNetworkInsightsPath` and
+  `ec2:DeleteNetworkInsightsPath`; fed ordinary Python (`list.append`, `dict.update`,
+  `set.add`), it stays silent; the manifest comparison is exercised against a doctored
+  set rather than asserted to differ. Checked end to end as well: with the collector
+  restored from the parent commit, the guard names all four write call sites by file and
+  line and the manifest check names the five undeclared actions.
+
+  **What it does not prove**, stated in the module docstring so a green tick is not read
+  as more than it is: nothing runs against a live AWS account or Azure tenant, so it says
+  what the code calls, not what a role grants; it covers `cna/modules/` only, so
+  `cna/delivery_portal` (CNA's own S3 bucket) and `cna/ai_engine` (Bedrock in CNA's own
+  account) are out of scope and a collector placed outside the module layer escapes; it
+  reads names, so a method fetched through a variable or called through
+  `client.meta.client._make_api_call(...)` is invisible; boto3's resource API is not
+  modelled, because its mutators are single words that collide with ordinary Python; and
+  a service the repository never names cannot contribute its operations.
+
 ### Security
 
 - **`cna-web` can no longer log an inbound request header that was not allow-listed

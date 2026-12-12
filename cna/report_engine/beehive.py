@@ -13,8 +13,8 @@ so one customer's whole estate appears in one graph. Single customer per
 appliance, so there is no cross-customer concern (see the spec).
 
 Observed state only (DD-002): edges reflect configured/discovered connectivity
-(peerings, routes, security-group/NSG allowances). An edge only asserts live
-reachability when it came from a Reachability Analyzer result (BUILD-01 C6).
+(peerings, routes, security-group/NSG allowances). No edge asserts live
+reachability — discovery is read-only and runs no path test.
 """
 
 from __future__ import annotations
@@ -46,11 +46,11 @@ class GraphNode(BaseModel):
 class GraphEdge(BaseModel):
     src: str
     dst: str
-    kind: str  # peering | route | tgw | vpn | sg-allow | nsg-allow | contains | reachable
+    kind: str  # peering | route | tgw | vpn | sg-allow | nsg-allow | contains
     ports: list[str] = Field(default_factory=list)  # "tcp/443", "-1/all"
     cidr: str = ""
     source_id: str = ""
-    observed: bool = True  # reachable edges are the only live-verified ones
+    observed: bool = True  # every edge is a discovered fact, never an inference
 
 
 class NetworkGraph(BaseModel):
@@ -188,18 +188,6 @@ def _build_aws(graph: NetworkGraph, aws) -> None:
                             source_id=acct,
                         )
                     )
-        # reachability (BUILD-01 C6) -> the only live-verified edges
-        for rp in getattr(region, "reachability_paths", []) or []:
-            if rp.reachable:
-                graph.add_edge(
-                    GraphEdge(
-                        src=_aws_node_id(acct, rp.source),
-                        dst=_aws_node_id(acct, rp.destination),
-                        kind="reachable",
-                        source_id=acct,
-                        observed=True,
-                    )
-                )
 
 
 def _build_azure(graph: NetworkGraph, azure) -> None:
@@ -401,6 +389,4 @@ class BeehiveRenderer:
                 lines.append(f"- Ports: {', '.join(e.ports)}")
             if e.cidr:
                 lines.append(f"- CIDR: {e.cidr}")
-            if e.kind == "reachable":
-                lines.append("- **Live-verified reachable** (Reachability Analyzer)")
             write_note(d / f"{stem}.md", lines)

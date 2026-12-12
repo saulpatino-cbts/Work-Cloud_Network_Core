@@ -358,10 +358,13 @@ def test_azure_subscription_listing_materialises_inside_the_retry():
 
 
 def test_billable_aws_call_sites_declare_themselves_non_idempotent():
-    """aws_network_depth creates and starts insights analyses; both are billable."""
+    """A billable, non-idempotent call must never be retried blindly.
+
+    The two insights-analysis call sites this once also covered were removed with
+    the C6 Reachability Analyzer (CORE ARCH-02); `logs:StartQuery` is what is
+    left, and it is read-only with respect to the log data it scans.
+    """
     billable = {
-        "create_network_insights_path",  # creates a billable insights path
-        "start_network_insights_analysis",  # starts a billable analysis
         "start_query",  # Logs Insights bills per GB scanned
     }
     tree = ast.parse(

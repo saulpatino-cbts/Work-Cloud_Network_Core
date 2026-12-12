@@ -157,6 +157,11 @@ describe("safeRequestHeaders — what it does emit", () => {
     expect(safeRequestHeaders(new Headers())).toEqual({ logged: {}, redacted: 0 });
   });
 
+  it("strips control characters so a viewer cannot forge a log line", () => {
+    const summary = safeRequestHeaders({ "user-agent": "curl/8\r\nFAKE: injected\u0000" });
+    expect(summary.logged["user-agent"]).toBe("curl/8  FAKE: injected ");
+  });
+
   it("tolerates whitespace around a name", () => {
     const summary = safeRequestHeaders({ " Content-Type ": "application/json" });
     expect(summary.logged).toEqual({ "content-type": "application/json" });

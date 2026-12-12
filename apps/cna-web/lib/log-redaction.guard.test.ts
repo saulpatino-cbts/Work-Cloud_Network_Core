@@ -54,8 +54,23 @@ const REDACTION_MODULE = "lib/log-redaction.ts";
 /** The call whose presence makes a header mention acceptable. */
 const SAFE_CALL = "safeRequestHeaders(";
 
-/** Call heads whose arguments are treated as "this reaches a log". */
-const LOGGING_CALL_RE = /\b(?:console\.(?:log|info|warn|error|debug|trace|dir|table)|JSON\.stringify)\s*\(/g;
+/**
+ * Call heads whose arguments are treated as "this reaches a log".
+ *
+ * `new Error(` is on the list because `instrumentation.ts` logs `error.message`
+ * verbatim, so a header value put into an error message reaches stderr just as
+ * surely as one passed to `console.error`.
+ *
+ * KNOWN LIMIT, stated rather than implied: this is a list of sinks, so a
+ * logging *wrapper* (`logLine({ headers })`) would be invisible until its name
+ * is added here. There is no such wrapper in this application today — the only
+ * logging is direct `console.*` — and the vacuity test below keeps the scan
+ * from silently covering nothing, but the guard's property is "no shipped file
+ * reaches request headers from one of THESE calls", not "no logging path can
+ * ever exist". Add the wrapper here on the day one is introduced.
+ */
+const LOGGING_CALL_RE =
+  /(?:\bconsole\.(?:log|info|warn|error|debug|trace|dir|table)|\bJSON\.stringify|\bprocess\.std(?:out|err)\.write|\butil\.inspect|\bnew Error)\s*\(/g;
 
 /**
  * A mention of request headers. Matches `headers`, `rawHeaders`,
@@ -129,34 +144,104 @@ export function stripPlainStrings(args: string): string {
 }
 
 /**
- * An initialiser that binds the raw header collection itself, rather than
- * something computed from it. `req.headers`, `headers`, `request.headers as X`,
- * `{ ...req.headers }` and `Object.fromEntries(req.headers)` all qualify;
- * `rateLimitPlanFor(resolveTrustedClientIp(req.headers, cloud))` does not,
- * because what it binds is a bucket key, not a header value.
+ * Blanks `//` and block comments. Without this, `safeRequestHeaders(` written
+ * in a comment inside a logging call would whitelist the whole call, and a
+ * commented-out `console.log(req.headers)` would fail the build.
  */
-const DIRECT_HEADER_BINDING_RE =
-  /^(?:(?:[A-Za-z_$][\w$]*\s*\??\.\s*)*headers\b(?:\s+as\s+[\w<>[\]|&\s.]+)?|\{\s*\.\.\.[^}]*\bheaders\b[^}]*\}|Object\.fromEntries\([^)]*\bheaders\b[^)]*\))$/i;
+export function stripComments(text: string): string {
+  return text.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, " ");
+}
 
 /**
- * Names bound to raw headers, so `const h = req.headers; console.log(h)`
- * cannot launder them past the mention test. A binding whose initialiser
- * already goes through {@link SAFE_CALL} is not tainted.
+ * Blanks every balanced `safeRequestHeaders( … )` span, leaving the rest of
+ * the call intact.
+ *
+ * This is the difference between "the call mentions the redaction somewhere"
+ * and "every header this call touches is redacted". Treating the call as
+ * atomic let a second, unredacted property ride along beside a redacted one —
+ *
+ *     requestHeaders: safeRequestHeaders(request.headers ?? {}),
+ *     rawHeaders: request.headers,          // ← would have passed
+ *
+ * — which is exactly the one-property change the module comment says this
+ * guard exists to stop.
+ */
+export function stripRedactedSpans(args: string): string {
+  let out = args;
+  for (;;) {
+    const start = out.indexOf(SAFE_CALL);
+    if (start === -1) return out;
+    let depth = 1;
+    let i = start + SAFE_CALL.length;
+    for (; i < out.length && depth > 0; i++) {
+      if (out[i] === "(") depth += 1;
+      else if (out[i] === ")") depth -= 1;
+    }
+    out = out.slice(0, start) + " redacted " + out.slice(i);
+  }
+}
+
+/** What is left of a call's arguments once strings, comments and redacted spans are gone. */
+function unredactedText(args: string): string {
+  return stripRedactedSpans(stripPlainStrings(stripComments(args)));
+}
+
+/**
+ * An initialiser that binds the raw header collection, or a value read out of
+ * it. `req.headers`, `headers`, `request.headers as X`, `req.headers["x"]`,
+ * `req.headers.get("x")`, `{ ...req.headers }` and
+ * `Object.fromEntries(req.headers)` all qualify. A call that merely *takes*
+ * headers does not — `rateLimitPlanFor(resolveTrustedClientIp(req.headers,
+ * cloud))` binds a rate-limit bucket key, not a header value, and tainting it
+ * would make the guard unusable on the real route.
+ */
+const HEADER_SOURCE_RE = /^(?:[A-Za-z_$][\w$]*\s*\??\.\s*)*headers\b/i;
+const DIRECT_HEADER_BINDING_RE = new RegExp(
+  [
+    // `req.headers`, `req.headers["x"]`, `req.headers.get("x")`, `… as T`
+    HEADER_SOURCE_RE.source + "[\\s\\S]*$",
+    // `{ ...req.headers }`
+    "^\\{\\s*\\.\\.\\.[^}]*\\bheaders\\b[^}]*\\}",
+    // `Object.fromEntries(req.headers)`
+    "^Object\\.fromEntries\\([^)]*\\bheaders\\b[^)]*\\)",
+  ].join("|"),
+  "i"
+);
+
+/**
+ * Names bound to raw headers, or to a single value read out of them, so that
+ * neither `const h = req.headers; console.log(h)` nor
+ * `const { authorization } = req.headers; console.log(authorization)` can
+ * launder a value past the mention test. A binding whose initialiser already
+ * goes through {@link SAFE_CALL} is not tainted.
  *
  * Known limit, recorded rather than papered over: taint does not propagate
- * through an arbitrary call (`const h = clone(req.headers)`), because
- * treating every call that mentions headers as tainted produced false
- * positives on real code that reduces headers to a rate-limit bucket key.
- * The direct-mention rule above remains the primary control.
+ * through an arbitrary call (`const h = clone(req.headers)`) or across a
+ * function boundary. Treating every call that mentions headers as tainted
+ * produced false positives on real code that reduces headers to a bucket key.
  */
 export function headerAliases(source: string): string[] {
   const names: string[] = [];
-  const binding = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*([^;\n]+)/g;
+  const binding =
+    /\b(?:const|let|var)\s+(?:([A-Za-z_$][\w$]*)|\{([^}]*)\})\s*(?::[^=\n]+)?=\s*([^;\n]+)/g;
+  const text = stripComments(source);
   let match: RegExpExecArray | null;
-  while ((match = binding.exec(source)) !== null) {
-    const [, name, initialiser] = match;
+  while ((match = binding.exec(text)) !== null) {
+    const [, single, destructured, initialiser] = match;
     if (initialiser.includes(SAFE_CALL)) continue;
-    if (DIRECT_HEADER_BINDING_RE.test(initialiser.trim())) names.push(name);
+    const trimmed = initialiser.trim();
+    if (single !== undefined) {
+      if (DIRECT_HEADER_BINDING_RE.test(trimmed)) names.push(single);
+      continue;
+    }
+    // A destructuring pattern only counts when the thing destructured IS the
+    // headers — `const { a } = somethingElse` must not taint `a`.
+    if (!HEADER_SOURCE_RE.test(trimmed)) continue;
+    for (const part of destructured.split(",")) {
+      const bound = part.includes(":") ? part.split(":")[1] : part;
+      const name = bound.replace(/\.\.\./, "").trim();
+      if (/^[A-Za-z_$][\w$]*$/.test(name)) names.push(name);
+    }
   }
   return names;
 }
@@ -165,12 +250,12 @@ export function headerAliases(source: string): string[] {
 export function offendingCalls(source: string): string[] {
   const aliases = headerAliases(source);
   const mentionsHeaders = (args: string): boolean => {
-    const text = stripPlainStrings(args);
+    const text = unredactedText(args);
     if (HEADER_MENTION_RE.test(text)) return true;
     return aliases.some((name) => new RegExp(`\\b${name}\\b`).test(text));
   };
-  return loggingCallArguments(source)
-    .filter(({ args }) => mentionsHeaders(args) && !args.includes(SAFE_CALL))
+  return loggingCallArguments(stripComments(source))
+    .filter(({ args }) => mentionsHeaders(args))
     .map(({ call, args }) => `${call.trim()}${args.replace(/\s+/g, " ").trim().slice(0, 160)})`);
 }
 
@@ -204,6 +289,25 @@ describe("the scanner itself", () => {
     ['console.error(JSON.stringify({ a: ")", headers: rawHeaders }));', "a paren inside a string"],
     ["console.log(Object.fromEntries(req.headers));", "Object.fromEntries over headers"],
     ["console.log(REQUEST.HEADERS);", "shouting"],
+    // Found by an independent review of this guard. Each one passed an
+    // earlier version, and each is a plausible edit rather than a contrivance.
+    [
+      "console.error(JSON.stringify({ a: safeRequestHeaders(req.headers), b: req.headers }));",
+      "a redacted property beside an unredacted one in the same call",
+    ],
+    [
+      "console.log(JSON.stringify({ /* uses safeRequestHeaders( */ h: req.headers }));",
+      "the redaction call named only in a comment",
+    ],
+    [
+      'console.log(req.headers["x-cna-origin-verify"]);',
+      "one named header rather than the whole set",
+    ],
+    ["process.stdout.write(String(req.headers));", "a write to stdout rather than console"],
+    [
+      'throw new Error(req.headers.get("x-cna-origin-verify") ?? "");',
+      "an error message, which instrumentation.ts logs verbatim",
+    ],
   ])("rejects %s (%s)", (snippet) => {
     expect(offendingCalls(snippet)).not.toEqual([]);
   });
@@ -223,8 +327,26 @@ describe("the scanner itself", () => {
     "const h = req.headers;\nconsole.error('boom', h);",
     "const h = { ...request.headers };\nconsole.warn(h);",
     "const h = Object.fromEntries(req.headers);\nconsole.log(JSON.stringify(h));",
+    // Also found by the independent review: binding ONE header, which is at
+    // least as likely a reintroduction as dumping the whole set.
+    "const { authorization } = req.headers;\nconsole.error('auth', authorization);",
+    'const v = req.headers["x-cna-origin-verify"];\nconsole.error("edge", v);',
+    'const v = req.headers.get("x-cna-origin-verify");\nconsole.error("edge", v);',
   ])("rejects an aliased launder of the raw headers", (snippet) => {
     expect(offendingCalls(snippet)).not.toEqual([]);
+  });
+
+  it("does not taint a destructuring of something that is not headers", () => {
+    expect(offendingCalls("const { id } = engagement;\nconsole.log(id);")).toEqual([]);
+  });
+
+  it("is deliberately strict about the word itself", () => {
+    // A locally built OUTBOUND header object logged by name also trips the
+    // guard. That is a false positive, and it is the trade accepted here: the
+    // rule errs towards refusing, and the way past it is to log something
+    // other than a value called `headers` — never to widen the rule.
+    const outbound = 'const headers = { "Content-Type": "x" };\nconsole.log(headers);';
+    expect(offendingCalls(outbound)).not.toEqual([]);
   });
 
   it("does not taint a value merely computed from headers", () => {

@@ -521,7 +521,7 @@ describe("CNA_APPLIANCE_CLOUD is a security-relevant input (CORE #223)", () => {
   const EDGE_IP = "203.0.113.5";
 
   interface Vector {
-    readonly env: string | undefined;
+    readonly env: string | null | undefined;
     readonly trustedHeader: string | null;
     /** Headers of a well-formed request that cloud's edge would produce. */
     readonly wellFormed: Array<[string, string]>;
@@ -529,7 +529,10 @@ describe("CNA_APPLIANCE_CLOUD is a security-relevant input (CORE #223)", () => {
     readonly expectedPolicy: typeof TRUSTED_RATE_LIMIT;
   }
 
-  const UNUSABLE_VALUES = ["gcp", "", "  ", "azure-gov", "oci", undefined] as const;
+  // `null` as well as `undefined`: `parseTrustedEdgeCloud` accepts both, and
+  // an absent environment variable reads as one or the other depending on the
+  // typing in force at the call site.
+  const UNUSABLE_VALUES = ["gcp", "", "  ", "azure-gov", "oci", undefined, null] as const;
 
   const VECTORS: ReadonlyArray<Vector> = [
     {

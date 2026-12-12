@@ -39,13 +39,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no contract item changes**: nothing new is injected, no environment variable is added,
   and renaming the header on the AWS side needs no core change.
 
-- **No credential reaches a command line in any workflow (#220).**
-  `370-registry-cleanup.yml` put Docker Hub credentials in `argv` five times: the
+- **Every credential in a workflow `run:` body is off the command line (#220).**
+  `370-registry-cleanup.yml` put Docker Hub credentials in `argv` four times: the
   long-lived personal access token inside an inline `curl -d "{…}"` auth body, and the
-  short-lived Hub JWT in four `-H "Authorization: Bearer ${TOKEN}"` arguments (the paged
-  tag listing, the image-tag DELETE and the orphan-referrer DELETE). The audit found a
-  sixth in `200-build-images.yml`: the GitHub App installation token in the
-  `repository_dispatch` call. All six now reach curl through stdin — `-d @-` for the body
+  short-lived Hub JWT in three `-H "Authorization: Bearer ${TOKEN}"` arguments (the paged
+  tag listing, the image-tag DELETE and the orphan-referrer DELETE). Issue #220 says five
+  and four; the real counts, from `grep -c 'H "Authorization'` on the pre-change file, are
+  four and three, and the issue's count was inherited without checking. The audit found a
+  fifth site in `200-build-images.yml`: the GitHub App installation token in the
+  `repository_dispatch` call. All five now reach curl through stdin — `-d @-` for the body
   and `-H @-` for the header ("This option can take an argument in @filename style, which
   then adds a header for each line in the input file. Using @- makes curl read the header
   file from stdin. (Added in 7.55.0)",
@@ -62,12 +64,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   snapshot, a process-auditing agent or a diagnostic collector captures. It is **not** a
   defence against a hostile step in the same job, which runs as the same uid and can read
   the environment too. New `tests/unit/test_no_secrets_on_command_lines.py` parses every
-  `run:` body in every workflow (not just `370`) and rejects a `${{ secrets.* }}`
-  interpolation, an inline `Authorization` header, a credential-shaped value after a
-  credential flag, and a credential-shaped variable inside an inline request body, while
-  accepting the `@-`, `@file` and `--password-stdin` indirections. The same shape as the
-  Azure appliance's `scripts/ci/test_no_secrets_on_command_lines.py` (Azure PR #89),
-  adapted to this repository's `tests/unit` convention.
+  `run:` body in every workflow and composite action (not just `370`) and rejects five
+  shapes: a `${{ secrets.* }}` interpolation, an inline `Authorization` header, a
+  credential-shaped value after a credential flag, a credential-shaped variable inside an
+  inline request body, and a credential in a URL's userinfo. It understands the separated,
+  attached (`-H"…"`) and `=` spellings of an option, skips `\` continuations, and taints a
+  shell variable assigned a credential so `AUTH="Authorization: Bearer $TOKEN"; curl -H
+  "$AUTH"` is caught; `-u` and `-p` count only on commands where they mean a credential,
+  so `mkdir -p "$SECRETS_DIR"` does not cry wolf. **What it enforces, stated exactly:** no
+  workflow `run:` body passes a credential through one of those five shapes. It is a
+  static scanner, not a proof — taint does not cross a `$(…)` or a called script, and a
+  logging form nobody has written yet is not covered. The same shape as the Azure
+  appliance's `scripts/ci/test_no_secrets_on_command_lines.py` (Azure PR #89), adapted to
+  this repository's `tests/unit` convention, and hardened against eight bypasses an
+  independent review found in the first version. A behavioural test executes the
+  `while read … done < <(…)` loop shape against a stand-in that really drains stdin, with
+  a negative control, because that is the regression the stdin change could introduce and
+  the existing fake-curl harness cannot see it.
 
 - **`CNA_APPLIANCE_CLOUD` is documented and pinned as a security-relevant input (#223,
   from AZURE ARCH-17 / Azure appliance #60 action 3).** The variable selects which request

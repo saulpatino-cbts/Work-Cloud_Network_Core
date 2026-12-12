@@ -65,11 +65,20 @@ export const TRUNCATION_MARKER = "…[truncated]";
  * absent from this set is dropped, which is what covers an operator-renamed
  * or not-yet-invented edge secret header.
  *
- * Every entry here is a header whose value is either chosen by this
- * application, derived from the URL, or already present in the access log the
- * edge itself keeps. Adding an entry is a security decision: it must not be
- * able to carry a credential, and it must not be settable by a viewer to
- * something that would be read back as trustworthy.
+ * Several entries are viewer-supplied free text (`user-agent`, `accept*`);
+ * that is accepted because each already appears in the edge's own access log
+ * and none can carry a credential. Adding an entry is a security decision: it
+ * must not be able to carry a credential, and it must not be settable by a
+ * viewer to something this application reads back as trustworthy — no entry
+ * here is in `TRUSTED_EDGE_BY_CLOUD`, and none may ever be.
+ *
+ * `user-agent` and `accept-language` together are fingerprinting-grade and
+ * mildly personal; they are logged only on an error path, bounded in length.
+ *
+ * OPERATOR CONSTRAINT, because default-deny cannot cover this one case: the
+ * AWS appliance's origin-verify header name is settable, and naming it after
+ * an entry on THIS list would get the secret logged in full. The appliance's
+ * variable description must say so; nothing in the core can detect it.
  */
 export const LOGGABLE_REQUEST_HEADERS: ReadonlySet<string> = new Set([
   "accept",
@@ -142,10 +151,18 @@ function entriesOf(source: RequestHeaderSource): [string, string][] {
     .map(([name, value]) => [name, Array.isArray(value) ? value.join(", ") : (value as string)]);
 }
 
+/**
+ * Length-bounds a value and strips control characters. The stripping matters
+ * independently of the caller: today the one caller wraps the result in
+ * `JSON.stringify`, which escapes newlines, but a second caller passing
+ * `summary.logged` straight to `console.error` would otherwise let a viewer
+ * forge log lines with a `\n` in a `user-agent`.
+ */
 function bound(value: string): string {
-  return value.length <= MAX_LOGGED_HEADER_VALUE_LENGTH
-    ? value
-    : value.slice(0, MAX_LOGGED_HEADER_VALUE_LENGTH) + TRUNCATION_MARKER;
+  const safe = value.replace(/[\u0000-\u001f\u007f]/g, " ");
+  return safe.length <= MAX_LOGGED_HEADER_VALUE_LENGTH
+    ? safe
+    : safe.slice(0, MAX_LOGGED_HEADER_VALUE_LENGTH) + TRUNCATION_MARKER;
 }
 
 /**

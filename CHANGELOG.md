@@ -10,6 +10,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **`370-registry-cleanup` now prunes a cosign signature or attestation together with its
+  subject image, and only with it (T-718).** On a registry without the OCI 1.1 Referrers API,
+  cosign stores each signature and attestation as its own *tag*, derived from the subject's
+  digest: `sha256:<hex>` gains `sha256-<hex>.sig` and `sha256-<hex>.att` (verified 2026-12-12
+  against the cosign signature specification,
+  <https://github.com/sigstore/cosign/blob/main/specs/SIGNATURE_SPEC.md>, and the worked
+  `.att` example on <https://docs.sigstore.dev/cosign/verifying/attestation/>). Nothing that
+  lists the repository can tell them from image tags, so every image `370` deleted left two
+  behind, permanently.
+  A second pass at the end of the prune step now reclaims them. The interesting part is what
+  it refuses to do: a keyless signature cannot be regenerated without re-running the build,
+  and deleting a live image's signature would break every appliance's pre-deploy verification
+  (contract item 5). So a derived tag is deleted only when no remaining non-derived tag
+  carries its subject digest, `.deployment-catalog/latest-build.json`'s `digests{}` does not
+  name it, it is older than `ORPHAN_GRACE_HOURS` (24), and two independent listings of the
+  repository agree on all of that. `200-build-images` pushes a digest, signs it and only then
+  tags it, so "a signature whose subject carries no tag" is the normal state of a publish in
+  flight; the grace window is what makes that race fail closed. A listing that resolves no
+  live digest at all aborts the pass instead of treating every signature as orphaned, and an
+  unparseable timestamp keeps the tag. The retention loop above is unchanged — its component
+  patterns cannot match a derived tag, and a test now pins that.
+  `tests/unit/test_registry_cleanup_orphans.py` pins it structurally (the pass runs after the
+  deletions, the suffix pattern is the documented one and is anchored, the grace window and
+  the two-listing agreement exist, the catalog's digests are treated as live, and the
+  component patterns still cannot match a `.sig`) and behaviourally (the shell is extracted
+  and run under a real `bash` against a fake Docker Hub and the real `jq`, proving it deletes
+  genuine orphans and refuses in each of the five protected cases). The behavioural half
+  skips without `jq` and is a hard failure under CI. Verified on Linux in a container: 16
+  tests, all pass, none skipped; four mutations of the guards were each caught.
+  **No registry was contacted and nothing was deleted.** The first scheduled or dispatched
+  run of `370` is what exercises this against Docker Hub; run it with `dry_run: true` first.
 - **`200-build-images` now verifies that every tag it applied resolves to the digest that
   was signed (T-722).** `docker buildx imagetools create` exiting 0 says the registry
   accepted the call; it does not say the tag now points where it was asked to. A concurrent

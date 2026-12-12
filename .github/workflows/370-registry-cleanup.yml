@@ -13,6 +13,10 @@ name: "370 · Docker Hub Registry Cleanup"
 # the *-latest tag (never touched) and whatever SHA is currently recorded in
 # .deployment-catalog/latest-build.json (rollback safety net). Everything
 # else older than that is deleted.
+#
+# A second pass then removes the cosign signatures and attestations whose
+# subject image no longer exists (T-718). They are ordinary tags to every API
+# that lists this repository, so nothing else would ever reclaim them.
 
 on:
   workflow_dispatch:
@@ -37,6 +41,11 @@ concurrency:
 env:
   DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE }}
   KEEP_COUNT: 10
+  # A cosign signature or attestation younger than this is never pruned, however
+  # orphaned it looks. 200-build-images pushes a digest, signs it and only then
+  # tags it, so "signature whose subject carries no tag" is the normal state of
+  # a publish in flight; the window is what makes that race fail closed.
+  ORPHAN_GRACE_HOURS: 24
 
 jobs:
   cleanup:
@@ -80,6 +89,38 @@ jobs:
 
           REPO="cna"
           KEEP="${KEEP_COUNT}"
+
+          # Every tag in the repository, newest first, as
+          # [{name, last_updated, digest}, ...] written to $1. Reads $TOKEN,
+          # which is set further down; nothing calls this before then. Any
+          # unexpected response aborts the job rather than returning a short
+          # list — a truncated listing would make live images look orphaned.
+          fetch_all_tags() {
+            local out="$1" url page page_status page_body tmp_page tmp_merged
+            tmp_page=$(mktemp)
+            tmp_merged=$(mktemp)
+            echo "[]" > "$out"
+            url="https://hub.docker.com/v2/repositories/${DOCKERHUB_NAMESPACE}/${REPO}/tags/?page_size=100&ordering=-last_updated"
+            while [ -n "$url" ] && [ "$url" != "null" ]; do
+              page=$(curl -s -w "\n%{http_code}" -H "Authorization: Bearer ${TOKEN}" "$url")
+              page_status=$(tail -n1 <<<"$page")
+              page_body=$(sed '$d' <<<"$page")
+
+              if [ "$page_status" != "200" ] || [ "$(jq 'has("results")' <<<"$page_body" 2>/dev/null)" != "true" ]; then
+                echo "::error::Unexpected response listing tags (HTTP $page_status)."
+                echo "URL: $url"
+                echo "Response body: $page_body"
+                exit 1
+              fi
+
+              jq -c '[.results[] | {name: .name, last_updated: .last_updated, digest: (.digest // "")}]' \
+                <<<"$page_body" > "$tmp_page"
+              jq -s '.[0] + .[1]' "$out" "$tmp_page" > "$tmp_merged"
+              mv "$tmp_merged" "$out"
+              url=$(jq -r '.next // empty' <<<"$page_body")
+            done
+            rm -f "$tmp_page"
+          }
 
           # Tags that must never be deleted regardless of age.
           PROTECTED_RAW="latest api-latest worker-latest web-latest migrator-latest"
@@ -133,11 +174,12 @@ jobs:
 
           # Component name -> SHA-tag regex (matches the sha_prefix values in
           # 200-build-images.yml). cosign (T-703) stores each image's signature
-          # and attestation as OCI referrers of its digest — on a registry
-          # without the Referrers API, under a `sha256-<digest>` index tag.
-          # Neither form matches these patterns, so nothing here can delete a
-          # signature; the referrers orphaned when an image's last tag goes are
-          # TODO.md T-718.
+          # and attestation as derived tags of its digest, which match none of
+          # these patterns, so this loop can never delete one. They are pruned
+          # by the separate pass at the end of this step (board issue
+          # https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/172,
+          # the former TODO.md T-718), which deletes a signature only together
+          # with its subject.
           declare -A COMPONENT_PATTERNS=(
             ["cli"]="^sha-[0-9a-f]+$"
             ["api"]="^api-sha-[0-9a-f]+$"
@@ -148,25 +190,7 @@ jobs:
 
           # Fetch the full tag list once (paginated), newest first.
           ALL_TAGS_JSON=$(mktemp)
-          echo "[]" > "$ALL_TAGS_JSON"
-          URL="https://hub.docker.com/v2/repositories/${DOCKERHUB_NAMESPACE}/${REPO}/tags/?page_size=100&ordering=-last_updated"
-          while [ -n "$URL" ] && [ "$URL" != "null" ]; do
-            PAGE_RESPONSE=$(curl -s -w "\n%{http_code}" -H "Authorization: Bearer ${TOKEN}" "$URL")
-            PAGE_STATUS=$(tail -n1 <<<"$PAGE_RESPONSE")
-            PAGE=$(sed '$d' <<<"$PAGE_RESPONSE")
-
-            if [ "$PAGE_STATUS" != "200" ] || [ "$(jq 'has("results")' <<<"$PAGE" 2>/dev/null)" != "true" ]; then
-              echo "::error::Unexpected response listing tags (HTTP $PAGE_STATUS)."
-              echo "URL: $URL"
-              echo "Response body: $PAGE"
-              exit 1
-            fi
-
-            jq -c '[.results[] | {name: .name, last_updated: .last_updated}]' <<<"$PAGE" > /tmp/page.json
-            jq -s '.[0] + .[1]' "$ALL_TAGS_JSON" /tmp/page.json > /tmp/merged.json
-            mv /tmp/merged.json "$ALL_TAGS_JSON"
-            URL=$(jq -r '.next // empty' <<<"$PAGE")
-          done
+          fetch_all_tags "$ALL_TAGS_JSON"
 
           TOTAL=$(jq 'length' "$ALL_TAGS_JSON")
           echo "Fetched $TOTAL total tags from Docker Hub."
@@ -207,5 +231,102 @@ jobs:
             done
           done
 
+          # ── Orphaned cosign signatures and attestations (T-718) ──────────────
+          # On a registry without the OCI 1.1 Referrers API, cosign stores each
+          # signature and attestation as its own TAG, derived from the SUBJECT
+          # image's digest: the digest's ':' becomes '-' and a suffix is added,
+          # so sha256:<hex> gains sha256-<hex>.sig and sha256-<hex>.att.
+          # Verified 2026-12-12 against the cosign signature specification,
+          # https://github.com/sigstore/cosign/blob/main/specs/SIGNATURE_SPEC.md
+          # ("Replace the `:` character with a `-`", "Append the `.sig` suffix"),
+          # and the worked `.att` example on
+          # https://docs.sigstore.dev/cosign/verifying/attestation/ .
+          # `.sbom` is matched too (cosign's SBOM suffix); 200-build-images does
+          # not attach one today, so matching it only means never mistaking one
+          # for an image tag.
+          #
+          # A derived tag is deleted only when ALL of these hold:
+          #   * no remaining non-derived tag carries its subject digest,
+          #   * .deployment-catalog/latest-build.json's digests{} does not name it,
+          #   * it is older than ORPHAN_GRACE_HOURS, and
+          #   * two independent listings of the repository agree on all of that.
+          # Anything unparseable, unreadable or merely uncertain keeps the
+          # signature. Deleting a live image's signature would break every
+          # appliance's pre-deploy verification, so this pass fails closed.
+          DERIVED_TAG_RE='^sha256-[0-9a-f]{64}\.(sig|att|sbom)$'
+          GRACE_SECONDS=$(( ORPHAN_GRACE_HOURS * 3600 ))
+          NOW_EPOCH=$(date -u +%s)
+
+          # Orphan candidates from one listing, one tag name per line.
+          orphan_candidates() {
+            local snapshot="$1" live subject tag updated tag_epoch age
+            live=$(mktemp)
+            # Digests still carried by a real (non-derived) image tag ...
+            jq -r --arg re "$DERIVED_TAG_RE" \
+              '[.[] | select((.name | test($re)) | not) | .digest | select(. != null and . != "")] | unique | .[]' \
+              "$snapshot" > "$live"
+            # ... plus every digest the deployment catalog names, which the
+            # appliances pull directly and which may outlive its own tag.
+            if [ -f .deployment-catalog/latest-build.json ]; then
+              jq -r '.digests // {} | to_entries[] | .value | split("@")[-1] | select(. != "")' \
+                .deployment-catalog/latest-build.json >> "$live"
+            fi
+            if [ ! -s "$live" ]; then
+              echo "::error::No live image digests resolved from the tag listing; refusing to prune any signature." >&2
+              return 1
+            fi
+
+            while IFS=$'\t' read -r tag updated; do
+              [ -n "$tag" ] || continue
+              subject="${tag#sha256-}"
+              subject="sha256:${subject%.*}"
+              if ! tag_epoch=$(date -u -d "$updated" +%s 2>/dev/null) || [ -z "$tag_epoch" ]; then
+                echo "  keeping $tag: last_updated '$updated' could not be parsed" >&2
+                continue
+              fi
+              age=$(( NOW_EPOCH - tag_epoch ))
+              if [ "$age" -lt "$GRACE_SECONDS" ]; then
+                echo "  keeping $tag: younger than ${ORPHAN_GRACE_HOURS}h" >&2
+                continue
+              fi
+              if grep -qxF "$subject" "$live"; then
+                continue
+              fi
+              echo "$tag"
+            done < <(jq -r --arg re "$DERIVED_TAG_RE" \
+              '.[] | select(.name | test($re)) | "\(.name)\t\(.last_updated)"' "$snapshot")
+            rm -f "$live"
+          }
+
+          echo ""
+          echo "--- orphaned cosign signatures and attestations ---"
+
+          # Two independent listings, taken after the deletions above. Only tags
+          # both agree are orphaned are touched, so a publish landing between
+          # them keeps its signature.
+          SNAPSHOT_A=$(mktemp)
+          SNAPSHOT_B=$(mktemp)
+          CANDIDATES_A=$(mktemp)
+          CANDIDATES_B=$(mktemp)
+          fetch_all_tags "$SNAPSHOT_A"
+          orphan_candidates "$SNAPSHOT_A" | sort -u > "$CANDIDATES_A"
+          fetch_all_tags "$SNAPSHOT_B"
+          orphan_candidates "$SNAPSHOT_B" | sort -u > "$CANDIDATES_B"
+
+          ORPHANS_DELETED=0
+          while read -r tag; do
+            [ -n "$tag" ] || continue
+            if [ "$DRY_RUN" = "true" ]; then
+              echo "would delete orphaned referrer: $tag"
+            else
+              echo "deleting orphaned referrer: $tag"
+              curl -s -o /dev/null -w "  -> HTTP %{http_code}\n" -X DELETE \
+                -H "Authorization: Bearer ${TOKEN}" \
+                "https://hub.docker.com/v2/repositories/${DOCKERHUB_NAMESPACE}/${REPO}/tags/${tag}/"
+            fi
+            ORPHANS_DELETED=$((ORPHANS_DELETED + 1))
+          done < <(comm -12 "$CANDIDATES_A" "$CANDIDATES_B")
+
           echo ""
           echo "Summary: kept $KEPT, $([ "$DRY_RUN" = "true" ] && echo "would delete" || echo "deleted") $DELETED (retention: last $KEEP per component + *-latest + currently-deployed)."
+          echo "Orphaned cosign referrers: $([ "$DRY_RUN" = "true" ] && echo "would delete" || echo "deleted") $ORPHANS_DELETED."

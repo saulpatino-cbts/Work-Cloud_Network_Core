@@ -72,21 +72,98 @@ repos:
         args: [--branch, main]
         name: no direct commit to main
 
+  # --- Repository guardrails (board CORE T-406) ---
+  # The three `scripts/validate_*.py` guards run in CI's `repository-guardrails`
+  # job (300-test-codebase.yml). They run here too so a violation is caught at
+  # commit time instead of after a push. Each is a self-contained script that
+  # resolves its own targets from `__file__`; all three together measured about
+  # half a second on this tree (0.525 s wall, before pre-commit's own overhead).
+  #
+  # `repo: local` / `language: system` for the same reason as the `ty` hook
+  # below: these are this repository's own scripts and they are meant to run
+  # against the *project* interpreter, the one the contributor already has for
+  # pytest and ruff, so that `validate_module_deps.py` reads the same PyYAML the
+  # rest of the repository is locked to. `language: python` with
+  # `additional_dependencies: [pyyaml]` would also work and would be hermetic,
+  # but it would put a second, unlocked PyYAML constraint in this file.
+  # Prerequisite, stated because it is not free: `python` must be on PATH and
+  # must be that project environment — run pre-commit with the venv activated.
+  # A bare `python` does not exist on a minimal Debian or Ubuntu clone without
+  # `python-is-python3`. CI is unaffected: it invokes the scripts directly.
+  #
+  # `always_run` with `pass_filenames: false`: each guard validates the whole
+  # tree (the documentation model reads `git ls-files`), so a `files:` filter
+  # would make it miss exactly the deletions and renames it exists to catch.
+  - repo: local
+    hooks:
+      - id: validate-documentation-model
+        name: documentation model guard
+        entry: python scripts/validate_documentation_model.py
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: validate-module-deps
+        name: module dependency guard
+        entry: python scripts/validate_module_deps.py
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: validate-shape-catalog
+        name: shape catalog guard
+        entry: python scripts/validate_shape_catalog.py
+        language: system
+        pass_filenames: false
+        always_run: true
+
   # --- Type checking (TODO.md T-402) ---
   # `repo: local` / `language: system` so this runs the exact `ty` version
   # pinned in pyproject.toml's `dev` group — no second place to bump, and no
   # third-party rev to pin.
   #
-  # NOT gating yet: `ty check` reports 2 diagnostics, down from 96. T-402 is
-  # explicit that ignore lists must not be widened to force a green first run,
-  # so the backlog was tracked in TODO.md T-410 and fixed instead — no
-  # suppressions were used to get here.
+  # NOT gating. T-402 is explicit that ignore lists must not be widened to
+  # force a green first run, and nothing here is suppressed to get the count
+  # down: the run that was 96 diagnostics was fixed, not silenced.
   #
-  # The last 2 are both `AIProjectClient.agents` in foundry_agent_client.py.
-  # That attribute exists and works (verified at runtime); the azure-ai-projects
-  # 1.x stub annotates it `-> AgentsClient  # type: ignore[name-defined]`
-  # because the companion class is imported lazily, so the checker cannot
-  # resolve it. See TODO.md T-413. Run the hook with:
+  # Re-verified 2026-12-12 (board CORE T-410) against the locked environment —
+  # `uv sync --locked --all-extras --all-groups`, ty 0.0.107 — not against a
+  # drifted developer venv. `ty check cna/` exits 1 with **10** diagnostics, not
+  # the 2 this comment previously claimed, and none of the 10 is the
+  # lazy-import stub artifact it described. They are:
+  #
+  #   4  missing-attribute, foundry_agent_client.py:134,136,137,159 —
+  #      `AgentsOperations` has no `.threads` / `.messages` / `.runs`. The lock
+  #      installs azure-ai-projects 2.11.0, matching the declared
+  #      `>=2.11.0,<3`; on 2.x `AIProjectClient.agents` is `AgentsOperations`,
+  #      which does not carry that operation surface. The comment above that
+  #      dependency in pyproject.toml still opens "Pinned to 1.x deliberately"
+  #      and says those calls raise AttributeError against 2.x, while the
+  #      constraint below it is the 2.x range — so this is not checker noise,
+  #      it is a shipped code path contradicted by its own declared bound, and
+  #      `azure-ai-agents>=1.1.0,<2` beside it is dead weight. Tracked
+  #      separately; not touched here.
+  #   3  azure_discovery.py:370, 1864, 2274 — `ManagementGroupsAPI`,
+  #      `MonitorManagementClient.diagnostic_settings` and the
+  #      `QueryComparisonExpression` signature. The `enrichment` extra's
+  #      comment names these three exact renames/removals as 2.x / 7.x / 5.x
+  #      changes, and the bounds install those majors. Note that
+  #      azure-mgmt-monitor is in the `api` extra too, so the
+  #      `diagnostic_settings` one is in the shipped cna-api image, not only on
+  #      an optional path.
+  #   2  invalid-argument-type, chat_agent.py:847,871 — `list[dict]` turn lists
+  #      passed where the anthropic and openai SDKs want their TypedDict
+  #      message params. Fixable in this repository, but it is a typing change
+  #      to the chat plumbing, not part of this chore.
+  #   1  invalid-argument-type, throttle.py:239 — `float(value)` on
+  #      `Unknown | None`. The line carries a mypy-style
+  #      `# type: ignore[arg-type]`, which ty does not read (it reads
+  #      `# ty: ignore[...]`). Porting it would arguably be parity with a
+  #      suppression that already exists rather than a widened ignore list, but
+  #      it would still be silencing rather than fixing, so it was left alone.
+  #
+  # Recorded as accepted per T-410's own instruction. The condition that clears
+  # it: the SDK surfaces the code calls (azure-ai-projects, and the three
+  # azure-mgmt-* packages) are reconciled with the declared majors.
+  # Run the hook with:
   #
   #     pre-commit run ty --hook-stage manual --all-files
   #

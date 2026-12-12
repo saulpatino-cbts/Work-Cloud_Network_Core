@@ -265,15 +265,19 @@ jobs:
             jq -r --arg re "$DERIVED_TAG_RE" \
               '[.[] | select((.name | test($re)) | not) | .digest | select(. != null and . != "")] | unique | .[]' \
               "$snapshot" > "$live"
+            # The listing must stand on its own before the catalog is allowed to
+            # add to it: a listing that resolved no image at all is a broken
+            # listing, and the handful of digests the catalog names would hide
+            # that while leaving every other subject looking orphaned.
+            if [ ! -s "$live" ]; then
+              echo "::error::No live image digests resolved from the tag listing; refusing to prune any signature." >&2
+              return 1
+            fi
             # ... plus every digest the deployment catalog names, which the
             # appliances pull directly and which may outlive its own tag.
             if [ -f .deployment-catalog/latest-build.json ]; then
               jq -r '.digests // {} | to_entries[] | .value | split("@")[-1] | select(. != "")' \
                 .deployment-catalog/latest-build.json >> "$live"
-            fi
-            if [ ! -s "$live" ]; then
-              echo "::error::No live image digests resolved from the tag listing; refusing to prune any signature." >&2
-              return 1
             fi
             # An image tag whose digest the listing did not carry is a hole in
             # that set: its subject would look orphaned when it is not.

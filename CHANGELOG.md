@@ -28,17 +28,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   repository agree on all of that. `200-build-images` pushes a digest, signs it and only then
   tags it, so "a signature whose subject carries no tag" is the normal state of a publish in
   flight; the grace window is what makes that race fail closed. A listing that resolves no
-  live digest at all aborts the pass instead of treating every signature as orphaned, and an
-  unparseable timestamp keeps the tag. The retention loop above is unchanged — its component
+  live digest at all aborts the pass instead of treating every signature as orphaned (the
+  listing has to stand on its own before the catalog is allowed to add to it), an image tag
+  the listing returned without a digest aborts it too, and an unparseable timestamp keeps
+  the tag. The retention loop above is unchanged — its component
   patterns cannot match a derived tag, and a test now pins that.
   `tests/unit/test_registry_cleanup_orphans.py` pins it structurally (the pass runs after the
   deletions, the suffix pattern is the documented one and is anchored, the grace window and
   the two-listing agreement exist, the catalog's digests are treated as live, and the
   component patterns still cannot match a `.sig`) and behaviourally (the shell is extracted
   and run under a real `bash` against a fake Docker Hub and the real `jq`, proving it deletes
-  genuine orphans and refuses in each of the five protected cases). The behavioural half
-  skips without `jq` and is a hard failure under CI. Verified on Linux in a container: 16
-  tests, all pass, none skipped; four mutations of the guards were each caught.
+  genuine orphans and refuses in each protected case). The behavioural half
+  skips without `jq` and is a hard failure under CI. Verified on Linux in CI and in a
+  container: 19 tests, all pass, none skipped; six mutations of the guards were each
+  caught.
   **No registry was contacted and nothing was deleted.** The first scheduled or dispatched
   run of `370` is what exercises this against Docker Hub; run it with `dry_run: true` first.
 - **`200-build-images` now verifies that every tag it applied resolves to the digest that

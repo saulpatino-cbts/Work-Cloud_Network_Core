@@ -402,6 +402,20 @@ class TestTheOrphanPassActuallyRefuses:
         assert deleted == []
         assert "refusing to prune any signature" in result.stdout + result.stderr
 
+    def test_the_catalog_cannot_rescue_a_listing_that_resolved_no_image(self, tmp_path):
+        # The catalog names a handful of digests. If it were allowed to populate
+        # the live set, a listing that resolved no image at all would look
+        # healthy and every subject outside the catalog would look orphaned.
+        snapshot = [_tag(derived(SUBJECT_HEX, "sig"), "sha256:" + "11" * 32, OLD)]
+        catalog = {"digests": {"web": f"docker.io/ns/cna@sha256:{LIVE_HEX}"}}
+        result, deleted = run_orphan_pass(tmp_path, [snapshot, snapshot], catalog=catalog)
+        assert result.returncode != 0, (
+            "a broken listing was pruned through because the catalog made the live "
+            "set nonempty:\n" + result.stdout + result.stderr
+        )
+        assert deleted == []
+        assert "refusing to prune any signature" in result.stdout + result.stderr
+
     def test_an_image_tag_the_listing_gave_no_digest_for_aborts_the_pass(self, tmp_path):
         snapshot = [
             live_image_tag(),

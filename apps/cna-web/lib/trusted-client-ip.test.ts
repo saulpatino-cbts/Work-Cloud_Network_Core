@@ -503,3 +503,106 @@ describe("the limit actually trips", () => {
     expect((await attempt(headers, "azure", action)).allowed).toBe(true);
   });
 });
+
+/**
+ * CORE #223 action 3. The clauses above each pin one link in the chain. This
+ * table pins the WHOLE chain in one place — the raw `CNA_APPLIANCE_CLOUD`
+ * string an appliance's Terraform injects, through the header that string
+ * makes authoritative, to the rate-limit bucket a caller lands in — so that
+ * editing the table in `trusted-client-ip.ts` is a deliberate change with a
+ * failing test attached, not a quiet one.
+ *
+ * Read a row as: "if the appliance sets CNA_APPLIANCE_CLOUD to this, then this
+ * header and no other decides the bucket, and a request the edge would
+ * produce is budgeted like this".
+ */
+describe("CNA_APPLIANCE_CLOUD is a security-relevant input (CORE #223)", () => {
+  const ADDRESS = "198.51.100.10";
+  const EDGE_IP = "203.0.113.5";
+
+  interface Vector {
+    readonly env: string | undefined;
+    readonly trustedHeader: string | null;
+    /** Headers of a well-formed request that cloud's edge would produce. */
+    readonly wellFormed: Array<[string, string]>;
+    readonly expectedKey: string;
+    readonly expectedPolicy: typeof TRUSTED_RATE_LIMIT;
+  }
+
+  const UNUSABLE_VALUES = ["gcp", "", "  ", "azure-gov", "oci", undefined] as const;
+
+  const VECTORS: ReadonlyArray<Vector> = [
+    {
+      env: "azure",
+      trustedHeader: "x-azure-socketip",
+      wellFormed: [["x-azure-socketip", ADDRESS]],
+      expectedKey: ADDRESS,
+      expectedPolicy: TRUSTED_RATE_LIMIT,
+    },
+    {
+      // Upper case on purpose: the parser lower-cases and trims.
+      env: "AWS",
+      trustedHeader: "x-forwarded-for",
+      wellFormed: [["x-forwarded-for", `${ADDRESS}, ${EDGE_IP}`]],
+      expectedKey: ADDRESS,
+      expectedPolicy: TRUSTED_RATE_LIMIT,
+    },
+    // Everything below is a value an appliance must never inject. Each one
+    // fails closed onto the shared emergency bucket rather than trusting the
+    // other cloud's header — the behaviour `.env.example` records as the
+    // deliberate alternative to making an unrecognised value fatal at startup.
+    ...UNUSABLE_VALUES.map((env) => ({
+      env,
+      trustedHeader: null,
+      wellFormed: [
+        ["x-azure-socketip", ADDRESS],
+        ["x-forwarded-for", `${ADDRESS}, ${EDGE_IP}`],
+      ] as Array<[string, string]>,
+      expectedKey: EDGE_ABSENT_RATE_LIMIT_KEY,
+      expectedPolicy: EDGE_ABSENT_RATE_LIMIT,
+    })),
+  ];
+
+  it.each(VECTORS.map((vector) => [JSON.stringify(vector.env), vector] as const))(
+    "CNA_APPLIANCE_CLOUD=%s selects its documented header and bucket",
+    (_label, vector) => {
+      const cloud = parseTrustedEdgeCloud(vector.env);
+      expect(cloud === null ? null : TRUSTED_EDGE_BY_CLOUD[cloud].header).toBe(
+        vector.trustedHeader
+      );
+
+      const plan = rateLimitPlanFor(resolveTrustedClientIp(headersOf(vector.wellFormed), cloud));
+      expect(plan.key).toBe(vector.expectedKey);
+      expect(plan.policy).toBe(vector.expectedPolicy);
+      expect(plan.trusted).toBe(vector.trustedHeader !== null);
+    }
+  );
+
+  it("never reads the other cloud's header, whatever the request carries", () => {
+    // The cost of a wrong value is a shared bucket, never a bypass: an Azure
+    // appliance mis-set to `aws` must not start believing X-Forwarded-For,
+    // which on Azure is viewer-controlled end to end.
+    const azureShaped = headersOf([["x-azure-socketip", ADDRESS]]);
+    const asAws = rateLimitPlanFor(
+      resolveTrustedClientIp(azureShaped, parseTrustedEdgeCloud("aws"))
+    );
+    expect(asAws.trusted).toBe(false);
+    expect(asAws.key).toBe(EDGE_ABSENT_RATE_LIMIT_KEY);
+
+    const awsShaped = headersOf([["x-forwarded-for", `${ADDRESS}, ${EDGE_IP}`]]);
+    const asAzure = rateLimitPlanFor(
+      resolveTrustedClientIp(awsShaped, parseTrustedEdgeCloud("azure"))
+    );
+    expect(asAzure.trusted).toBe(false);
+    expect(asAzure.key).toBe(EDGE_ABSENT_RATE_LIMIT_KEY);
+  });
+
+  it("covers every cloud the table knows, so a new row cannot be added untested", () => {
+    const covered = new Set(
+      VECTORS.map((vector) => parseTrustedEdgeCloud(vector.env)).filter(
+        (cloud): cloud is "azure" | "aws" => cloud !== null
+      )
+    );
+    expect([...covered].sort()).toEqual(Object.keys(TRUSTED_EDGE_BY_CLOUD).sort());
+  });
+});

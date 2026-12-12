@@ -95,6 +95,17 @@ jobs:
           # which is set further down; nothing calls this before then. Any
           # unexpected response aborts the job rather than returning a short
           # list — a truncated listing would make live images look orphaned.
+          # CORE #220 — the Bearer JWT reaches curl through `-H @-`, never
+          # through `argv`. curl's own documentation for the option: "This
+          # option can take an argument in @filename style, which then adds a
+          # header for each line in the input file. Using @- makes curl read
+          # the header file from stdin. (Added in 7.55.0)"
+          # (https://raw.githubusercontent.com/curl/curl/master/docs/cmdline-opts/header.md,
+          # read 2026-12-12; ubuntu-latest ships curl 8.x, well past 7.55.0.)
+          # The here-string gives each curl its own stdin, so a call inside a
+          # `while read` loop fed by a process substitution cannot eat the
+          # loop's input. `tests/unit/test_no_secrets_on_command_lines.py`
+          # fails the build if any of this drifts back onto a command line.
           fetch_all_tags() {
             local out="$1" url page page_status page_body tmp_page tmp_merged
             tmp_page=$(mktemp)
@@ -102,7 +113,7 @@ jobs:
             echo "[]" > "$out"
             url="https://hub.docker.com/v2/repositories/${DOCKERHUB_NAMESPACE}/${REPO}/tags/?page_size=100&ordering=-last_updated"
             while [ -n "$url" ] && [ "$url" != "null" ]; do
-              page=$(curl -s -w "\n%{http_code}" -H "Authorization: Bearer ${TOKEN}" "$url")
+              page=$(curl -s -w "\n%{http_code}" -H @- "$url" <<<"Authorization: Bearer ${TOKEN}")
               page_status=$(tail -n1 <<<"$page")
               page_body=$(sed '$d' <<<"$page")
 
@@ -159,9 +170,29 @@ jobs:
           # DOCKERHUB_NAMESPACE is still used below to address the org's
           # repositories — a personal account's token can manage tags on any
           # repo it has admin/write access to, regardless of namespace.
-          AUTH_RESPONSE=$(curl -s -w "\n%{http_code}" -H "Content-Type: application/json" -X POST \
-            -d "{\"identifier\": \"${DOCKERHUB_PERSONAL_USERNAME}\", \"secret\": \"${DOCKERHUB_PERSONAL_TOKEN}\"}" \
-            https://hub.docker.com/v2/auth/token)
+          #
+          # CORE #220: the PAT is the real, long-lived credential here, and it
+          # used to sit in an inline `-d "{…}"` argument — in `argv`, which
+          # `/proc/<pid>/cmdline` exposes to every uid on the host for the life
+          # of the process, and which is what a `ps` snapshot, a process-
+          # auditing agent or a diagnostic collector records. Log masking does
+          # not help: the exposure is the process table, not the log. This does
+          # NOT defend against a hostile step running as the same uid — that
+          # one can read the environment too — it removes the cross-uid and
+          # snapshot exposure that argv has and the alternatives do not.
+          #
+          # The body is built by `jq -n` reading `env.*`, so neither value is a
+          # jq argument either (`--arg secret "$TOKEN"` would have put it
+          # straight back into argv), and jq does the JSON escaping, so a PAT
+          # containing `"` or `\` no longer has to be assumed benign. curl
+          # reads the body from stdin: "If you start the data with the letter
+          # @, the rest should be a filename to read the data from, or - if you
+          # want curl to read the data from stdin."
+          # (https://curl.se/docs/manpage.html, `-d, --data`, read 2026-12-12.)
+          # `set -o pipefail` above means a jq failure fails the step.
+          AUTH_RESPONSE=$(jq -nc '{identifier: env.DOCKERHUB_PERSONAL_USERNAME, secret: env.DOCKERHUB_PERSONAL_TOKEN}' \
+            | curl -s -w "\n%{http_code}" -H "Content-Type: application/json" -X POST \
+                -d @- https://hub.docker.com/v2/auth/token)
           AUTH_STATUS=$(tail -n1 <<<"$AUTH_RESPONSE")
           AUTH_BODY=$(sed '$d' <<<"$AUTH_RESPONSE")
           TOKEN=$(jq -r '.access_token // empty' <<<"$AUTH_BODY")
@@ -224,8 +255,9 @@ jobs:
               else
                 echo "deleting: $tag"
                 curl -s -o /dev/null -w "  -> HTTP %{http_code}\n" -X DELETE \
-                  -H "Authorization: Bearer ${TOKEN}" \
-                  "https://hub.docker.com/v2/repositories/${DOCKERHUB_NAMESPACE}/${REPO}/tags/${tag}/"
+                  -H @- \
+                  "https://hub.docker.com/v2/repositories/${DOCKERHUB_NAMESPACE}/${REPO}/tags/${tag}/" \
+                  <<<"Authorization: Bearer ${TOKEN}"
               fi
               DELETED=$((DELETED + 1))
             done
@@ -334,9 +366,12 @@ jobs:
               echo "would delete orphaned referrer: $tag"
             else
               echo "deleting orphaned referrer: $tag"
+              # The here-string also gives this curl its own stdin, so it
+              # cannot consume the `comm` output this loop is reading.
               curl -s -o /dev/null -w "  -> HTTP %{http_code}\n" -X DELETE \
-                -H "Authorization: Bearer ${TOKEN}" \
-                "https://hub.docker.com/v2/repositories/${DOCKERHUB_NAMESPACE}/${REPO}/tags/${tag}/"
+                -H @- \
+                "https://hub.docker.com/v2/repositories/${DOCKERHUB_NAMESPACE}/${REPO}/tags/${tag}/" \
+                <<<"Authorization: Bearer ${TOKEN}"
             fi
             ORPHANS_DELETED=$((ORPHANS_DELETED + 1))
           done < <(comm -12 "$CANDIDATES_A" "$CANDIDATES_B")

@@ -11,6 +11,88 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **`cna-web` can no longer log an inbound request header that was not allow-listed
+  (#219).** The AWS appliance's CloudFront distribution now stamps a generated secret onto
+  every origin request as a custom header (`x-cna-origin-verify` by default) and the ALB
+  403s anything without it (AWS appliance #82, PR #124). An ALB cannot strip a request
+  header, so that secret reaches the web container on every request. Nothing in
+  `apps/cna-web` serialised inbound headers today — the audit found no request-logging
+  middleware, no APM header capture, no echo or debug route — but the exposure was one
+  property away: Next.js types `onRequestError`'s request parameter as
+  `{ path; method; headers: { [key: string]: string | string[] } }`
+  (<https://nextjs.org/docs/app/api-reference/file-conventions/instrumentation>, read
+  2026-12-12), and `instrumentation.ts` already logs `path`, `method` and `route` as one
+  JSON line. New `apps/cna-web/lib/log-redaction.ts` is the boundary: `safeRequestHeaders`
+  emits only the headers in `LOGGABLE_REQUEST_HEADERS` and reports everything else as a
+  bare count — no name, no length, no prefix. **Default-deny, not a deny-list**, because
+  the AWS header's name is an operator-settable Terraform variable, Azure has not yet
+  decided whether it needs an equivalent (Azure appliance #83), and a deny-list fails open
+  for exactly the names nobody anticipated. `NEVER_LOGGED_REQUEST_HEADERS` names
+  `x-cna-origin-verify`, `authorization`, `cookie` and the rest as a second layer so a
+  later widening of the allow-list cannot re-expose one; a test asserts the two sets are
+  disjoint. Matching is lower-cased, and redaction is by name, so a rotation changes
+  nothing. `instrumentation.ts` now logs the redacted summary, and
+  `lib/log-redaction.guard.test.ts` scans every shipped file under `apps/cna-web` and fails
+  the build if any `console.*` or `JSON.stringify` call reaches request headers — directly
+  or through an alias — without `safeRequestHeaders`. That guard, not the absence of a
+  logging line, is what makes the obligation hold. **No appliance action is required and
+  no contract item changes**: nothing new is injected, no environment variable is added,
+  and renaming the header on the AWS side needs no core change.
+
+- **No credential reaches a command line in any workflow (#220).**
+  `370-registry-cleanup.yml` put Docker Hub credentials in `argv` five times: the
+  long-lived personal access token inside an inline `curl -d "{…}"` auth body, and the
+  short-lived Hub JWT in four `-H "Authorization: Bearer ${TOKEN}"` arguments (the paged
+  tag listing, the image-tag DELETE and the orphan-referrer DELETE). The audit found a
+  sixth in `200-build-images.yml`: the GitHub App installation token in the
+  `repository_dispatch` call. All six now reach curl through stdin — `-d @-` for the body
+  and `-H @-` for the header ("This option can take an argument in @filename style, which
+  then adds a header for each line in the input file. Using @- makes curl read the header
+  file from stdin. (Added in 7.55.0)",
+  <https://raw.githubusercontent.com/curl/curl/master/docs/cmdline-opts/header.md>, read
+  2026-12-12; ubuntu-latest ships curl 8.x). The auth body is built by `jq -nc` reading
+  `env.*` rather than `--arg`, which would have put the value straight back into `argv`,
+  and which also means jq does the JSON escaping instead of assuming a PAT contains no `"`
+  or `\`. Each here-string gives its curl its own stdin, so a call inside a `while read`
+  loop fed by a process substitution cannot eat the loop's input. The
+  `-w "\n%{http_code}"` / `sed '$d'` response split is unchanged, byte for byte, because
+  the existing guards depend on it. Precisely what this buys, stated rather than
+  overclaimed: `/proc/<pid>/cmdline` is world-readable on the runner, so the value was
+  visible to every uid on the host for the life of the process and is what a `ps`
+  snapshot, a process-auditing agent or a diagnostic collector captures. It is **not** a
+  defence against a hostile step in the same job, which runs as the same uid and can read
+  the environment too. New `tests/unit/test_no_secrets_on_command_lines.py` parses every
+  `run:` body in every workflow (not just `370`) and rejects a `${{ secrets.* }}`
+  interpolation, an inline `Authorization` header, a credential-shaped value after a
+  credential flag, and a credential-shaped variable inside an inline request body, while
+  accepting the `@-`, `@file` and `--password-stdin` indirections. The same shape as the
+  Azure appliance's `scripts/ci/test_no_secrets_on_command_lines.py` (Azure PR #89),
+  adapted to this repository's `tests/unit` convention.
+
+- **`CNA_APPLIANCE_CLOUD` is documented and pinned as a security-relevant input (#223,
+  from AZURE ARCH-17 / Azure appliance #60 action 3).** The variable selects which request
+  header `apps/cna-web/lib/trusted-client-ip.ts` trusts as the client address
+  (`TRUSTED_EDGE_BY_CLOUD`), and its only consumer is the break-glass local-admin route,
+  where that address is the rate-limit bucket key. A wrong or absent value does not open a
+  bypass — it fails closed — but it collapses every caller into one shared 3-per-hour
+  bucket, which costs the control its per-attacker granularity and lets an outsider lock
+  break-glass out. `.env.example`, the authoritative inventory per `CLAUDE.md` contract
+  item 4, now says so, names the module, lists the three buckets, and **records the
+  decision** that an unset or unrecognised value stays a fail-closed fall-through rather
+  than becoming a web-tier startup error: refusing to start would turn one mis-set variable
+  into a total outage of the web tier, strictly worse than a degraded break-glass budget,
+  and making it fatal would be a runtime-contract change both appliances would have to
+  mirror. It is already loud rather than silent — the route logs
+  `[local-admin] CNA_APPLIANCE_CLOUD does not name a known cloud` at error level, after
+  the limiter so the volume is bounded. A new vector table in
+  `apps/cna-web/lib/trusted-client-ip.test.ts` pins the whole chain, raw environment string
+  through trusted header to bucket and budget, and asserts it covers every row of the
+  table; `tests/unit/test_appliance_cloud_security_note.py` pins the note itself, pins that
+  the note is not stale against the module, and confirms (issue action 4) that nothing else
+  in the shipped tree reads a client-IP header for an authorization or rate-limit decision
+  — so the Azure appliance's Front Door header-strip rule covers the whole surface.
+  **No appliance action is required**: no contract item changes and no behaviour changes.
+
 - **Every published digest is now signed with the role it was built as (#207).** All four
   images are pushed by digest into the one Docker Hub repository `<ns>/cna`
   (`push-by-digest=true`, no `tags:`), so the SLSA subject name is identical for `cli`,

@@ -32,7 +32,11 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from azure.core.exceptions import HttpResponseError
+from azure.core.exceptions import (
+    AzureError,
+    ClientAuthenticationError,
+    HttpResponseError,
+)
 
 from cna.core.exceptions import CNAAuthError
 from cna.core.persistence import EngagementStore
@@ -131,7 +135,7 @@ def _safe_list(iterable):
     """Iterate safely — return [] on any exception."""
     try:
         return list(iterable)
-    except Exception as exc:
+    except Exception as exc:  # deliberate: a pager fault must not lose the caller's sweep
         logger.debug("Safe-list failed: %s", exc)
         return []
 
@@ -279,7 +283,7 @@ class AzureDiscovery:
         try:
             token = self._cred.get_token("https://management.azure.com/.default")
             self._progress(f"Pre-check: token OK (expires ~{token.expires_on})")
-        except Exception as e:
+        except Exception as e:  # deliberate: any token failure is a fatal auth failure
             raise CNAAuthError(f"SP authentication failed — cannot obtain ARM token: {e}") from e
 
         # 2. For each requested subscription, call subscriptions.get() directly.
@@ -299,7 +303,13 @@ class AzureDiscovery:
                         f"  WARNING: state '{sub.state}' may limit discoverability. "
                         f"Expected: Enabled, Warned, or PastDue."
                     )
-            except Exception as e:
+            except ClientAuthenticationError as e:
+                # Not an RBAC problem — do not send the operator after a role
+                # assignment when the credential itself was rejected (T-404).
+                raise CNAAuthError(
+                    f"Azure credential rejected reading subscription {sub_id}: {e}"
+                ) from e
+            except Exception as e:  # deliberate: one bad subscription must not abort pre-flight
                 self._progress(
                     f"Pre-check: subscription {sub_id} NOT accessible — {e}. "
                     f"Verify SP has the {AZURE_DISCOVERY_REQUIRED_ROLE} role on this "
@@ -358,7 +368,7 @@ class AzureDiscovery:
                     "name": sub.display_name or subscription_id,
                     "tenant_id": self.opts.tenant_id,
                 }
-        except Exception as e:
+        except AzureError as e:
             logger.warning("Direct get failed for subscription %s: %s", subscription_id, e)
         return None
 
@@ -403,7 +413,7 @@ class AzureDiscovery:
                         child_mg_ids=child_mg_ids,
                     )
                 )
-        except Exception as e:
+        except AzureError as e:
             logger.warning("Management group enumeration failed: %s", e)
         return mg_list
 
@@ -434,12 +444,21 @@ class AzureDiscovery:
             """Run one collector; on failure log, emit progress, and record the error."""
             try:
                 setattr(topo, attr, collector(*args))
+            except ClientAuthenticationError as e:
+                # 401 means the credential was rejected, not that this one
+                # resource type is unreadable. Carrying on would checkpoint an
+                # all-but-empty topology as a discovered subscription. AWS
+                # raises CNAAuthError on AuthFailure; match it (T-404).
+                raise CNAAuthError(
+                    f"Azure credential rejected while collecting {attr} "
+                    f"in subscription {sub_id}: {e}"
+                ) from e
             except HttpResponseError as e:
                 msg = f"{attr}: HTTP {e.status_code} — {e.message}"
                 logger.warning("[%s] %s", sub_id, msg)
                 self._progress(f"[{sub_name}] WARNING — {msg}")
                 errors.append(msg)
-            except Exception as e:
+            except Exception as e:  # deliberate: one collector must not lose the subscription
                 msg = f"{attr}: {e}"
                 logger.warning("[%s] %s", sub_id, msg)
                 self._progress(f"[{sub_name}] WARNING — {msg}")
@@ -449,7 +468,14 @@ class AzureDiscovery:
             net = NetworkManagementClient(self._cred, sub_id)
             rmc = ResourceManagementClient(self._cred, sub_id)
             rg_names = [rg.name for rg in _safe_list(rmc.resource_groups.list()) if rg.name]
-        except Exception as e:
+        except ClientAuthenticationError as e:
+            # A rejected credential is tenant-wide: blocking only this
+            # subscription would repeat the same failure for every other one
+            # and report the run as complete (T-404).
+            raise CNAAuthError(
+                f"Azure credential rejected building ARM clients for subscription {sub_id}: {e}"
+            ) from e
+        except Exception as e:  # deliberate: without an ARM client the subscription is blocked
             topo.discovery_blocked = True
             topo.block_reason = str(e)
             return topo
@@ -518,14 +544,14 @@ class AzureDiscovery:
                 self._progress(f"[{sub_name}] NVAs found: {len(topo.nvas)} — {names}{extra}")
             else:
                 self._progress(f"[{sub_name}] No NVAs / NGFWs detected")
-        except Exception as e:
+        except Exception as e:  # deliberate: an optional scan must not lose the subscription
             self._progress(f"[{sub_name}] NVA scan skipped: {e}")
 
     def _run_bgp_scan(self, topo, net, sub_id: str, sub_name: str) -> None:
         self._progress(f"[{sub_name}] Querying BGP peer status…")
         try:
             topo.bgp_data = self._collect_bgp_data(net, sub_id, topo.virtual_network_gateways)
-        except Exception as e:
+        except Exception as e:  # deliberate: an optional scan must not lose the subscription
             self._progress(f"[{sub_name}] BGP data skipped: {e}")
 
     def _run_observability_scan(self, topo, net, sub_id: str, sub_name: str) -> None:
@@ -550,7 +576,7 @@ class AzureDiscovery:
                 f"workspace(s), {obs.nsg_flow_logs_enabled}/"
                 f"{obs.nsg_flow_logs_total} NSG flow logs enabled"
             )
-        except Exception as e:
+        except Exception as e:  # deliberate: an optional scan must not lose the subscription
             self._progress(f"[{sub_name}] Observability data skipped: {e}")
 
     def _run_metrics_scan(self, topo, sub_id: str, sub_name: str) -> None:
@@ -582,7 +608,7 @@ class AzureDiscovery:
                     f"{gw_ct} gateway(s), {fw_ct} firewall(s), "
                     f"{lb_ct} LB(s), {vnet_ct} VNet(s) utilized"
                 )
-        except Exception as e:
+        except Exception as e:  # deliberate: an optional scan must not lose the subscription
             self._progress(f"[{sub_name}] Metrics skipped: {e}")
 
     def _run_waf_scan(self, topo, sub_id: str, sub_name: str) -> None:
@@ -593,7 +619,7 @@ class AzureDiscovery:
                 self._progress(
                     f"[{sub_name}] Front Door WAF: {len(topo.front_door_waf_policies)} policy(s)"
                 )
-        except Exception as e:
+        except Exception as e:  # deliberate: an optional scan must not lose the subscription
             self._progress(f"[{sub_name}] Front Door WAF scan skipped: {e}")
 
         self._progress(f"[{sub_name}] Querying Defender for Cloud network assessments…")
@@ -603,7 +629,7 @@ class AzureDiscovery:
                 self._progress(
                     f"[{sub_name}] Defender: {len(topo.defender_assessments)} network finding(s)"
                 )
-        except Exception as e:
+        except Exception as e:  # deliberate: an optional scan must not lose the subscription
             self._progress(f"[{sub_name}] Defender for Cloud skipped: {e}")
 
     # ------------------------------------------------------------------ VNets
@@ -1078,7 +1104,7 @@ class AzureDiscovery:
                         shared_key_set=True,  # key is always set when connection exists
                     )
                 )
-        except Exception as e:
+        except AzureError as e:
             logger.debug(
                 "Gateway connections for %s/%s failed: %s", resource_group, gateway_name, e
             )
@@ -1113,7 +1139,7 @@ class AzureDiscovery:
                 if any(addr in net_range for net_range in _rfc1918):
                     return True
                 result = False
-            except Exception as _e:
+            except (OSError, ValueError) as _e:
                 logger.debug("DNS resolution skipped for %s: %s", fqdn, _e)
         return result
 
@@ -1131,7 +1157,7 @@ class AzureDiscovery:
                 for ipc in nic_obj.ip_configurations or []:
                     if ipc.private_ip_address:
                         private_ips.append(ipc.private_ip_address)
-            except Exception as _e:
+            except AzureError as _e:
                 logger.debug("PE NIC GET failed for %s: %s", nic_ref.id, _e)
         return private_ips
 
@@ -1495,7 +1521,7 @@ class AzureDiscovery:
                 )
         except ImportError:
             logger.warning("azure-mgmt-privatedns not installed. Skipping Private DNS discovery.")
-        except Exception as e:
+        except AzureError as e:
             logger.warning("Private DNS discovery failed for %s: %s", sub_id, e)
         return zones
 
@@ -1697,7 +1723,7 @@ class AzureDiscovery:
                         tags=dict(vm.tags or {}),
                     )
                 )
-            except Exception as nic_exc:
+            except AzureError as nic_exc:
                 logger.debug("NIC fetch failed %s: %s", nic_ref.id, nic_exc)
         return vm_nics, has_ip_forwarding
 
@@ -1748,7 +1774,7 @@ class AzureDiscovery:
                             connected_duration=str(peer.connected_duration or "") or None,
                         )
                     )
-            except Exception as e:
+            except AzureError as e:
                 item.collection_error = f"BGP peers: {e}"
 
             # Learned routes
@@ -1759,7 +1785,7 @@ class AzureDiscovery:
                 all_routes = result.value or []
                 item.learned_routes_count = len(all_routes)
                 item.learned_routes = [r.network for r in all_routes[:50] if r.network]
-            except Exception as e:
+            except AzureError as e:
                 err = f"Learned routes: {e}"
                 item.collection_error = (
                     f"{item.collection_error}; {err}" if item.collection_error else err
@@ -1775,7 +1801,7 @@ class AzureDiscovery:
                     all_adv = result.value or []
                     item.advertised_routes_count = len(all_adv)
                     item.advertised_routes = [r.network for r in all_adv[:50] if r.network]
-            except Exception as exc:  # noqa: BLE001
+            except AzureError as exc:
                 logger.debug("advertised routes unavailable: %s", exc)
 
             results.append(item)
@@ -1808,7 +1834,7 @@ class AzureDiscovery:
                         provisioning_state=str(nw.provisioning_state or "Unknown"),
                     )
                 )
-        except Exception as e:
+        except AzureError as e:
             logger.warning("[%s] Network Watcher listing failed: %s", sub_id, e)
 
     def _obs_collect_flow_logs(self, net, obs) -> None:
@@ -1827,7 +1853,7 @@ class AzureDiscovery:
                             )
                             if ta_ws and getattr(ta_ws, "enabled", False):
                                 ta_enabled += 1
-            except Exception as exc:  # noqa: BLE001
+            except AzureError as exc:
                 logger.debug("flow log enumeration unavailable: %s", exc)
         obs.nsg_flow_logs_enabled = flow_enabled
         obs.traffic_analytics_enabled = ta_enabled
@@ -1852,7 +1878,7 @@ class AzureDiscovery:
             logger.warning(
                 "azure-mgmt-loganalytics not installed — Log Analytics workspace query skipped"
             )
-        except Exception as e:
+        except AzureError as e:
             logger.warning("[%s] Log Analytics listing failed: %s", sub_id, e)
 
     def _has_la_diagnostic(self, sub_id: str, resource_id: str) -> bool:
@@ -1864,7 +1890,7 @@ class AzureDiscovery:
             for ds in _safe_list(mon.diagnostic_settings.list(resource_id)):
                 if getattr(ds, "workspace_id", None):
                     return True
-        except Exception as _e:
+        except AzureError as _e:
             logger.debug("Diagnostic settings query failed for %s: %s", resource_id, _e)
         return False
 
@@ -1896,7 +1922,7 @@ class AzureDiscovery:
             )
         except ImportError:
             logger.warning("azure-mgmt-monitor not installed — alert-rule counts skipped")
-        except Exception as e:
+        except AzureError as e:
             logger.warning("[%s] Alert-rule enumeration failed: %s", sub_id, e)
 
     # ------------------------------------------------------------------ Network metrics
@@ -1959,7 +1985,7 @@ class AzureDiscovery:
             self._collect_lb_metrics(ctx.sub_id, ctx.load_balancers, monitor, timespan, metrics)
             self._collect_er_metrics(ctx.sub_id, ctx.er_circuits, monitor, timespan, metrics)
             self._collect_ddos_metrics(ctx.sub_id, ctx.public_ips, monitor, timespan, metrics)
-        except Exception as e:
+        except AzureError as e:
             metrics.collection_error = str(e)
 
         self._compute_vnet_utilization(ctx.vnets, metrics)
@@ -2028,7 +2054,7 @@ class AzureDiscovery:
                             gm.utilization_pct = round(
                                 (avg_mbps / gm.bandwidth_mbps_provisioned) * 100, 1
                             )
-            except Exception as e:
+            except AzureError as e:
                 logger.debug("[%s] Gateway metrics for %s failed: %s", sub_id, gw.name, e)
             metrics.gateway_metrics.append(gm)
 
@@ -2054,7 +2080,7 @@ class AzureDiscovery:
                         fm.network_rule_hits_24h = int(total)
                     elif mn == "NatRuleHit":
                         fm.nat_rule_hits_24h = int(total)
-            except Exception as e:
+            except AzureError as e:
                 fm.collection_error = str(e)
                 logger.debug("[%s] Firewall metrics for %s failed: %s", sub_id, fw.name, e)
             metrics.firewall_metrics.append(fm)
@@ -2086,7 +2112,7 @@ class AzureDiscovery:
                     lm.snat_port_utilization_pct = round(
                         (lm.used_snat_ports / lm.allocated_snat_ports) * 100, 1
                     )
-            except Exception as e:
+            except AzureError as e:
                 lm.collection_error = str(e)
                 logger.debug("[%s] LB SNAT metrics for %s failed: %s", sub_id, lb.name, e)
             metrics.lb_metrics.append(lm)
@@ -2123,7 +2149,7 @@ class AzureDiscovery:
                             em.secondary_utilization_pct = round(
                                 (avg_bps / 1_000_000 / em.bandwidth_mbps_provisioned) * 100, 1
                             )
-            except Exception as e:
+            except AzureError as e:
                 em.collection_error = str(e)
                 logger.debug("[%s] ER metrics for %s failed: %s", sub_id, erc.name, e)
             metrics.er_circuit_metrics.append(em)
@@ -2147,7 +2173,7 @@ class AzureDiscovery:
                             metrics.ddos_attack_events_24h += 1
                 if under_attack and pip.ip_address:
                     metrics.public_ips_under_ddos_attack.append(pip.ip_address)
-            except Exception as e:
+            except AzureError as e:
                 logger.debug("[%s] DDoS metrics for %s failed: %s", sub_id, pip.id, e)
 
     def _compute_vnet_utilization(self, vnets, metrics) -> None:
@@ -2168,7 +2194,7 @@ class AzureDiscovery:
                     if s.address_prefix
                 )
                 metrics.vnet_utilization[vnet.id] = round((allocated / vnet_size) * 100, 1)
-            except Exception as e:
+            except (ValueError, TypeError) as e:
                 logger.debug("VNet utilization calc failed for %s: %s", vnet.id, e)
 
     def _collect_nta_metrics(self, sub_id, la_workspaces, metrics) -> None:
@@ -2193,7 +2219,7 @@ class AzureDiscovery:
                 metrics.nta_query_workspace_id = queried_ws
         except ImportError:
             logger.debug("[%s] azure-monitor-query not installed; NTA query skipped", sub_id)
-        except Exception as e:
+        except AzureError as e:
             logger.debug("[%s] NTA query failed: %s", sub_id, e)
 
     def _nta_query_workspaces(
@@ -2231,7 +2257,7 @@ class AzureDiscovery:
                             north_south += byte_val
                     queried_ws = ws_id
                     break
-            except Exception as e:
+            except Exception as e:  # deliberate: workspace row shapes vary; try the next one
                 logger.debug("[%s] NTA query on %s failed: %s", sub_id, ws_id, e)
         return east_west, north_south, queried_ws
 
@@ -2285,7 +2311,7 @@ class AzureDiscovery:
                 metrics.egress_cost_usd_mtd = round(total_cost, 4)
         except ImportError:
             logger.debug("[%s] azure-mgmt-costmanagement not installed; cost query skipped", sub_id)
-        except Exception as e:
+        except (AzureError, ValueError, TypeError) as e:
             logger.debug(
                 "[%s] Cost Management query failed (needs %s, which %s covers): %s",
                 sub_id,
@@ -2312,7 +2338,7 @@ class AzureDiscovery:
                 )
                 for metric in result.value or []:
                     self._apply_appgw_metric(metric, agm)
-            except Exception as e:
+            except AzureError as e:
                 agm.collection_error = str(e)
                 logger.debug("[%s] App GW metrics for %s failed: %s", sub_id, ag.name, e)
             metrics.appgw_metrics.append(agm)
@@ -2377,7 +2403,7 @@ class AzureDiscovery:
                         tags=dict(p.tags or {}),
                     )
                 )
-        except Exception as e:
+        except AzureError as e:
             logger.debug("[%s] Front Door WAF policy enumeration failed: %s", sub_id, e)
         return policies
 
@@ -2387,7 +2413,7 @@ class AzureDiscovery:
     def _defender_status(item) -> str:
         try:
             return (item.status.code if item.status else "Unknown") or "Unknown"
-        except Exception as _e:
+        except (AttributeError, TypeError) as _e:
             logger.debug("Could not read assessment status: %s", _e)
             return "Unknown"
 
@@ -2409,7 +2435,7 @@ class AzureDiscovery:
                 "user_impact": meta.user_impact if meta else None,
                 "display_name": (meta.display_name if meta else item.name) or item.name or "",
             }
-        except Exception as _e:
+        except (AttributeError, TypeError, IndexError) as _e:
             logger.debug("Could not read assessment metadata: %s", _e)
             return {
                 "category": "Networking",
@@ -2430,7 +2456,7 @@ class AzureDiscovery:
                     getattr(item.resource_details, "id", None),
                     getattr(item.resource_details, "resource_type", None),
                 )
-        except Exception as _e:
+        except (AttributeError, TypeError) as _e:
             logger.debug("Could not read assessment resource details: %s", _e)
         return None, None
 
@@ -2478,7 +2504,7 @@ class AzureDiscovery:
                         user_impact=str(user_impact) if user_impact else None,
                     )
                 )
-        except Exception as e:
+        except AzureError as e:
             logger.debug("[%s] Defender for Cloud assessments failed: %s", sub_id, e)
         return assessments
 

@@ -18,7 +18,7 @@ import contextlib
 from unittest.mock import MagicMock, patch
 
 import pytest
-from azure.core.exceptions import HttpResponseError
+from azure.core.exceptions import HttpResponseError, ServiceResponseError
 
 from cna.core.exceptions import CNAAuthError
 from cna.core.topology_schema import (
@@ -38,6 +38,23 @@ from cna.modules.network.discovery.azure_discovery import (
 )
 
 MODULE = "cna.modules.network.discovery.azure_discovery"
+
+
+def _forbidden(message: str = "AuthorizationFailed") -> HttpResponseError:
+    """An ARM permission denial, as azure-core raises it (T-404)."""
+    err = HttpResponseError(message=message)
+    err.status_code = 403
+    return err
+
+
+def _throttled() -> HttpResponseError:
+    err = HttpResponseError(message="TooManyRequests")
+    err.status_code = 429
+    return err
+
+
+def _timed_out() -> ServiceResponseError:
+    return ServiceResponseError(message="operation timed out")
 
 
 @pytest.fixture
@@ -616,7 +633,7 @@ class TestGetSubscriptionDirect:
 
     def test_returns_none_on_failure(self, discovery):
         discovery._sub_client = MagicMock()
-        discovery._sub_client.subscriptions.get.side_effect = RuntimeError("403")
+        discovery._sub_client.subscriptions.get.side_effect = _forbidden()
 
         assert discovery._get_subscription_direct("sub-1") is None
 
@@ -652,7 +669,7 @@ class TestCollectManagementGroups:
         """Tenant-root MG read is frequently denied; it must not fail discovery."""
         discovery._credential = MagicMock()
         api = MagicMock()
-        api.return_value.management_groups.list.side_effect = RuntimeError("403")
+        api.return_value.management_groups.list.side_effect = _forbidden()
 
         with patch.dict(
             "sys.modules", {"azure.mgmt.managementgroups": MagicMock(ManagementGroupsAPI=api)}
@@ -1224,7 +1241,7 @@ class TestCollectGatewayConnections:
 
     def test_a_listing_failure_returns_empty_rather_than_losing_the_gateway(self, discovery):
         net = MagicMock()
-        net.virtual_network_gateway_connections.list.side_effect = RuntimeError("403")
+        net.virtual_network_gateway_connections.list.side_effect = _forbidden()
 
         assert discovery._collect_gateway_connections(net, "rg-net", "vgw-1") == []
 
@@ -1338,7 +1355,7 @@ class TestPrivateEndpointHelpers:
 
     def test_pe_private_ips_skips_a_nic_it_cannot_read(self, discovery):
         net = MagicMock()
-        net.network_interfaces.get.side_effect = RuntimeError("403")
+        net.network_interfaces.get.side_effect = _forbidden()
         pe = _Arm(network_interfaces=[_Arm(id="/subscriptions/s/resourceGroups/rg/x/nic-1")])
 
         assert AzureDiscovery._pe_private_ips(net, pe) == []
@@ -1643,7 +1660,7 @@ class TestCollectPrivateDns:
     def test_a_query_failure_returns_empty_rather_than_raising(self, discovery):
         discovery._credential = MagicMock()
         client = MagicMock()
-        client.return_value.private_zones.list.side_effect = RuntimeError("403")
+        client.return_value.private_zones.list.side_effect = _forbidden()
         with patch.dict(
             "sys.modules",
             {"azure.mgmt.privatedns": MagicMock(PrivateDnsManagementClient=client)},
@@ -1731,7 +1748,7 @@ class TestCollectVmNics:
 
     def test_an_unreadable_nic_is_skipped_without_losing_the_vm(self, discovery):
         net = MagicMock()
-        net.network_interfaces.get.side_effect = RuntimeError("403")
+        net.network_interfaces.get.side_effect = _forbidden()
 
         nics, has_fwd = discovery._collect_vm_nics(
             net, self._vm(["/subscriptions/s/resourceGroups/rg/x/nic-1"])
@@ -1878,8 +1895,8 @@ class TestCollectBgpData:
     def test_peer_and_route_failures_are_both_recorded_in_one_error(self, discovery):
         """These are long-running ARM operations that time out independently."""
         net = MagicMock()
-        net.virtual_network_gateways.begin_get_bgp_peer_status.side_effect = RuntimeError("timeout")
-        net.virtual_network_gateways.begin_get_learned_routes.side_effect = RuntimeError("denied")
+        net.virtual_network_gateways.begin_get_bgp_peer_status.side_effect = _timed_out()
+        net.virtual_network_gateways.begin_get_learned_routes.side_effect = _forbidden()
 
         item = discovery._collect_bgp_data(net, "sub-0001", [self._gw()])[0]
 
@@ -1967,7 +1984,7 @@ class TestGatewayMetrics:
     def test_a_query_failure_still_records_the_gateway(self, discovery):
         metrics = NetworkMetrics()
         monitor = MagicMock()
-        monitor.metrics.list.side_effect = RuntimeError("throttled")
+        monitor.metrics.list.side_effect = _throttled()
 
         discovery._collect_gateway_metrics("sub-1", [self._gw()], monitor, "ts", metrics)
 
@@ -2003,7 +2020,7 @@ class TestFirewallMetrics:
     def test_records_the_error_on_the_firewall_metric_itself(self, discovery):
         metrics = NetworkMetrics()
         monitor = MagicMock()
-        monitor.metrics.list.side_effect = RuntimeError("no Microsoft.Insights read")
+        monitor.metrics.list.side_effect = _forbidden("no Microsoft.Insights read")
 
         discovery._collect_firewall_metrics(
             "sub-1", [_Arm(id="fw-1", name="afw-1")], monitor, "ts", metrics
@@ -2229,13 +2246,13 @@ class TestAppgwMetrics:
     def test_records_the_error_on_the_metric_object(self, discovery):
         metrics = NetworkMetrics()
         monitor = MagicMock()
-        monitor.metrics.list.side_effect = RuntimeError("throttled")
+        monitor.metrics.list.side_effect = _throttled()
 
         discovery._collect_appgw_metrics(
             "sub-1", [_Arm(id="a", name="agw-1")], monitor, "ts", metrics
         )
 
-        assert "throttled" in metrics.appgw_metrics[0].collection_error
+        assert "TooManyRequests" in metrics.appgw_metrics[0].collection_error
 
 
 class TestCollectNetworkMetrics:
@@ -2260,10 +2277,10 @@ class TestCollectNetworkMetrics:
                 )
             ],
         )
-        with patch("azure.mgmt.monitor.MonitorManagementClient", side_effect=RuntimeError("403")):
+        with patch("azure.mgmt.monitor.MonitorManagementClient", side_effect=_forbidden()):
             metrics = discovery._collect_network_metrics(ctx)
 
-        assert metrics.collection_error == "403"
+        assert "AuthorizationFailed" in metrics.collection_error
         assert metrics.vnet_utilization["vnet-1"] == 0.4
 
 
@@ -2325,9 +2342,7 @@ class TestCollectFrontDoorWafPolicies:
     def test_an_enumeration_failure_returns_empty(self, discovery):
         discovery._credential = MagicMock()
         net = MagicMock()
-        net.return_value.web_application_firewall_policies.list_all.side_effect = RuntimeError(
-            "403"
-        )
+        net.return_value.web_application_firewall_policies.list_all.side_effect = _forbidden()
 
         with patch("azure.mgmt.network.NetworkManagementClient", net):
             assert discovery._collect_front_door_waf_policies("sub-0001") == []

@@ -38,6 +38,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   covers deleting Docker Hub tags by hand.
 
 ### Changed
+- **Azure discovery discriminates Azure SDK errors instead of catching everything**
+  (board [CORE T-404](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/158)).
+  `cna/modules/network/discovery/azure_discovery.py` held 42 bare `except Exception`
+  handlers where AWS discovery maps `botocore` `ClientError` codes precisely. 30 of them now
+  catch the type the guarded call actually raises — `azure.core.exceptions.AzureError` for an
+  ARM call, `(OSError, ValueError)` for the private-endpoint DNS resolution,
+  `(ValueError, TypeError)` for the VNet address-space arithmetic, and the attribute-access
+  errors for the Defender for Cloud model readers. The hierarchy was checked against
+  azure-core 1.41.0, the version this repository locks: `HttpResponseError`,
+  `ClientAuthenticationError` and `ResourceNotFoundError` descend from `AzureError`, and so
+  do the transport errors `ServiceRequestError` and `ServiceResponseError`, so one
+  `AzureError` arm covers every SDK failure while a fault in our own mapping code no longer
+  disappears into a debug log.
+  Three of those handlers change behaviour, all in the same direction — a rejected credential
+  is an auth failure, not a missing resource:
+  - a collector failing with `ClientAuthenticationError` (401) used to be recorded as that
+    one collector's warning, after which discovery carried on and checkpointed an
+    all-but-empty topology as a discovered subscription; it now raises `CNAAuthError`,
+    matching AWS `_discover_region`, which raises `CNAAuthError` on `AuthFailure`;
+  - `ClientAuthenticationError` while building a subscription's ARM clients used to mark that
+    one subscription blocked and let the run repeat the same failure for every other
+    subscription; it now raises `CNAAuthError`;
+  - `ClientAuthenticationError` on the `validate_access` pre-flight `subscriptions.get` used
+    to print "subscription … NOT accessible — verify the SP has the Reader role", sending the
+    operator after an RBAC assignment when the credential itself had been rejected; it now
+    raises `CNAAuthError`.
+
+  The 12 remaining broad handlers are sweep boundaries that must not let one bad item abort a
+  run — the generic pager guard, the per-collector and per-subscription boundaries, the five
+  optional phase-2 scans, and the Log Analytics row parser — and each now carries a comment
+  saying so. Discovery's successful-path output is unchanged. No appliance consumes these
+  handlers, so no contract item moves and no mirror is required.
 - **`validate_shape_catalog.py` takes its catalogs as arguments**
   (board [CORE T-406](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/159)).
   The three target paths were a module constant with no seam, so the only test the guard could
@@ -113,6 +145,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [Azure #73](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/pull/73).
 
 ### Added
+- **A ratchet over bare `except Exception` in Azure discovery**
+  (board [CORE T-404](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/158)).
+  `tests/unit/test_azure_broad_except_guard.py` parses the module with `ast` and fails if the
+  number of bare handlers differs from the pin (12), or if any remaining one lacks a comment
+  marking it deliberate, on its own line or the line above. The pin is lowered when a handler
+  is narrowed and never raised. Proven by mutation: adding one uncommented bare handler fails
+  both assertions.
+- **Characterization tests for Azure discovery error handling**
+  (`tests/unit/test_azure_discovery_error_handling.py`). Each pins what one guarded call does
+  when the SDK raises a realistic type — a 403 denial, a 404, a 401 credential rejection, a
+  `ServiceRequestError`/`ServiceResponseError` transport failure, a 429 throttle — rather than
+  the stand-in `RuntimeError` the older tests used. The 12 existing tests that used that
+  stand-in now raise the real type too, which is what makes the narrowing meaningful.
 - **The three repository guardrails run as pre-commit hooks**
   (board [CORE T-406](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/159)).
   `validate_documentation_model.py`, `validate_module_deps.py` and `validate_shape_catalog.py`

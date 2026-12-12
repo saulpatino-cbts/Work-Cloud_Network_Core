@@ -303,7 +303,8 @@ class TestDegradingCollectors:
         api = MagicMock()
         api.return_value.management_groups.list.side_effect = _http(403, "AuthorizationFailed")
         with patch.dict(
-            "sys.modules", {"azure.mgmt.managementgroups": MagicMock(ManagementGroupsAPI=api)}
+            "sys.modules",
+            {"azure.mgmt.managementgroups": MagicMock(ManagementGroupsMgmtClient=api)},
         ):
             assert discovery._collect_management_groups() == []
 

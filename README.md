@@ -313,9 +313,22 @@ storage policy, deployment, or live-cloud verification is performed by this loca
   default is a last resort, never an inline literal.
 - **All GitHub Actions are pinned to a SHA digest.** `detect-secrets` runs at commit time and in
   CI, and **fails the build** on any finding not recorded in `.secrets.baseline` — which holds only
-  hand-audited false positives, never a suppression dump. `gitleaks` also runs in CI but is
-  advisory: it needs a paid licence on private repositories, so its job is `continue-on-error` and
-  cannot fail a build. Do not read it as a gate.
+  hand-audited false positives, never a suppression dump. It is the **only** secret scan in CI.
+  `gitleaks` now runs only as a local pre-commit hook (and in CodeRabbit's own review, see
+  `.coderabbit.yaml`): its CI job was deleted (board CORE #161) because it could not fail a build
+  *and* could not scan — the container runs as root over a checkout owned by another uid, so git
+  refused the work tree and the job reported "no leaks found" having scanned zero commits. It
+  needed no paid licence; the earlier note saying so confused the CLI with
+  `gitleaks/gitleaks-action`, whose key is free and keyed to organization ownership rather than
+  repository visibility.
+- **Two gaps that deletion leaves open, stated rather than implied** (board CORE #230). The
+  `detect-secrets` gate scans the **working tree only**, so a credential committed and then
+  removed in a later commit is caught by nothing in CI — the deleted job used `fetch-depth: 0`.
+  And `.secrets.baseline` enables no `Base64HighEntropyString` plugin and no provider rule for
+  Anthropic or OpenAI keys, which are the only secrets this platform accepts through its UI; an
+  `sk-ant-…` or `sk-proj-…` string is not hex, so it is caught only if `KeywordDetector` sees a
+  keyword on the same line. Neither gap was introduced by deleting an inert job, but neither is
+  closed by it either.
 - **Vendored agent configuration** under `.claude/`, `.agents/`, `.codex/`, and `.kiro/` is configuration,
   not project source. It is excluded from lint (see `pyproject.toml`) and from the documentation
   model, and it must never contain project-specific facts.

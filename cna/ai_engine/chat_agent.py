@@ -45,6 +45,13 @@ import re
 import time
 from collections.abc import Mapping
 from contextvars import ContextVar
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
+
+if TYPE_CHECKING:  # import-free at runtime; the transports import lazily below
+    from collections.abc import Iterable
+
+    from anthropic.types import MessageParam
+    from openai.types.chat import ChatCompletionMessageParam
 
 import httpx
 from pydantic import BaseModel, Field
@@ -58,6 +65,43 @@ from tenacity import (
 from cna.core.throttle import classify_transient
 
 logger = logging.getLogger("cna.chat_agent")
+
+
+class _UserTurn(TypedDict):
+    """One user turn, in the shape every engine's SDK expects."""
+
+    role: Literal["user"]
+    content: str
+
+
+class _AssistantTurn(TypedDict):
+    """One assistant turn, in the shape every engine's SDK expects."""
+
+    role: Literal["assistant"]
+    content: str
+
+
+# The conversation shape handed to the four transports. Declared as a union of
+# role-literal TypedDicts rather than a bare `list[dict]` because the anthropic
+# and openai SDKs type their `messages` parameter per role: a `dict[str, Any]`
+# is not assignable to it and the checker was right to say so (board CORE #214).
+ChatTurn = _UserTurn | _AssistantTurn
+
+
+def _as_turn(message: Mapping[str, Any]) -> ChatTurn | None:
+    """Narrow one caller-supplied message dict to a typed turn.
+
+    Returns ``None`` for any role other than user/assistant — system turns are
+    dropped on purpose, because the grounded system prompt is authoritative.
+    """
+    content = str(message.get("content") or "")
+    role = message.get("role")
+    if role == "user":
+        return {"role": "user", "content": content}
+    if role == "assistant":
+        return {"role": "assistant", "content": content}
+    return None
+
 
 _HTTP_TOO_MANY_REQUESTS = 429
 _HTTP_SERVER_ERROR = 500
@@ -719,11 +763,7 @@ class GroundedChatAgent:
         grounded system prompt is authoritative).
         """
         system_prompt = build_system_prompt(context)
-        turns = [
-            {"role": m["role"], "content": str(m.get("content") or "")}
-            for m in messages
-            if m.get("role") in ("user", "assistant")
-        ]
+        turns: list[ChatTurn] = [t for m in messages if (t := _as_turn(m)) is not None]
         if not turns:
             turns = [{"role": "user", "content": ""}]
 
@@ -751,7 +791,7 @@ class GroundedChatAgent:
     # --------------------------------------------------------- azure openai
 
     @_transport_retry
-    def _complete_azure(self, system_prompt: str, turns: list[dict]) -> str:
+    def _complete_azure(self, system_prompt: str, turns: list[ChatTurn]) -> str:
         """Azure OpenAI chat completions via managed identity — same endpoint,
         deployment, api-version, and token scope as getAzureClient() in
         lib/ai-engine.ts."""
@@ -791,7 +831,7 @@ class GroundedChatAgent:
     # -------------------------------------------------------------- bedrock
 
     @_transport_retry
-    def _complete_bedrock(self, system_prompt: str, turns: list[dict]) -> str:
+    def _complete_bedrock(self, system_prompt: str, turns: list[ChatTurn]) -> str:
         """Bedrock Converse via the appliance's task role (boto3 default chain).
         An inference profile ARN takes precedence over a bare model id, matching
         the aws/ai Terraform module which bills through the profile."""
@@ -827,7 +867,7 @@ class GroundedChatAgent:
         return self._byo_models.get(provider) or _clean(os.environ.get(env_name)) or default
 
     @_transport_retry
-    def _complete_anthropic(self, system_prompt: str, turns: list[dict]) -> str:
+    def _complete_anthropic(self, system_prompt: str, turns: list[ChatTurn]) -> str:
         """Anthropic Messages API with the admin-entered key. Thinking is left at
         the model's adaptive default; a safety refusal is surfaced as text rather
         than treated as a transport failure."""
@@ -844,7 +884,12 @@ class GroundedChatAgent:
             model=self._byo_model(ENGINE_ANTHROPIC, ANTHROPIC_MODEL_ENV, DEFAULT_ANTHROPIC_MODEL),
             max_tokens=MAX_COMPLETION_TOKENS,
             system=system_prompt,
-            messages=turns,
+            # A ChatTurn is wire-identical to anthropic's MessageParam, but a
+            # TypedDict's value types are invariant, so `content: str` is not
+            # assignable to the SDK's `content: str | Iterable[...]`. The cast
+            # states that one fact; it widens nothing else and the role literals
+            # above still have to line up.
+            messages=cast("Iterable[MessageParam]", turns),
         )
         if response.stop_reason == "refusal":
             logger.warning("anthropic refused the request (%s)", response.stop_details)
@@ -854,7 +899,7 @@ class GroundedChatAgent:
     # --------------------------------------------------------------- openai
 
     @_transport_retry
-    def _complete_openai(self, system_prompt: str, turns: list[dict]) -> str:
+    def _complete_openai(self, system_prompt: str, turns: list[ChatTurn]) -> str:
         """OpenAI chat completions (api.openai.com) with the admin-entered key —
         same request shape as the Azure path, minus the deployment routing."""
         if ENGINE_OPENAI not in self.byo_providers:
@@ -868,7 +913,11 @@ class GroundedChatAgent:
         client = OpenAI(api_key=api_key, max_retries=0, timeout=remaining_seconds())
         response = client.chat.completions.create(
             model=self._byo_model(ENGINE_OPENAI, OPENAI_MODEL_ENV, DEFAULT_OPENAI_MODEL),
-            messages=[{"role": "system", "content": system_prompt}, *turns],
+            # Same TypedDict invariance as the anthropic path above.
+            messages=cast(
+                "Iterable[ChatCompletionMessageParam]",
+                [{"role": "system", "content": system_prompt}, *turns],
+            ),
             max_completion_tokens=MAX_COMPLETION_TOKENS,
         )
         choices = response.choices or []

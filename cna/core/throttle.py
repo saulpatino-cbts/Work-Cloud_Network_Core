@@ -236,7 +236,12 @@ def _retry_after(exc: BaseException) -> float:
         return 0.0
     try:
         value = {str(k).lower(): v for k, v in dict(headers).items()}.get("retry-after")
-        seconds = float(value)  # type: ignore[arg-type]
+        if value is None:
+            # Absent header. Previously this fell through to float(None), whose
+            # TypeError the handler below swallowed to reach the same 0.0 — the
+            # stale mypy-style `# type: ignore[arg-type]` was papering over it.
+            return 0.0
+        seconds = float(value)
     except (AttributeError, TypeError, ValueError):
         return 0.0
     if not math.isfinite(seconds) or seconds <= 0:

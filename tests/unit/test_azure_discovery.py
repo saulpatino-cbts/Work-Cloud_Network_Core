@@ -653,7 +653,8 @@ class TestCollectManagementGroups:
         api.return_value.management_groups.get.return_value = detail
 
         with patch.dict(
-            "sys.modules", {"azure.mgmt.managementgroups": MagicMock(ManagementGroupsAPI=api)}
+            "sys.modules",
+            {"azure.mgmt.managementgroups": MagicMock(ManagementGroupsMgmtClient=api)},
         ):
             groups = discovery._collect_management_groups()
 
@@ -672,7 +673,8 @@ class TestCollectManagementGroups:
         api.return_value.management_groups.list.side_effect = _forbidden()
 
         with patch.dict(
-            "sys.modules", {"azure.mgmt.managementgroups": MagicMock(ManagementGroupsAPI=api)}
+            "sys.modules",
+            {"azure.mgmt.managementgroups": MagicMock(ManagementGroupsMgmtClient=api)},
         ):
             assert discovery._collect_management_groups() == []
 

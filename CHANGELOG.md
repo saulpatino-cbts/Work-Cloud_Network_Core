@@ -59,6 +59,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Dependabot alert list is now empty across every ecosystem (CORE T-204).
 
 ### Fixed
+- **Four declared dependency bounds named a major that does not provide the API the code
+  calls, and `ty check cna/` is green and gating as a result (#214).** `pyproject.toml`
+  bounded `azure-ai-projects` at `>=2.11.0,<3` while the comment directly above it opened
+  "Pinned to 1.x deliberately" and warned that `agents.threads` / `.messages` / `.runs`
+  raise `AttributeError` on 2.x — the bound had moved to the major its own comment called
+  incompatible. Three more of the same shape sat in the `enrichment` and `api` extras,
+  whose comment listed three upstream breakages as the *reason* for bounds that then named
+  the broken majors. All seven `ty` diagnostics were real, none was checker noise, and the
+  issue's open step 1 — confirm the failure at runtime — is now done: against the locked
+  2.11.0, `FoundryAgentClient.get_recommendations()` raises
+  `FoundryAgentError: Foundry agent run failed: 'AgentsOperations' object has no attribute
+  'threads'` with an `AttributeError` cause, before any network call. Because every failure
+  path falls back to `MCPRouter` and then the offline library, the Foundry enrichment
+  transport has been silently dead rather than visibly broken.
+  Resolved per dependency, each verified against the installed distribution and the vendor
+  changelog on 2026-12-12 rather than from memory:
+  - `azure-ai-projects` → `>=1.0.0,<2` (bound corrected). 2.x is a protocol replacement, not
+    a rename: 2.0.0b1 rebuilt agents on OpenAI's Responses API, dropped the `azure-ai-agents`
+    dependency, and addresses an agent by **name** — there is no lookup taking an `asst_...`
+    id. Migrating would change `FOUNDRY_RECOMMENDATION_AGENT_ID` from an id to a name, a
+    runtime-contract item 4 change, and cannot be exercised without a live Foundry project.
+    **This is a dated reprieve:** Microsoft retires that surface on 2027-03-31, tracked as
+    #228 along with the appliance notification the migration will require.
+  - `azure-mgmt-monitor` → `>=6.0.2,<7` in **both** the `api` and `enrichment` extras (bound
+    corrected). 7.0.0 "only targets the latest Api-Version available on Azure and removes
+    APIs of other Api-Version", which deleted `diagnostic_settings` outright; there is no
+    7.x migration target. 6.0.2 provides all three operation groups the discovery code uses.
+    Operators reading an SBOM or Grype diff will see a 2023 package in `cna-api`: that is
+    deliberate, it adds roughly 1 MB, it emits a Python 3.15 `SyntaxWarning`, and OSV and
+    `pip-audit --strict --require-hashes` both report no advisories for it. The durable fix
+    is generic ARM via `azure-mgmt-resource`, tracked as #229.
+  - `azure-mgmt-managementgroups` stays on 2.x; the call site moved to the renamed
+    `ManagementGroupsMgmtClient`.
+  - `azure-mgmt-costmanagement` stays on 5.x; the call site moved to `values_property=`.
+    This one was a live defect, not just a type error: `values=` raised `TypeError` on every
+    cost query, caught by a handler that logged at debug level and blamed RBAC, so
+    `egress_cost_usd_mtd` was silently absent.
+  The remaining three diagnostics were fixed rather than recorded: `throttle.py` guarded a
+  `float(None)` whose `TypeError` was being swallowed to reach the same `0.0` (behaviour
+  unchanged), and `chat_agent.py` narrows caller-supplied messages through a typed
+  `_as_turn()` instead of `list[dict]`. The only two suppressions in the tree are per-line
+  `# ty: ignore[missing-attribute]` on one upstream packaging defect — `azure-ai-projects`
+  1.0.0 re-exports its patched `AIProjectClient` through a star import that `ty` will not
+  resolve — and the attribute they hide is asserted at runtime by the new guard.
+- **A guard now ties each declared bound to the SDK surface the code calls
+  (`tests/unit/test_sdk_surface_contract.py`).** Nothing in the repository compared the two,
+  which is how a bound could contradict the comment above it through a major bump. The suite
+  builds the real clients from the installed distributions, reads the real operation groups,
+  checks the installed version against **every** place `pyproject.toml` declares that package,
+  and fails when one package carries different bounds in two extras — the `api`/`enrichment`
+  divergence that let this ship. Mutation-proved: reinstating the 2.x bound fails it on both
+  the bound and the surface. It is a hand-maintained register of five surfaces, not a
+  derivation from the call sites.
 - **`370-registry-cleanup` now prunes a cosign signature or attestation together with its
   subject image, and only with it (T-718).** On a registry without the OCI 1.1 Referrers API,
   cosign stores each signature and attestation as its own *tag*, derived from the subject's
@@ -121,6 +174,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   covers deleting Docker Hub tags by hand.
 
 ### Removed
+- **The gitleaks CI job, which could not fail a build and was not scanning anything
+  (#161).** It was `continue-on-error: true` at both the job and the step, so it gated
+  nothing while reading as a control. Worse, it was inert: the image runs as root while an
+  Actions checkout is owned by another uid, so git refuses the bind-mounted work tree over
+  dubious ownership, gitleaks reports "0 commits scanned" and "no leaks found" and exits 0,
+  and the summary step then printed "No leaks detected". Reproduced locally 2026-12-12
+  against a full clone. It also never uploaded its SARIF anywhere, despite its own header
+  claiming "SARIF to Security tab".
+  The licensing premise was wrong too, and no spend was involved either way: the key belongs
+  to `gitleaks/gitleaks-action`, not the MIT-licensed CLI this job invoked, and it is free
+  and keyed to organization ownership rather than repository visibility. `detect-secrets`
+  remains the gate. gitleaks still runs as a local pre-commit hook and in CodeRabbit.
+  Two gaps this leaves open are now written down in `README.md` and `CLAUDE.md` instead of
+  being implied away, and tracked as #230: CI scans the working tree only and never history,
+  and `.secrets.baseline` has no `Base64HighEntropyString` or Anthropic/OpenAI plugin, so a
+  BYO AI key — the only secret this platform accepts through its UI — is caught only by
+  keyword proximity.
 - **19 `cna.*` modules that nothing reached are gone, and one is wired to the caller that
   should always have had it** (board
   [CORE T-714](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/169)).

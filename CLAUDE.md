@@ -202,7 +202,17 @@ or leave linked board issues open naming them — never leave one side implied.
   comment, because each repository files its own issues and pull requests on
   the one shared board. It gates nothing and must never fail an item.
 - **Every GitHub Action is pinned to a SHA digest.** `detect-secrets` fails the
-  build on any finding not in `.secrets.baseline`; `gitleaks` is advisory.
+  build on any finding not in `.secrets.baseline`, and is the only secret scan
+  in CI. `gitleaks` runs as a local pre-commit hook and in CodeRabbit
+  (`.coderabbit.yaml`) — its CI job was deleted (board CORE #161): it was
+  `continue-on-error` at both job and step, and the container ran as root over
+  a checkout owned by another uid, so git refused the work tree and it
+  reported "no leaks found" after scanning zero commits. Do not reinstate it
+  without proving it scans a non-zero number of commits. Two gaps remain open
+  and are tracked as board CORE #230: CI scans the working tree only, never
+  history, and `.secrets.baseline` has no `Base64HighEntropyString` or
+  Anthropic/OpenAI plugin, so a BYO AI key is caught only by keyword
+  proximity.
 - **Secrets** travel as GitHub secrets → OIDC / Key Vault / Secrets Manager →
   container secrets (injected by the appliances' Terraform). Never on a command
   line, never in a `workflow_dispatch` input, never committed.
@@ -214,7 +224,10 @@ or leave linked board issues open naming them — never leave one side implied.
   *different* agent verifies adversarially → findings folded → checks → docs →
   draft PR; humans merge. Definition of done in this repository, on the final
   tree — the gates `300-test-codebase` runs: `ruff check .` and
-  `ruff format --check .`; `pytest tests/unit/ --cov=cna --cov=apps
+  `ruff format --check .`; `ty check` (gating since board CORE #214 — it must
+  stay at "All checks passed!", and it runs in the `test` job because every
+  finding it has produced was a dependency-surface mismatch that only appears
+  with the azure-* SDKs installed); `pytest tests/unit/ --cov=cna --cov=apps
   --cov-fail-under=80`; `pre-commit run detect-secrets --all-files` (the hook
   rewrites line numbers in `.secrets.baseline` — stage it and re-run);
   `scripts/validate_documentation_model.py`, `scripts/validate_module_deps.py`

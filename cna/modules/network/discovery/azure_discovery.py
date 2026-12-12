@@ -377,14 +377,20 @@ class AzureDiscovery:
     def _collect_management_groups(self) -> list[ManagementGroup]:
         """Discover the full Management Group hierarchy from tenant root."""
         try:
-            from azure.mgmt.managementgroups import ManagementGroupsAPI
+            # Named ManagementGroupsAPI until azure-mgmt-managementgroups 2.0.0
+            # renamed the client (CHANGELOG 2.0.0: "Renamed client
+            # `ManagementGroupsAPI` to `ManagementGroupsMgmtClient`").
+            # ManagementGroupsOperations itself is unchanged; `get`'s `expand`
+            # and `recurse` became keyword-only, which the call below already
+            # satisfies. See board CORE #214.
+            from azure.mgmt.managementgroups import ManagementGroupsMgmtClient
         except ImportError:
             logger.warning(
                 "azure-mgmt-managementgroups not installed. Skipping MG hierarchy discovery."
             )
             return []
 
-        mg_client = ManagementGroupsAPI(self._cred)
+        mg_client = ManagementGroupsMgmtClient(self._cred)
         mg_list = []
         try:
             for mg in mg_client.management_groups.list():
@@ -1890,6 +1896,16 @@ class AzureDiscovery:
             for ds in _safe_list(mon.diagnostic_settings.list(resource_id)):
                 if getattr(ds, "workspace_id", None):
                     return True
+        # Deliberately no `except ImportError` here, unlike the sibling
+        # _obs_collect_* methods. They degrade symmetrically — an empty list, or
+        # counts left at 0/0. This one cannot: _obs_tally_diagnostics has already
+        # incremented `*_total` for the resource, so returning False on a missing
+        # SDK would publish "0 of N have diagnostics" when the truth is "not
+        # checked". analysis_engine.py raises a remediation finding per resource
+        # in that gap and ch5_resilience.j2 prints it, so the report would assert
+        # a control is absent that was never looked at. Letting ImportError reach
+        # _run_observability_scan's handler drops the whole observability block
+        # loudly instead, which is the honest failure. (board CORE #214)
         except AzureError as _e:
             logger.debug("Diagnostic settings query failed for %s: %s", resource_id, _e)
         return False
@@ -2300,7 +2316,11 @@ class AzureDiscovery:
                         dimensions=QueryComparisonExpression(
                             name="MeterCategory",
                             operator="In",
-                            values=["Virtual Network", "Bandwidth"],
+                            # `values` until azure-mgmt-costmanagement 5.0.0
+                            # renamed the instance variable to `values_property`
+                            # (CHANGELOG 5.0.0). Passing `values=` raises
+                            # TypeError on 5.x. See board CORE #214.
+                            values_property=["Virtual Network", "Bandwidth"],
                         )
                     ),
                 ),

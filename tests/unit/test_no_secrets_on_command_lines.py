@@ -1,0 +1,616 @@
+"""No credential is passed to a command as an argument, in any workflow (CORE #220).
+
+``CLAUDE.md``: "Secrets travel as GitHub secrets -> OIDC / Key Vault / Secrets Manager ->
+container secrets. Never on a command line, never in a ``workflow_dispatch`` input, never
+committed." Nothing enforced the first clause, and ``370-registry-cleanup.yml`` broke it in
+four places: the Docker Hub personal access token inside an inline ``curl -d "{…}"`` body,
+and the short-lived Hub JWT in three ``-H "Authorization: Bearer ${TOKEN}"`` arguments.
+``200-build-images.yml`` broke it once more, with the GitHub App installation token in the
+``repository_dispatch`` call. (Issue #220 says five and four; ``grep -c 'H "Authorization'``
+on the pre-change file says three. The counts here are the measured ones.)
+
+WHAT THIS GUARD ENFORCES, and what it does not. It enforces that no ``run:`` body passes a
+credential through one of the five shapes listed below. It is a static scanner, not a
+proof: taint tracking does not cross a ``$(…)`` substitution or a called script, and a
+command-line form nobody has written yet is not covered. Do not read a green run as "no
+credential can reach argv"; read it as "none of these five shapes is present".
+
+What the rule actually buys, stated precisely so nobody over-claims it: a value in ``argv``
+sits in ``/proc/<pid>/cmdline``, which is world-readable on the runner image, for the whole
+life of the process. It is therefore visible to every uid on the host and is what a ``ps``
+snapshot, a process-auditing agent, a crash dump or a diagnostic collector captures. It is
+**not** a defence against a hostile step in the same job: that step runs as the same uid and
+can read the environment block just as easily. Log masking is irrelevant either way — the
+exposure is the process table, not the log.
+
+Scope: ``.github/workflows/*.y{a,}ml`` and ``.github/actions/**/action.y{a,}ml``, every
+``run:`` body, this repository only. The guard is offline, standard library plus PyYAML,
+and layout-insensitive (it parses the YAML rather than grepping the file), so reindenting
+a step cannot silently disable it.
+
+Five prohibitions and four pins:
+
+* ``${{ secrets.* }}`` never appears inside a ``run:`` body — GitHub substitutes it
+  textually into the script file before the shell starts, so the value is on disk and in
+  ``argv`` the moment it is used as an argument.
+* no ``Authorization`` / ``Proxy-Authorization`` header is passed as an inline ``-H`` value.
+* no credential-bearing flag (``--password``, ``--registry-password``, ``--account-key``,
+  ``--token``, ``--key``, …) carries a credential-shaped value. ``-u`` and ``-p`` count
+  only on commands where they mean a credential.
+* no inline ``curl`` request body (``-d`` and friends) interpolates a credential-shaped
+  variable.
+* no URL carries a credential in its userinfo.
+* the fixed shapes in ``370`` and ``200`` are pinned positively, so a revert fails even if
+  one of the prohibitions above were later weakened.
+
+All three option spellings are understood — separated (``-H "x"``), attached (``-H"x"``)
+and ``=`` (``--header="x"``) — and a shell variable assigned a credential is tainted, so
+the indirection forms do not slip past. ``TestTheGuardItself`` runs every prohibition
+against purpose-built bad and good fixtures, including eight bypasses an independent
+review of the first version of this file produced. A guard that cannot fail is not a
+guard, and this repository has had guards that passed vacuously.
+
+``TestTheHereStringIsolatesEachCall`` adds the behavioural half: moving a header onto
+stdin makes curl drain stdin, which would eat the input of the ``while read`` loop the
+orphan-referrer DELETE runs in. That test executes the loop shape against a stand-in that
+really reads stdin, and carries a negative control so it cannot pass for the wrong reason.
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+
+from tests.unit.shell_support import assert_bash_available, needs_bash
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+WORKFLOW_DIR = REPO_ROOT / ".github" / "workflows"
+
+# ---------------------------------------------------------------------------
+# Vocabulary
+# ---------------------------------------------------------------------------
+
+#: A variable name that plausibly holds a credential. Deliberately narrow and explicit:
+#: a broad `_KEY` match would fire on `IMAGE_KEY` and `CACHE_KEY`, which are not secrets,
+#: and a guard that cries wolf gets exemptions bolted onto it until it means nothing.
+CREDENTIAL_NAME_RE = re.compile(
+    r"(?:TOKEN|SECRET|PASSWORD|PASSWD|APIKEY|API_KEY|PRIVATE_KEY|ACCOUNT_KEY"
+    r"|CREDENTIAL|SIGNING_KEY|(?<![A-Z])PAT(?![A-Z]))",
+    re.IGNORECASE,
+)
+
+#: `$NAME`, `${NAME}` or `${{ secrets.NAME }}`.
+VARIABLE_REF_RE = re.compile(
+    r"\$\{\{\s*secrets\.([A-Za-z_][\w]*)|\$\{([A-Za-z_][\w]*)|\$([A-Za-z_][\w]*)"
+)
+
+#: `${{ secrets.X }}` anywhere.
+SECRETS_CONTEXT_RE = re.compile(r"\$\{\{\s*secrets\.[A-Za-z_][\w]*\s*\}\}")
+
+#: Flags whose value is a credential by definition, whatever command they appear on.
+CREDENTIAL_FLAGS = (
+    "--password",
+    "--registry-password",
+    "--account-key",
+    "--account-password",
+    "--token",
+    "--auth-token",
+    "--api-key",
+    "--apikey",
+    "--secret",
+    "--secrets",
+    "--client-secret",
+    "--key",
+    "--user",
+)
+
+#: `-u` and `-p` are credential flags only on these commands. Unqualified they fire on
+#: `mkdir -p "$SECRETS_DIR"`, `sort -u "$TOKEN_LIST"` and `date -u`, and a guard that
+#: cries wolf gets exemptions bolted onto it until it means nothing — the same discipline
+#: the name vocabulary above already applies.
+SHORT_CREDENTIAL_FLAGS = ("-u", "-p")
+SHORT_FLAG_COMMANDS = ("curl", "docker", "mysql", "psql", "mongosh", "redis-cli")
+
+#: One shell word: unquoted characters and quoted segments, concatenated as the shell
+#: concatenates them. A plain `\S+` would read `-H"Authorization:` as one unrecognised
+#: word and miss the attached-option form entirely, which is a working curl invocation.
+WORD_RE = re.compile(r"""(?:[^\s"']|"(?:\\.|[^"\\])*"|'[^']*')+""")
+
+#: Userinfo in a URL: `https://x-access-token:$GH_TOKEN@host/…`.
+URL_USERINFO_RE = re.compile(r"[a-z][a-z0-9+.-]*://[^/\s\"']*:\$\{?\{?\s*[A-Za-z_]")
+
+#: Flags that carry a request body. `@`-prefixed values read from a file or stdin.
+DATA_FLAGS = ("--data-urlencode", "--data-binary", "--data-ascii", "--data-raw", "--data", "-d")
+
+#: Accepted indirection forms — the value is never an argument.
+STDIN_VALUE = "@-"
+SAFE_FLAG_SUFFIXES = ("-stdin",)
+
+
+def workflow_files() -> list[Path]:
+    """Every workflow, plus any composite action's steps.
+
+    Both suffixes and the composite-action tree are included because a guard whose value
+    is exhaustiveness must not have a silent hole: a `.yaml` workflow, or a `run:` inside
+    `.github/actions/*/action.yml`, executes exactly like the files that exist today.
+    """
+    roots = [WORKFLOW_DIR, REPO_ROOT / ".github" / "actions"]
+    found: list[Path] = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for suffix in ("*.yml", "*.yaml"):
+            found.extend(root.rglob(suffix))
+    return sorted(set(found))
+
+
+def strip_shell_comments(body: str) -> str:
+    """Drop whole-line shell comments.
+
+    Only whole-line comments: a trailing `# …` cannot be removed safely without a real
+    lexer (`curl "https://host/#frag"`), and leaving them in can only make the guard
+    stricter, never looser.
+    """
+    return "\n".join(line for line in body.splitlines() if not line.lstrip().startswith("#"))
+
+
+def _steps_of(document: dict) -> list[tuple[str, list]]:
+    """`(job name, steps)` for a workflow, or one entry for a composite action."""
+    if isinstance(document.get("jobs"), dict):
+        return [(name, (job or {}).get("steps") or []) for name, job in document["jobs"].items()]
+    runs = document.get("runs")
+    if isinstance(runs, dict) and isinstance(runs.get("steps"), list):
+        return [("runs", runs["steps"])]
+    return []
+
+
+def run_bodies(path: Path) -> list[tuple[str, str]]:
+    """`(step label, run body)` for every step in one workflow or composite action."""
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(document, dict):
+        return []
+    found: list[tuple[str, str]] = []
+    for group, steps in _steps_of(document):
+        for index, step in enumerate(steps):
+            body = (step or {}).get("run")
+            if isinstance(body, str):
+                label = f"{path.name}:{group}:{step.get('name') or f'step[{index}]'}"
+                found.append((label, body))
+    return found
+
+
+def all_run_bodies() -> list[tuple[str, str]]:
+    return [pair for path in workflow_files() for pair in run_bodies(path)]
+
+
+# ---------------------------------------------------------------------------
+# The prohibitions, each a pure function from a run body to located findings
+# ---------------------------------------------------------------------------
+
+
+def _tokenize(body: str) -> list[str]:
+    """Split a run body into shell-ish words, keeping quotes attached.
+
+    Not a shell parser — it does not need to be. It only has to keep a flag and the word
+    after it together, which is all three argv rules inspect.
+
+    Backslash escapes inside a double-quoted word are honoured, and that is load-bearing
+    rather than tidiness: the exact shape CORE #220 removed was
+    ``-d "{\\"identifier\\": …, \\"secret\\": \\"${DOCKERHUB_PERSONAL_TOKEN}\\"}"``. A naive
+    ``"[^"]*"`` ends the token at the first ``\\"`` and the guard sees ``-d '{\\'`` — no
+    credential, no finding. :func:`TestTheGuardItself.test_rejects_the_exact_shapes_this_change_removed`
+    pins that this does not happen.
+    """
+    return WORD_RE.findall(body)
+
+
+def _unquote(word: str) -> str:
+    if len(word) >= 2 and word[0] == word[-1] and word[0] in "\"'":
+        return word[1:-1]
+    return word
+
+
+def _flag_values(body: str, flags: tuple[str, ...]) -> list[tuple[str, str, str]]:
+    """`(flag, raw value, printable)` for every argument given to one of `flags`.
+
+    Handles the three spellings that are all valid and all reach `argv` identically:
+    separated (``-H "x"``), attached (``-H"x"``, ``-px``) and the ``=`` form
+    (``--header="x"``). All three were confirmed against curl 8.23.0 with
+    ``--libcurl``; an independent review of an earlier version of this guard found the
+    attached and ``=`` forms slipping through, because a naive whitespace split sees
+    ``-H"Authorization:`` as one unrecognised word.
+
+    A lone ``\\`` line-continuation token is skipped before pairing, because both
+    ``370`` and ``200`` write their curl calls across continued lines and the pair
+    would otherwise be ``("-H", "\\")``.
+    """
+    words = [w for w in _tokenize(strip_shell_comments(body)) if w != "\\"]
+    found: list[tuple[str, str, str]] = []
+    for index, word in enumerate(words):
+        for flag in flags:
+            value: str | None = None
+            if word == flag:
+                value = words[index + 1] if index + 1 < len(words) else ""
+            elif word.startswith(f"{flag}=") and flag.startswith("--"):
+                value = word[len(flag) + 1 :]
+            elif len(flag) == 2 and word.startswith(flag) and len(word) > 2:
+                value = word[2:]
+            if value is None:
+                continue
+            found.append((flag, _unquote(value), f"{flag} {value}".strip()))
+            break
+    return found
+
+
+def _command_words(body: str) -> set[str]:
+    """Every command-looking word in the body, for gating the short flags."""
+    return {w for w in _tokenize(strip_shell_comments(body)) if re.fullmatch(r"[a-z][\w.-]*", w)}
+
+
+def find_secrets_context(body: str) -> list[str]:
+    """`${{ secrets.X }}` inside a run body."""
+    return [m.group(0) for m in SECRETS_CONTEXT_RE.finditer(strip_shell_comments(body))]
+
+
+def _credential_variables(body: str) -> set[str]:
+    """Shell variables assigned something credential-shaped, so later uses count too.
+
+    ``AUTH="Authorization: Bearer ${TOKEN}"; curl -H "$AUTH" "$URL"`` is the most
+    natural way a maintainer reintroduces this defect once the URL and headers get
+    long, and without this pass neither the Authorization rule (no literal next to
+    ``-H``) nor the name rule (``$AUTH`` is not credential-shaped) can see it.
+    """
+    tainted: set[str] = set()
+    for _ in range(3):  # resolve a short chain of assignments; converges immediately
+        before = len(tainted)
+        for match in re.finditer(
+            r"^\s*([A-Za-z_][\w]*)=(.*)$", strip_shell_comments(body), re.MULTILINE
+        ):
+            name, value = match.group(1), match.group(2)
+            if CREDENTIAL_NAME_RE.search(name):
+                tainted.add(name)
+            elif re.search(r"(?i)(proxy-)?authorization\s*:", value):
+                tainted.add(name)
+            elif _references_credential(value, tainted):
+                tainted.add(name)
+        if len(tainted) == before:
+            break
+    return tainted
+
+
+def find_authorization_header_arguments(body: str) -> list[str]:
+    """An `Authorization:` header passed as an inline `-H` / `--header` value."""
+    tainted = _credential_variables(body)
+    findings = []
+    for _flag, raw, printable in _flag_values(body, ("-H", "--header")):
+        if raw == STDIN_VALUE or raw.startswith("@"):
+            continue
+        if re.match(r"(?i)\s*(proxy-)?authorization\s*:", raw) or _references_credential(
+            raw, tainted
+        ):
+            findings.append(printable)
+    return findings
+
+
+def find_credential_flag_arguments(body: str) -> list[str]:
+    """A credential-shaped value handed to a credential-bearing flag."""
+    tainted = _credential_variables(body)
+    flags = CREDENTIAL_FLAGS
+    if _command_words(body) & set(SHORT_FLAG_COMMANDS):
+        flags = flags + SHORT_CREDENTIAL_FLAGS
+    findings = []
+    for flag, raw, printable in _flag_values(body, flags):
+        if any(flag.endswith(suffix) for suffix in SAFE_FLAG_SUFFIXES):
+            continue
+        if raw == STDIN_VALUE or raw.startswith("@"):
+            continue
+        if SECRETS_CONTEXT_RE.search(raw) or _references_credential(raw, tainted):
+            findings.append(printable)
+    return findings
+
+
+def find_credential_request_bodies(body: str) -> list[str]:
+    """An inline `curl` request body that interpolates a credential-shaped variable."""
+    tainted = _credential_variables(body)
+    findings = []
+    for _flag, raw, printable in _flag_values(body, DATA_FLAGS):
+        if raw == STDIN_VALUE or raw.startswith("@"):
+            continue
+        if SECRETS_CONTEXT_RE.search(raw) or _references_credential(raw, tainted):
+            findings.append(printable)
+    return findings
+
+
+def find_credentials_in_urls(body: str) -> list[str]:
+    """A credential in a URL's userinfo, e.g. `https://x-access-token:$GH_TOKEN@host/r`.
+
+    The whole URL is one `argv` element, so this is the same exposure by another route.
+    """
+    tainted = _credential_variables(body)
+    findings = []
+    for word in _tokenize(strip_shell_comments(body)):
+        raw = _unquote(word)
+        if URL_USERINFO_RE.search(raw) and (
+            SECRETS_CONTEXT_RE.search(raw) or _references_credential(raw, tainted)
+        ):
+            findings.append(raw)
+    return findings
+
+
+def _references_credential(text: str, tainted: frozenset[str] | set[str] = frozenset()) -> bool:
+    for match in VARIABLE_REF_RE.finditer(text):
+        name = next(group for group in match.groups() if group)
+        if CREDENTIAL_NAME_RE.search(name) or name in tainted:
+            return True
+    return False
+
+
+PROHIBITIONS = {
+    "a ${{ secrets.* }} interpolation inside a run body": find_secrets_context,
+    "an Authorization header as an inline -H argument": find_authorization_header_arguments,
+    "a credential-shaped value after a credential flag": find_credential_flag_arguments,
+    "a credential-shaped variable inside an inline request body": find_credential_request_bodies,
+    "a credential in a URL's userinfo": find_credentials_in_urls,
+}
+
+
+# ---------------------------------------------------------------------------
+# The repository must obey every prohibition
+# ---------------------------------------------------------------------------
+
+
+class TestEveryWorkflow:
+    def test_there_are_workflows_and_run_bodies_to_scan(self) -> None:
+        """A scanner that scans nothing passes vacuously."""
+        assert len(workflow_files()) >= 6, workflow_files()
+        bodies = all_run_bodies()
+        assert len(bodies) >= 20, len(bodies)
+        scanned = {label.split(":", 1)[0] for label, _ in bodies}
+        assert "370-registry-cleanup.yml" in scanned
+        assert "200-build-images.yml" in scanned
+
+    @pytest.mark.parametrize("label,body", all_run_bodies(), ids=[p[0] for p in all_run_bodies()])
+    @pytest.mark.parametrize("description", list(PROHIBITIONS))
+    def test_run_body_keeps_credentials_off_the_command_line(
+        self, description: str, label: str, body: str
+    ) -> None:
+        findings = PROHIBITIONS[description](body)
+        assert not findings, (
+            f"{label} contains {description}: {findings}. "
+            "Pass the value through stdin instead (`-H @-`, `-d @-`, `--password-stdin`) "
+            "or an environment variable the tool documents. See CORE #220 and CLAUDE.md."
+        )
+
+
+# ---------------------------------------------------------------------------
+# Positive pins: the fixed shapes must stay fixed
+# ---------------------------------------------------------------------------
+
+
+def _step_body(workflow: str, needle: str) -> str:
+    for _label, body in run_bodies(WORKFLOW_DIR / workflow):
+        if needle in body:
+            return body
+    raise AssertionError(f"no step in {workflow} contains {needle!r}")
+
+
+class TestTheFixedShapesArePinned:
+    def test_370_builds_the_auth_body_with_jq_reading_the_environment(self) -> None:
+        body = _step_body("370-registry-cleanup.yml", "hub.docker.com/v2/auth/token")
+        # jq reads `env.*`, so neither the username nor the PAT is a jq argument either —
+        # `--arg secret "$TOKEN"` would have put the value straight back into argv.
+        assert "env.DOCKERHUB_PERSONAL_TOKEN" in body
+        assert "env.DOCKERHUB_PERSONAL_USERNAME" in body
+        assert "--arg" not in body.split("auth/token")[0].rsplit("jq -nc", 1)[-1]
+        assert "-d @-" in body
+
+    def test_370_reads_every_bearer_header_from_stdin(self) -> None:
+        body = _step_body("370-registry-cleanup.yml", "hub.docker.com/v2/auth/token")
+        source = strip_shell_comments(body)
+        # Three authenticated GET/DELETE calls take their header from stdin: the paged
+        # listing in `fetch_all_tags`, the image-tag DELETE and the orphan-referrer
+        # DELETE. (The auth POST is the fourth credential site and uses `-d @-`.)
+        assert source.count("-H @-") == 3, source.count("-H @-")
+        assert source.count('<<<"Authorization: Bearer ${TOKEN}"') == 3
+        assert 'Bearer ${TOKEN}"' not in source.replace('<<<"Authorization: Bearer ${TOKEN}"', "")
+
+    def test_370_keeps_the_response_code_split_byte_identical(self) -> None:
+        """The existing guards depend on `-w "\\n%{http_code}"` + `sed '$d'` (issue step 3)."""
+        body = _step_body("370-registry-cleanup.yml", "hub.docker.com/v2/auth/token")
+        assert body.count(r'-w "\n%{http_code}"') == 2
+        assert 'AUTH_STATUS=$(tail -n1 <<<"$AUTH_RESPONSE")' in body
+        assert "AUTH_BODY=$(sed '$d' <<<\"$AUTH_RESPONSE\")" in body
+        assert 'page_status=$(tail -n1 <<<"$page")' in body
+        assert "page_body=$(sed '$d' <<<\"$page\")" in body
+
+    def test_200_reads_the_dispatch_token_from_stdin(self) -> None:
+        body = _step_body("200-build-images.yml", "/dispatches")
+        source = strip_shell_comments(body)
+        assert "-H @-" in source
+        assert '<<<"Authorization: Bearer $GH_TOKEN"' in source
+
+
+# ---------------------------------------------------------------------------
+# The guard itself must be able to fail
+# ---------------------------------------------------------------------------
+
+BAD_SECRETS_CONTEXT = [
+    'curl -H "Authorization: Bearer ${{ secrets.GH_TOKEN }}" "$URL"',
+    'echo "${{ secrets.DOCKERHUB_PERSONAL_TOKEN }}" | docker login --password-stdin',
+]
+
+BAD_AUTHORIZATION_HEADERS = [
+    'curl -s -H "Authorization: Bearer ${TOKEN}" "$URL"',
+    "curl -s -H 'Authorization: Basic abc' \"$URL\"",
+    'curl --header "authorization: Bearer $TOKEN" "$URL"',
+    'curl -H "Proxy-Authorization: Bearer $TOKEN" "$URL"',
+    # Found by an independent review of this guard. The first two are working curl
+    # invocations (confirmed against curl 8.23.0 with --libcurl) that an earlier
+    # version of this file did not see; the third is the shape a maintainer reaches
+    # for once the header list gets long; the fourth is this repository's own house
+    # style for continued lines.
+    'curl -sS -H"Authorization: Bearer $TOKEN" "$URL"',
+    'curl -sS --header="Authorization: Bearer $TOKEN" "$URL"',
+    'AUTH="Authorization: Bearer ${TOKEN}"\ncurl -H "$AUTH" "$URL"',
+    'curl -sS -X DELETE \\\n  -H \\\n  "Authorization: Bearer ${TOKEN}" \\\n  "$URL"',
+]
+
+BAD_URL_CREDENTIALS = [
+    "git clone https://x-access-token:$GH_TOKEN@github.com/owner/repo.git",
+    'curl "https://user:${DOCKERHUB_PERSONAL_TOKEN}@hub.docker.com/v2/"',
+]
+
+BAD_CREDENTIAL_FLAGS = [
+    'docker login -u "$USER" -p "$DOCKERHUB_TOKEN" docker.io',
+    'az containerapp job create --secrets "db-url=$DB_PASSWORD"',
+    'az storage container create --account-key "$ACCOUNT_KEY"',
+    'curl -u "user:$DOCKERHUB_PERSONAL_TOKEN" "$URL"',
+    'gh auth login --token "$GH_TOKEN"',
+    'something --client-secret "${{ secrets.AZURE_CLIENT_SECRET }}"',
+    # Attached short option, also found by the independent review.
+    "docker login -p$DOCKERHUB_TOKEN -u me docker.io",
+    'cosign sign --key "$SIGNING_KEY" img@sha256:aa',
+]
+
+BAD_REQUEST_BODIES = [
+    'curl -X POST -d "{\\"secret\\": \\"${DOCKERHUB_PERSONAL_TOKEN}\\"}" "$URL"',
+    'curl --data "password=$DB_PASSWORD" "$URL"',
+    'curl --data-raw "{\\"t\\":\\"$API_KEY\\"}" "$URL"',
+]
+
+GOOD_BODIES = [
+    'curl -s -H @- "$URL" <<<"Authorization: Bearer ${TOKEN}"',
+    "jq -nc '{secret: env.DOCKERHUB_PERSONAL_TOKEN}' | curl -X POST -d @- \"$URL\"",
+    'echo "$DOCKERHUB_TOKEN" | docker login --username "$USER" --password-stdin',
+    'curl -d "$PAYLOAD" -H "Accept: application/json" "$URL"',
+    'curl -H "X-GitHub-Api-Version: 2022-11-28" "$URL"',
+    'if [ -z "$SCOUT_PAT" ]; then echo "::error::missing"; exit 1; fi',
+    'az containerapp job create --yaml "$MIGRATE_YAML"',
+    'curl -d @/tmp/body.json "$URL"',
+    '# curl -H "Authorization: Bearer $TOKEN" — only a comment, never executed',
+    'curl -u "$USERNAME:$USER_EMAIL" "$URL"',
+    # `-u` and `-p` must stay quiet away from the commands where they mean a
+    # credential. An independent review produced all three from this repository's own
+    # idioms; a guard that fires on these gets exemptions bolted onto it until it
+    # means nothing.
+    'mkdir -p "$SECRETS_DIR"',
+    'sort -u "$TOKEN_LIST" > out',
+    'cmp -u "$SECRETS_BASELINE" new',
+    "date -u +%s",
+    'echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin',
+    "git clone https://github.com/owner/repo.git",
+]
+
+
+class TestTheGuardItself:
+    @pytest.mark.parametrize("body", BAD_SECRETS_CONTEXT)
+    def test_rejects_a_secrets_context_in_a_run_body(self, body: str) -> None:
+        assert find_secrets_context(body)
+
+    @pytest.mark.parametrize("body", BAD_AUTHORIZATION_HEADERS)
+    def test_rejects_an_inline_authorization_header(self, body: str) -> None:
+        assert find_authorization_header_arguments(body)
+
+    @pytest.mark.parametrize("body", BAD_CREDENTIAL_FLAGS)
+    def test_rejects_a_credential_flag_value(self, body: str) -> None:
+        assert find_credential_flag_arguments(body) or find_secrets_context(body)
+
+    @pytest.mark.parametrize("body", BAD_REQUEST_BODIES)
+    def test_rejects_an_inline_request_body_carrying_a_credential(self, body: str) -> None:
+        assert find_credential_request_bodies(body)
+
+    @pytest.mark.parametrize("body", BAD_URL_CREDENTIALS)
+    def test_rejects_a_credential_in_a_url(self, body: str) -> None:
+        assert find_credentials_in_urls(body)
+
+    @pytest.mark.parametrize("body", GOOD_BODIES)
+    def test_accepts_the_stdin_and_indirection_forms(self, body: str) -> None:
+        for description, rule in PROHIBITIONS.items():
+            assert not rule(body), f"{description} fired on an acceptable body: {body}"
+
+    def test_rejects_the_exact_shapes_this_change_removed(self) -> None:
+        """The five call sites named in CORE #220, as they stood before the fix."""
+        before_auth = (
+            'AUTH_RESPONSE=$(curl -s -w "\\n%{http_code}" -H "Content-Type: application/json" '
+            '-X POST -d "{\\"identifier\\": \\"${DOCKERHUB_PERSONAL_USERNAME}\\", '
+            '\\"secret\\": \\"${DOCKERHUB_PERSONAL_TOKEN}\\"}" https://hub.docker.com/v2/auth/token)'
+        )
+        before_listing = (
+            'page=$(curl -s -w "\\n%{http_code}" -H "Authorization: Bearer ${TOKEN}" "$url")'
+        )
+        assert find_credential_request_bodies(before_auth)
+        assert find_authorization_header_arguments(before_listing)
+
+    def test_comment_stripping_does_not_hide_a_real_command(self) -> None:
+        body = 'echo ok  # curl -H "Authorization: Bearer $TOKEN"\ncurl -H "Authorization: Bearer $TOKEN" "$URL"'
+        # The trailing comment is deliberately NOT stripped (that would need a lexer),
+        # so this body is rejected twice over rather than missed.
+        assert len(find_authorization_header_arguments(body)) >= 1
+
+    def test_the_variable_indirection_pass_converges(self) -> None:
+        body = 'A="$DOCKERHUB_PERSONAL_TOKEN"\nB="$A"\ncurl -H "Authorization: Bearer $B" "$URL"'
+        assert _credential_variables(body) >= {"A", "B"}
+
+    def test_the_tokenizer_keeps_a_quoted_value_with_its_flag(self) -> None:
+        assert _tokenize('curl -H "a b" x') == ["curl", "-H", '"a b"', "x"]
+        assert _unquote('"a b"') == "a b"
+
+
+# ---------------------------------------------------------------------------
+# The behavioural half: moving a header to stdin must not eat a loop's input
+# ---------------------------------------------------------------------------
+
+
+class TestTheHereStringIsolatesEachCall:
+    """`-H @-` makes curl read ALL of stdin, which is the hazard the fix creates.
+
+    `370`'s orphan-referrer DELETE lives inside `while read -r tag; … done < <(comm …)`.
+    Without a per-call stdin redirection, curl would drain the whole `comm` output on the
+    first iteration and the loop would delete exactly one tag — a silent, partial prune.
+    The structural tests above can only count the here-strings; this one executes the
+    shape against a stand-in that really does read stdin, which is what proves the
+    isolation. (`tests/unit/test_registry_cleanup_orphans.py`'s fake curl never reads
+    stdin, so it cannot see this class of bug.)
+
+    Needs only bash — no `jq` — so it runs wherever a usable shell exists, and under CI
+    `needs_bash` does not skip.
+    """
+
+    SCRIPT = """
+    set -euo pipefail
+    TOKEN="jwt-value"
+    # A stand-in for curl that behaves as `-H @-` does: it drains stdin.
+    fake_curl() { cat >/dev/null; echo "called"; }
+    count=0
+    while read -r tag; do
+      [ -n "$tag" ] || continue
+      count=$((count + 1))
+      fake_curl %s >/dev/null
+    done < <(printf 'tag-a\\ntag-b\\ntag-c\\n')
+    echo "iterations=$count"
+    """
+
+    @needs_bash
+    def test_the_loop_completes_every_iteration_with_the_here_string(self) -> None:
+        bash = assert_bash_available()
+        script = self.SCRIPT % '-H @- <<<"Authorization: Bearer ${TOKEN}"'
+        result = subprocess.run(
+            [bash, "-c", script], capture_output=True, text=True, timeout=60, check=False
+        )
+        assert result.returncode == 0, result.stderr
+        assert "iterations=3" in result.stdout, result.stdout
+
+    @needs_bash
+    def test_without_the_here_string_the_loop_is_eaten(self) -> None:
+        """The negative control. If this ever reports 3, the test above proves nothing."""
+        bash = assert_bash_available()
+        script = self.SCRIPT % "-H @-"
+        result = subprocess.run(
+            [bash, "-c", script], capture_output=True, text=True, timeout=60, check=False
+        )
+        assert result.returncode == 0, result.stderr
+        assert "iterations=1" in result.stdout, result.stdout

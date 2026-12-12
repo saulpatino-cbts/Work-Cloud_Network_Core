@@ -3,9 +3,22 @@
 // them with a digest; this hook logs the full error + digest to stderr as one
 // JSON line so Container Apps / Log Analytics can correlate the digest a user
 // reports with the real message.
+//
+// CORE #219 — THE ONLY PLACE THIS APPLICATION LOGS INBOUND REQUEST HEADERS.
+// Next.js types the `request` parameter as
+// `{ path: string; method: string; headers: { [key: string]: string | string[] } }`
+// (https://nextjs.org/docs/app/api-reference/file-conventions/instrumentation,
+// read 2026-12-12), so the whole header set — including the AWS appliance's
+// CloudFront→ALB origin-verify secret, which an ALB cannot strip and which
+// therefore arrives on every request — is in scope here for free. It goes
+// through `safeRequestHeaders`, which emits an allow-list and nothing else.
+// `lib/log-redaction.guard.test.ts` fails the build if any shipped file under
+// `apps/cna-web` logs headers without it.
+import { safeRequestHeaders } from "@/lib/log-redaction";
+
 export async function onRequestError(
   err: unknown,
-  request: { path: string; method: string },
+  request: { path: string; method: string; headers?: Record<string, string | string[]> },
   context: { routerKind: string; routePath: string; routeType: string },
 ) {
   const error = err instanceof Error ? err : new Error(String(err));
@@ -20,6 +33,10 @@ export async function onRequestError(
       method: request.method,
       route: context.routePath,
       routeType: context.routeType,
+      // Allow-listed request headers only, plus a count of what was withheld.
+      // Called inline on purpose: the guard test requires the redaction call
+      // to appear inside the logging call, so an alias cannot slip past it.
+      requestHeaders: safeRequestHeaders(request.headers ?? {}),
     }),
   );
 }

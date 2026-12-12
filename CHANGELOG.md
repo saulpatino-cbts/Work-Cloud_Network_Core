@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Dependabot alert 83 (low, `minimatch`): the `minimatch@^10` override pinned 11.0.8, which is inside the
+  vulnerable range `>= 11.0.6, <= 11.0.9`. Both selector overrides now pin 11.0.12, so every resolved
+  `minimatch` 11.x in `apps/cna-web` is patched. The nested 3.1.5 copy that `eslint-config-next` needs is
+  untouched; it is outside the advisory's range. `npm audit` reports 0 vulnerabilities and the repository's
+  Dependabot alert list is now empty across every ecosystem (CORE T-204).
+
 ### Fixed
 - **`200-build-images` now verifies that every tag it applied resolves to the digest that
   was signed (T-722).** `docker buildx imagetools create` exiting 0 says the registry

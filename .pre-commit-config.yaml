@@ -120,61 +120,36 @@ repos:
   # pinned in pyproject.toml's `dev` group — no second place to bump, and no
   # third-party rev to pin.
   #
-  # NOT gating. T-402 is explicit that ignore lists must not be widened to
-  # force a green first run, and nothing here is suppressed to get the count
-  # down: the run that was 96 diagnostics was fixed, not silenced.
+  # GATING since board CORE #214. `ty check cna/` exits 0 — "All checks
+  # passed!" — against the locked environment (`uv sync --locked --all-extras
+  # --all-groups`, ty 0.0.107, verified 2026-12-12). It reached 0 by fixing
+  # the causes, not by widening an ignore list: nothing is suppressed here,
+  # `[tool.ty]` in pyproject.toml still sets no rule overrides, and the two
+  # `# ty: ignore[missing-attribute]` comments in foundry_agent_client.py are
+  # per-line, carry the reason, and cover one upstream packaging defect —
+  # azure-ai-projects 1.0.0's `__init__.py` rebinds `AIProjectClient` to the
+  # unpatched generated class after its `TYPE_CHECKING` import of the patched
+  # one, so no checker can see `.agents`. That the attribute does exist is
+  # asserted against the installed distribution by
+  # tests/unit/test_sdk_surface_contract.py, which also fails if a dependency
+  # bound ever drifts away from the SDK surface the code calls again — the
+  # drift that produced the ten diagnostics this paragraph used to list.
   #
-  # Re-verified 2026-12-12 (board CORE T-410) against the locked environment —
-  # `uv sync --locked --all-extras --all-groups`, ty 0.0.107 — not against a
-  # drifted developer venv. `ty check cna/` exits 1 with **10** diagnostics, not
-  # the 2 this comment previously claimed, and none of the 10 is the
-  # lazy-import stub artifact it described. They are:
+  # Keep it at zero. A new diagnostic is a defect to fix, not a count to
+  # record here.
   #
-  #   4  missing-attribute, foundry_agent_client.py:134,136,137,159 —
-  #      `AgentsOperations` has no `.threads` / `.messages` / `.runs`. The lock
-  #      installs azure-ai-projects 2.11.0, matching the declared
-  #      `>=2.11.0,<3`; on 2.x `AIProjectClient.agents` is `AgentsOperations`,
-  #      which does not carry that operation surface. The comment above that
-  #      dependency in pyproject.toml still opens "Pinned to 1.x deliberately"
-  #      and says those calls raise AttributeError against 2.x, while the
-  #      constraint below it is the 2.x range — so this is not checker noise,
-  #      it is a shipped code path contradicted by its own declared bound, and
-  #      `azure-ai-agents>=1.1.0,<2` beside it is dead weight. Tracked
-  #      separately; not touched here.
-  #   3  azure_discovery.py:370, 1864, 2274 — `ManagementGroupsAPI`,
-  #      `MonitorManagementClient.diagnostic_settings` and the
-  #      `QueryComparisonExpression` signature. The `enrichment` extra's
-  #      comment names these three exact renames/removals as 2.x / 7.x / 5.x
-  #      changes, and the bounds install those majors. Note that
-  #      azure-mgmt-monitor is in the `api` extra too, so the
-  #      `diagnostic_settings` one is in the shipped cna-api image, not only on
-  #      an optional path.
-  #   2  invalid-argument-type, chat_agent.py:847,871 — `list[dict]` turn lists
-  #      passed where the anthropic and openai SDKs want their TypedDict
-  #      message params. Fixable in this repository, but it is a typing change
-  #      to the chat plumbing, not part of this chore.
-  #   1  invalid-argument-type, throttle.py:239 — `float(value)` on
-  #      `Unknown | None`. The line carries a mypy-style
-  #      `# type: ignore[arg-type]`, which ty does not read (it reads
-  #      `# ty: ignore[...]`). Porting it would arguably be parity with a
-  #      suppression that already exists rather than a widened ignore list, but
-  #      it would still be silencing rather than fixing, so it was left alone.
-  #
-  # Recorded as accepted per T-410's own instruction. The condition that clears
-  # it: the SDK surfaces the code calls (azure-ai-projects, and the three
-  # azure-mgmt-* packages) are reconciled with the declared majors.
-  # Run the hook with:
-  #
-  #     pre-commit run ty --hook-stage manual --all-files
-  #
-  # When the count reaches 0, delete the `stages:` line so it gates like the
-  # rest, and drop this paragraph.
+  # Prerequisite, same as the three validate_* hooks above and not free: run
+  # pre-commit with this project's venv activated. `ty check` takes no
+  # `--python`, so it resolves whatever `VIRTUAL_ENV` points at. From a git
+  # worktree, or a shell still holding another checkout's `VIRTUAL_ENV`, it
+  # will confidently report diagnostics for that other environment's
+  # dependency versions. If this hook fails and the diagnostics are all
+  # `missing-attribute` on azure-* SDKs, check `VIRTUAL_ENV` before the code.
   - repo: local
     hooks:
       - id: ty
-        name: ty (type check — not yet gating, see TODO.md T-410)
+        name: ty (type check)
         entry: ty check
         language: system
         pass_filenames: false
         always_run: true
-        stages: [manual]

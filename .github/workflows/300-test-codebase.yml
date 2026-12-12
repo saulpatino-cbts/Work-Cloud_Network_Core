@@ -4,7 +4,7 @@
 #   - Python 3.15 only: every Python image ships python:3.15.2-slim-trixie, so no other interpreter is deployed
 #   - pip cache via actions/cache (60-80% faster installs)
 #   - Coverage XML generated in the Python 3.15 job
-#   - Secret scanning runs gitleaks directly to avoid Node.js action runtime warnings
+#   - Secret scanning is detect-secrets only, and it gates (board CORE #161)
 #   - ruff jobs split: check + format are separate steps with annotations
 #   - module-dependency-check now also runs on PRs (was push-only)
 #   - Job timeout-minutes set on every job (prevent runaway billing)
@@ -38,52 +38,29 @@ permissions:
 jobs:
 
   # ------------------------------------------------------------------
-  # 1. Secret scanning — full history, SARIF to Security tab
+  # 1. Secret scanning — detect-secrets, gating (board CORE #161)
   # ------------------------------------------------------------------
-  secret-scan:
-    name: Secret Scanning
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    continue-on-error: true  # gitleaks requires paid license on private repos — non-blocking
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          fetch-depth: 0
-      - name: Run gitleaks
-        continue-on-error: true
-        run: |
-          docker run --rm \
-            -v "$PWD:/repo" \
-            zricethezav/gitleaks:v8.30.1 \
-            detect --source=/repo --no-banner --redact --report-format sarif --report-path /repo/gitleaks-results.sarif
-      - name: Secret scanning summary
-        if: always()
-        run: |
-          echo "## Secret Scanning summary" >> "$GITHUB_STEP_SUMMARY"
-          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
-          from pathlib import Path
-          import json
-
-          sarif = Path("gitleaks-results.sarif")
-          if not sarif.exists():
-              print("gitleaks-results.sarif was not generated.")
-              raise SystemExit(1)
-
-          data = json.loads(sarif.read_text())
-          results = data.get("runs", [{}])[0].get("results", [])
-          if results:
-              print(f"{len(results)} potential secret finding(s) detected. Review gitleaks-results.sarif locally.")
-          else:
-              print("No leaks detected ✅")
-          PY
-
-  # ------------------------------------------------------------------
-  # 1b. Secret scanning — detect-secrets, gating (TODO.md T-411)
-  # ------------------------------------------------------------------
-  # The gitleaks job above is `continue-on-error: true` because gitleaks needs a
-  # paid licence on private repos. That left the repository with no secret scan
-  # that could fail a build — a control that reads as present in the config and
-  # is not. detect-secrets needs no licence, so this job gates.
+  # This is the repository's only secret scan in CI, and it gates.
+  #
+  # A gitleaks job used to sit above it, `continue-on-error: true` at both the
+  # job and the step, justified by "gitleaks requires paid license on private
+  # repos". That justification was wrong: the licence key belongs to
+  # gitleaks/gitleaks-action, is required for organization-owned repositories
+  # rather than private ones, and is free; this job invoked the MIT-licensed
+  # Docker image directly and needed no key at all.
+  #
+  # It was removed rather than made gating (board CORE #161) because it was not
+  # merely non-blocking, it was inert. The image runs as root while an Actions
+  # checkout is owned by uid 1001, so git refuses the bind-mounted work tree
+  # over dubious ownership; gitleaks then reports "0 commits scanned", "no
+  # leaks found" and exit 0, and the summary step printed "No leaks detected".
+  # Reproduced locally 2026-12-12 against a full clone of this branch. It also
+  # never uploaded its SARIF anywhere, despite its own header claiming "SARIF
+  # to Security tab". A control that manufactures a green signal out of an
+  # unscanned repository is worse than no control.
+  #
+  # gitleaks still runs as a local pre-commit hook (.pre-commit-config.yaml),
+  # where it is neither root nor bind-mounted. detect-secrets is the gate.
   #
   # It runs the hook through pre-commit rather than invoking detect-secrets
   # directly, so the file exclusions live in exactly one place
@@ -169,7 +146,7 @@ jobs:
     name: Unit Tests (Python 3.15)
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    needs: [lint]  # secret-scan is non-blocking (continue-on-error)
+    needs: [lint]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
@@ -186,6 +163,16 @@ jobs:
         # api installs fastapi/uvicorn/psycopg2-binary so the apps/cna-api
         # TestClient tests actually run in CI instead of skipping silently (TEST-001).
         run: pip install -e .[dev,enrichment,api]
+      - name: ty (type check)
+        # Gating since board CORE #214, which cleared the last ten diagnostics.
+        # It runs here rather than in `lint` on purpose: every finding it ever
+        # produced was a dependency-surface mismatch, so it is only meaningful
+        # in a job that has the azure-* SDKs installed. This step resolves them
+        # from the bounds in pyproject.toml, so a bound that no longer provides
+        # the surface the code calls fails CI instead of being discovered later.
+        # tests/unit/test_sdk_surface_contract.py asserts the same contract at
+        # runtime, including the one case no checker can see.
+        run: ty check
       - name: Run tests with coverage
         # --cov=apps counts the API/router code the TestClient tests now exercise
         # in the same gate as the cna package (TEST-001).

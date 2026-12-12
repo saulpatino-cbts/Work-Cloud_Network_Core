@@ -130,7 +130,24 @@ class FoundryAgentClient:
         thread_id = None
         try:
             project = AIProjectClient(endpoint=self._endpoint, credential=DefaultAzureCredential())
-            agents = project.agents
+            # The suppression below is narrow and deliberate, not a silenced
+            # real failure. In azure-ai-projects 1.0.0 the name `AIProjectClient`
+            # is bound three times in `__init__.py`: under `if TYPE_CHECKING:`
+            # from `._patch`, then from `._client` (the generated class, which
+            # has no `agents`), then unconditionally again by `from ._patch
+            # import *` — and `__all__` is assembled at runtime by
+            # `__all__.extend([...])`. ty does not resolve the patched class
+            # through that star re-export and reports `missing-attribute`.
+            # Verified 2026-12-12 against the installed 1.0.0:
+            # `AIProjectClient.__mro__[0]` is
+            # `azure.ai.projects._patch.AIProjectClient`, and `_patch.py` defines
+            # `agents` as a property returning `azure.ai.agents.AgentsClient`.
+            # (`patch_sdk()` itself is a no-op — its body is only a docstring —
+            # so it is the star import that makes the subclass reachable.)
+            # The attribute really existing is asserted against the installed
+            # distribution by tests/unit/test_sdk_surface_contract.py, so this
+            # suppression cannot hide a genuine break.
+            agents = project.agents  # ty: ignore[missing-attribute]
             thread = agents.threads.create()
             thread_id = thread.id
             agents.messages.create(thread_id=thread_id, role="user", content=prompt)
@@ -156,7 +173,8 @@ class FoundryAgentClient:
             # Best-effort thread cleanup; never mask the real error.
             if project is not None and thread_id is not None:
                 try:
-                    project.agents.threads.delete(thread_id)
+                    # Same upstream `__init__.py` binding order as above.
+                    project.agents.threads.delete(thread_id)  # ty: ignore[missing-attribute]
                 except Exception:  # noqa: BLE001 — cleanup is best-effort
                     logger.debug("Could not delete Foundry thread %s", thread_id)
 

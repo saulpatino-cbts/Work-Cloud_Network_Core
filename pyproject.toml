@@ -12,13 +12,48 @@ dependencies = [
     "rich>=15.0.0",
     "boto3>=1.44.19",
     "azure-identity>=1.27.1",
-    # Pinned to 1.x deliberately (TODO.md T-413). FoundryAgentClient drives
+    # Pinned to 1.x deliberately (board CORE #214). FoundryAgentClient drives
     # agents.threads / .messages / .runs, which is the 1.x surface; 2.x replaced
     # it entirely and every one of those calls raises AttributeError against it.
     # In 1.x, AIProjectClient.agents returns an AgentsClient from the separate
     # azure-ai-agents package, so that must be declared too — it is what actually
     # provides the operations.
-    "azure-ai-projects>=2.11.0,<3",       # Foundry Agent Service: recommendation enrichment
+    #
+    # The bound had drifted to `>=2.11.0,<3` while this comment still said 1.x,
+    # so the declaration contradicted both the comment and the code. Verified
+    # 2026-12-12 against the actually installed distributions, not from memory:
+    #   * azure-ai-projects 2.11.0 — AIProjectClient.agents is an
+    #     `AgentsOperations`; it has create_version/list/get/sessions and no
+    #     threads, messages or runs attribute at all. Every call in
+    #     foundry_agent_client.py raises AttributeError against it.
+    #   * azure-ai-projects 1.0.0 — AIProjectClient.agents is a property
+    #     returning azure.ai.agents.AgentsClient, whose __init__ assigns
+    #     self.threads / self.messages / self.runs. The code is correct against
+    #     this major and nothing else.
+    # 2.x is not a rename, it is a different protocol: 2.0.0b1 rebuilt agents on
+    # OpenAI's `Responses` API and dropped the azure-ai-agents dependency, and
+    # 2.x addresses an agent by *name* only — there is no lookup that takes an
+    # `asst_...` id. Migrating therefore changes the operator-facing contract,
+    # because FOUNDRY_RECOMMENDATION_AGENT_ID holds an id (see .env.example),
+    # and it cannot be exercised without a live Foundry project, since the
+    # agent, its MCP tools and its instructions all live server-side. So the
+    # bound was corrected to the major the code targets instead.
+    #
+    # THIS IS A DATED REPRIEVE, NOT A RESTING PLACE. Microsoft documents the
+    # threads/runs/messages surface ("Agents (classic)") as deprecated and
+    # retiring 2027-03-31, and azure-ai-projects 1.x has shipped nothing since
+    # 2025-09-12. Tracked as board CORE #228. When that migration happens it is
+    # a change to runtime-contract item 4 in CLAUDE.md (the env var stops being
+    # an id), so it needs sibling issues in both appliance repositories.
+    #
+    # Sources read 2026-12-12: the azure-ai-projects CHANGELOG 2.0.0b1/2.0.0b4
+    # entries, https://github.com/Azure/azure-sdk-for-python/blob/main/sdk/ai/azure-ai-projects/CHANGELOG.md
+    # and https://learn.microsoft.com/azure/foundry-classic/agents/concepts/threads-runs-messages
+    # for the retirement date.
+    # tests/unit/test_sdk_surface_contract.py asserts at runtime that the
+    # installed azure-ai-projects really exposes agents.threads/.messages/
+    # .runs, so this bound cannot drift off 1.x unnoticed again.
+    "azure-ai-projects>=1.0.0,<2",        # Foundry Agent Service: recommendation enrichment
     "azure-ai-agents>=1.1.0,<2",         # provides AIProjectClient.agents in 1.x
     "azure-mgmt-network>=33.2.0",
     "azure-mgmt-resource>=26.0.0",
@@ -68,15 +103,45 @@ cna = "cna.cli.main:cli"
 #
 # Bounds are VERIFIED against the code, not just "latest that installs". Three
 # of these have shipped a major release that renames or removes the API this
-# code calls, so an unbounded `>=` would install a version that cannot work:
-#   * managementgroups 2.x renamed ManagementGroupsAPI -> ManagementGroupsMgmtClient
-#   * monitor 7.x dropped MonitorManagementClient.diagnostic_settings
-#   * costmanagement 5.x changed QueryComparisonExpression's signature
-# Upper bounds are set on all ten for the same reason — see T-413 for the same
-# failure already present in a declared dependency.
+# code calls, so an unbounded `>=` would install a version that cannot work.
+# The note below used to list those three breakages as the *reason* for the
+# bounds while the bounds named the broken majors — the reasoning was inverted
+# and all three were live failures (board CORE #214). Resolved 2026-12-12, each
+# against the installed distribution rather than from memory:
+#   * managementgroups 2.0.0 renamed ManagementGroupsAPI ->
+#     ManagementGroupsMgmtClient and left ManagementGroupsOperations alone, so
+#     the CALL SITE moved to the new name and the bound stays on 2.x.
+#   * costmanagement 5.0.0 renamed QueryComparisonExpression.values ->
+#     values_property, so the CALL SITE moved and the bound stays on 5.x.
+#   * monitor 7.0.0 has no migration target: it "only targets the latest
+#     Api-Version available on Azure and removes APIs of other Api-Version"
+#     (CHANGELOG 7.0.0), which took diagnostic_settings out of the package
+#     entirely — it is absent from azure.mgmt.monitor.operations in 7.0.0 and
+#     returns only in the unreleased 8.0.0bN preview line. 6.0.2 exposes
+#     diagnostic_settings, metric_alerts and activity_log_alerts, which is every
+#     group this code uses, so the BOUND moved back to the major the code
+#     targets. The 7.0.0 CHANGELOG prescribes exactly this: "If your
+#     application requires a specific and non-latest Api-Version, it's
+#     recommended to pin this package to the previous released version."
+#     The cost, stated rather than hidden: a 2023 release is held for one
+#     operation group out of the three used, it is roughly 1 MB larger in the
+#     cna-api image, and it emits a SyntaxWarning for an invalid escape
+#     sequence on Python 3.15. The exit is not simply "8.x GA" —
+#     diagnosticSettings has no stable ARM api-version at all, so a package
+#     policy of "latest Api-Version only" keeps dropping it (8.0.0b3 removed
+#     the groups, 8.0.0b4 restored them). The durable fix is to read
+#     diagnosticSettings through generic ARM with azure-mgmt-resource, already
+#     a core dependency: board CORE #229.
+# Sources read 2026-12-12: the CHANGELOG.md of each package under
+# https://github.com/Azure/azure-sdk-for-python/tree/main/sdk
+# Upper bounds are set on all ten for the same reason.
+# tests/unit/test_sdk_surface_contract.py probes these five surfaces against
+# the installed distribution and fails if a bound stops providing one. It is a
+# hand-maintained register, not a derivation from the call sites: a new SDK
+# attribute used somewhere in cna/ is not covered until a row is added for it.
 enrichment = [
     "azure-mgmt-managementgroups>=2.0.0,<3",  # management-group hierarchy
-    "azure-mgmt-monitor>=7.0.0,<8",           # alert counts, diagnostic settings
+    "azure-mgmt-monitor>=6.0.2,<7",           # alert counts, diagnostic settings
     "azure-mgmt-costmanagement>=5.0.0,<6",    # FinOps cost queries
     "azure-monitor-query>=2.0.0,<3",          # network traffic analytics
     "azure-mgmt-compute>=39.0.0,<40",         # NVA discovery
@@ -98,7 +163,11 @@ api = [
     "fastapi>=0.165.2",
     "uvicorn[standard]>=0.54.0",
     "psycopg2-binary>=2.9",
-    "azure-mgmt-monitor>=7.0.0,<8",
+    # Must agree with the `enrichment` bound above — same package, same reason
+    # (6.x is the last major that exposes diagnostic_settings). This image is
+    # where _has_la_diagnostic actually runs, so the mismatch was a live
+    # AttributeError here, not a skipped optional path (board CORE #214).
+    "azure-mgmt-monitor>=6.0.2,<7",
     "azure-mgmt-loganalytics>=14.0.0,<15",
     "azure-mgmt-compute>=39.0.0,<40",
 ]
@@ -108,7 +177,12 @@ dev = [
     "pytest-cov>=7.1.0",               # coverage plugin (was missing from dev deps)
     "hypothesis>=6.170.32",             # property-based tests (production-readiness review invariants)
     "ruff>=0.17.6",
-    "ty>=0.0.107",                       # type checker (TODO.md T-402)
+    # Exact pin, not a floor: ty gates CI as of board CORE #214, it is pre-1.0,
+    # and it adds rules in patch releases, so an unpinned floor would let an
+    # unrelated ty release redden every pull request. Bump deliberately, with
+    # `ty check` re-run against the locked environment. Same reasoning as the
+    # repository's SHA-pinned GitHub Actions.
+    "ty==0.0.107",                       # type checker
     "pre-commit>=4.7.0",               # pre-commit itself as a dev dep
     "detect-secrets>=1.5",           # used by pre-commit hook
 ]
@@ -140,10 +214,17 @@ build = [
 testpaths = ["tests"]
 addopts = "-ra -q"
 
-# Type checking (TODO.md T-402). Matches the ruff posture: py311, project
-# source only, no widened ignore lists. `ty check cna/` is NOT yet green — see
-# TODO.md T-410 for the remaining findings, which are to be fixed rather than
-# silenced. Nothing here suppresses a rule.
+# Type checking. Matches the ruff posture: project source only, no widened
+# ignore lists. `ty check` is green and GATING as of board CORE #214 — in
+# `300-test-codebase`'s `test` job and in the pre-commit hook. It got there by
+# fixing causes; nothing here suppresses a rule, and the only two suppressions
+# in the tree are per-line with their reason (foundry_agent_client.py).
+#
+# python-version is 3.11 because that is this package's `requires-python`
+# floor: the CLI is installable by consumers on 3.11 even though every image
+# ships 3.15, so the floor is the version that must type-check. Raising it to
+# 3.15 would stop catching constructs that break the oldest supported
+# interpreter. Keep it equal to `requires-python` above.
 [tool.ty.environment]
 python-version = "3.11"
 

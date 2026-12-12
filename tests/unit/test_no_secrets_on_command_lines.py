@@ -113,7 +113,32 @@ CREDENTIAL_FLAGS = (
 #: cries wolf gets exemptions bolted onto it until it means nothing — the same discipline
 #: the name vocabulary above already applies.
 SHORT_CREDENTIAL_FLAGS = ("-u", "-p")
-SHORT_FLAG_COMMANDS = ("curl", "docker", "mysql", "psql", "mongosh", "redis-cli")
+#: `cosign` and `uv` are this repository's own tooling and both document `-u`/`-p` as
+#: credential flags, so they belong on this list beside `docker`. cosign's own example is
+#: `cosign login reg.example.com -u AzureDiamond -p hunter2`
+#: (<https://github.com/sigstore/cosign/blob/main/doc/cosign_login.md>, read 2026-12-12),
+#: and `uv publish` takes `-u, --username` / `-p, --password` (`uv publish --help`,
+#: uv 0.12.0). 200-build-images.yml runs cosign on every published digest and the Python
+#: images install with uv, so both are a live shape here rather than a hypothetical one.
+SHORT_FLAG_COMMANDS = (
+    "curl",
+    "docker",
+    "mysql",
+    "psql",
+    "mongosh",
+    "redis-cli",
+    "cosign",
+    "uv",
+)
+
+#: `-t` is a credential on `uv publish` (`-t, --token <TOKEN>`) and nowhere else here, so
+#: it is scoped rather than added to the list above: `-t` is `--tag` on `docker build`
+#: (300-test-codebase.yml builds `-t cna:ci-test`) and `--timeout` on cosign. Scoping is
+#: the same discipline `SHORT_FLAG_COMMANDS` already applies to `-u` and `-p`; an
+#: unscoped `-t` would be the kind of wolf-crying that gets a guard exempted into
+#: meaninglessness.
+TOKEN_SHORT_FLAGS = ("-t",)
+TOKEN_SHORT_FLAG_COMMANDS = ("uv",)
 
 #: One shell word: unquoted characters and quoted segments, concatenated as the shell
 #: concatenates them. A plain `\S+` would read `-H"Authorization:` as one unrecognised
@@ -300,8 +325,11 @@ def find_credential_flag_arguments(body: str) -> list[str]:
     """A credential-shaped value handed to a credential-bearing flag."""
     tainted = _credential_variables(body)
     flags = CREDENTIAL_FLAGS
-    if _command_words(body) & set(SHORT_FLAG_COMMANDS):
+    commands = _command_words(body)
+    if commands & set(SHORT_FLAG_COMMANDS):
         flags = flags + SHORT_CREDENTIAL_FLAGS
+    if commands & set(TOKEN_SHORT_FLAG_COMMANDS):
+        flags = flags + TOKEN_SHORT_FLAGS
     findings = []
     for flag, raw, printable in _flag_values(body, flags):
         if any(flag.endswith(suffix) for suffix in SAFE_FLAG_SUFFIXES):
@@ -474,6 +502,14 @@ BAD_CREDENTIAL_FLAGS = [
     # Attached short option, also found by the independent review.
     "docker login -p$DOCKERHUB_TOKEN -u me docker.io",
     'cosign sign --key "$SIGNING_KEY" img@sha256:aa',
+    # This repository's own tooling, short-flag spellings (CORE #225). cosign's own
+    # documented example is `cosign login reg.example.com -u AzureDiamond -p hunter2`,
+    # and `uv publish` takes `-u`/`-p`/`-t`. Neither command was on SHORT_FLAG_COMMANDS
+    # before #225, so every one of these passed.
+    'cosign login docker.io -u "$DOCKERHUB_NAMESPACE" -p "$DOCKERHUB_PERSONAL_TOKEN"',
+    'uv publish -u __token__ -p "$PYPI_PASSWORD"',
+    'uv publish -t "$PYPI_TOKEN"',
+    'uv publish --token "$PYPI_TOKEN"',
 ]
 
 BAD_REQUEST_BODIES = [
@@ -503,6 +539,11 @@ GOOD_BODIES = [
     "date -u +%s",
     'echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin',
     "git clone https://github.com/owner/repo.git",
+    # `-t` is scoped to `uv` (CORE #225): on `docker build` it is `--tag`, and this is
+    # the exact line 300-test-codebase.yml runs.
+    'docker build --build-arg "PUBLISH_CACHE_BUST=$RUN" -t cna:ci-test .',
+    "cosign verify --certificate-identity $ID --certificate-oidc-issuer $ISS img@sha256:aa",
+    'echo "$PYPI_TOKEN" | uv publish --username __token__ --password-stdin',
 ]
 
 
@@ -558,6 +599,48 @@ class TestTheGuardItself:
     def test_the_tokenizer_keeps_a_quoted_value_with_its_flag(self) -> None:
         assert _tokenize('curl -H "a b" x') == ["curl", "-H", '"a b"', "x"]
         assert _unquote('"a b"') == "a b"
+
+    def test_a_safe_form_later_on_the_line_does_not_excuse_an_earlier_credential(
+        self,
+    ) -> None:
+        """The fail-open the Azure appliance's original guard had (Azure #90).
+
+        There the safe-value exemption was searched across the REST of the command
+        rather than the flag's own value, so one `keyvaultref:` anywhere later excused
+        every plaintext credential flag before it. This guard pairs each flag with its
+        own next word (:func:`_flag_values`), so it is immune by construction — but
+        "immune by construction" is an assertion about code that the next refactor can
+        quietly falsify. These three shapes pin the behaviour itself, so a change back
+        to a whole-remainder search fails here rather than in production.
+        """
+        both = 'docker login --password "$DOCKERHUB_TOKEN" --password-stdin docker.io'
+        assert find_credential_flag_arguments(both), both
+
+        later_stdin = 'curl -u "user:$DOCKERHUB_PERSONAL_TOKEN" -H @- "$URL" <<<"Accept: a"'
+        assert find_credential_flag_arguments(later_stdin), later_stdin
+
+        later_file = 'curl --data "password=$DB_PASSWORD" -d @/tmp/extra.json "$URL"'
+        assert find_credential_request_bodies(later_file), later_file
+
+    def test_an_uppercase_key_env_paste_is_a_finding(self) -> None:
+        """Writing a secret into `$GITHUB_ENV` or a shell variable is still a paste.
+
+        The value is substituted into the script file before the shell starts, which is
+        exactly the exposure the first prohibition exists for, so it is caught whether or
+        not it ever becomes an argument.
+        """
+        heredoc = (
+            'cat >> "$GITHUB_ENV" <<EOF\n'
+            "DOCKERHUB_PERSONAL_TOKEN=${{ secrets.DOCKERHUB_PERSONAL_TOKEN }}\n"
+            "EOF"
+        )
+        assert find_secrets_context(heredoc), heredoc
+        assert find_secrets_context('GH_TOKEN="${{ secrets.GH_APP_PRIVATE_KEY }}"')
+
+    def test_the_short_flag_gate_still_needs_its_command(self) -> None:
+        """Adding `cosign`/`uv` must not make `-u`/`-p`/`-t` fire everywhere."""
+        assert not find_credential_flag_arguments('sort -u "$TOKEN_LIST" > out')
+        assert not find_credential_flag_arguments('tar -t -f "$SECRET_ARCHIVE"')
 
 
 # ---------------------------------------------------------------------------

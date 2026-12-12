@@ -11,6 +11,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **The command-line credential guard now covers this repository's own tooling, and the
+  signature-pruning pipeline is pinned fail-closed (#225).** Core #225 asked whether the
+  core wanted the AWS appliance's `scripts/ci/test_no_secrets_on_command_lines.py`. It
+  already has a stronger one: `tests/unit/test_no_secrets_on_command_lines.py` landed four
+  commits earlier in #226 (CORE #220) and enforces five shapes to the AWS copy's two,
+  with taint tracking and all three option spellings. Porting the AWS file would have added
+  a second, weaker, overlapping guard, so the gaps were closed in the guard that exists
+  instead. Two were real. **`cosign` and `uv` were not on `SHORT_FLAG_COMMANDS`**, so the
+  short-flag spellings of their credential options were invisible: cosign's own documented
+  example is `cosign login reg.example.com -u AzureDiamond -p hunter2`
+  (<https://github.com/sigstore/cosign/blob/main/doc/cosign_login.md>, read 2026-12-12) and
+  `uv publish` takes `-u, --username` / `-p, --password` / `-t, --token`
+  (`uv publish --help`, uv 0.12.0). Both are live tooling here — `200-build-images.yml`
+  signs every published digest with cosign and every Python image installs with uv — so
+  this was an uncovered shape, not a hypothetical one. `-t` is **scoped to `uv`** rather
+  than added globally, because it is `--tag` on `docker build` (the exact line
+  `300-test-codebase.yml` runs) and `--timeout` on cosign; an unscoped `-t` is the kind of
+  wolf-crying that gets a guard exempted into meaninglessness. The Azure original's
+  fail-open (Azure #90 — the safe-value exemption tested against the rest of the command,
+  so one reference anywhere later excused every plaintext credential flag before it) does
+  not exist here, because `_flag_values` pairs each flag with its own next word; that is now
+  **asserted rather than assumed**, with three shapes that a return to a whole-remainder
+  search would fail. No `run:` body changed: the repository was already clean under the
+  widened vocabulary, and still is.
+
+  The second half is unrelated to #225's question and was found while checking it.
+  `370-registry-cleanup.yml`'s `orphan_candidates()` fails closed — it `return 1`s rather
+  than emit a short list when the tag listing is unusable, because a short list makes live
+  images look orphaned and the pass would delete their cosign signatures, which cannot be
+  regenerated without re-running the build and which breaks every appliance's pre-deploy
+  verification (contract item 5). Both call sites invoke it on the **left-hand side of a
+  pipe** (`orphan_candidates "$SNAPSHOT_A" | sort -u > "$CANDIDATES_A"`), and a pipeline's
+  exit status is its last command's. `sort` succeeds on empty input, so the only thing
+  converting that `return 1` into a failed step is `set -euo pipefail` at the top of the
+  same step — and **nothing asserted it was there**. Dropped, the error is swallowed: the
+  job goes green and a broken listing is reported as a clean prune. `tests/unit/`
+  `test_registry_cleanup_orphans.py` now **discovers** the fail-closed returns and the piped
+  call sites (no line numbers, which go stale) and asserts `-e` and `-o pipefail` are in
+  effect before the first one. Stated exactly: this pins the shell options and the call
+  shape, it does not execute the pipeline; the behavioural tests beside it still need `jq`
+  and skip on a Windows checkout, where a skip is not a pass. Both additions are
+  mutation-tested — stripping `pipefail`, stripping `-e`, removing the `set` line, turning
+  the `return 1` into `return 0`, dropping `cosign`/`uv` from the vocabulary, dropping the
+  scoped `-t`, and re-introducing the Azure whole-remainder search each make a named test
+  fail. **No appliance action is required and no contract item changes**; #225 was
+  record-only and stays that way.
+
 - **`cna-web` can no longer log an inbound request header that was not allow-listed
   (#219).** The AWS appliance's CloudFront distribution now stamps a generated secret onto
   every origin request as a custom header (`x-cna-origin-verify` by default) and the ALB

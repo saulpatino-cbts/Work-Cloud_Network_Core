@@ -157,6 +157,13 @@ class TestTheWorkflowDeclaresTheOrphanPass:
             "that every signature is orphaned"
         )
 
+    def test_an_image_tag_without_a_digest_aborts_the_pass(self):
+        block = orphan_block()
+        assert "no signature can be judged orphaned" in block, (
+            "an image tag the listing gave no digest for is a hole in the live set; "
+            "some subject would look orphaned purely because its tag went unread"
+        )
+
     def test_the_cosign_convention_is_sourced_next_to_the_code(self):
         block = orphan_block()
         assert "specs/SIGNATURE_SPEC.md" in block, (
@@ -394,6 +401,19 @@ class TestTheOrphanPassActuallyRefuses:
         )
         assert deleted == []
         assert "refusing to prune any signature" in result.stdout + result.stderr
+
+    def test_an_image_tag_the_listing_gave_no_digest_for_aborts_the_pass(self, tmp_path):
+        snapshot = [
+            live_image_tag(),
+            _tag("api-sha-0000001", "", OLD),  # digest missing from the listing
+            _tag(derived(SUBJECT_HEX, "sig"), "sha256:" + "11" * 32, OLD),
+        ]
+        result, deleted = run_orphan_pass(tmp_path, [snapshot, snapshot])
+        assert result.returncode != 0, (
+            "a hole in the live-digest set was pruned through:\n" + result.stdout + result.stderr
+        )
+        assert deleted == []
+        assert "no signature can be judged orphaned" in result.stdout + result.stderr
 
     def test_dry_run_deletes_nothing(self, tmp_path):
         snapshot = [

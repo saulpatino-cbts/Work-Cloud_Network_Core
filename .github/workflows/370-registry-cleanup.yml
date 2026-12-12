@@ -275,6 +275,16 @@ jobs:
               echo "::error::No live image digests resolved from the tag listing; refusing to prune any signature." >&2
               return 1
             fi
+            # An image tag whose digest the listing did not carry is a hole in
+            # that set: its subject would look orphaned when it is not.
+            local undigested
+            undigested=$(jq -r --arg re "$DERIVED_TAG_RE" \
+              '[.[] | select((.name | test($re)) | not) | select(.digest == null or .digest == "") | .name] | join(", ")' \
+              "$snapshot")
+            if [ -n "$undigested" ]; then
+              echo "::error::These image tags carry no digest in the listing, so no signature can be judged orphaned: ${undigested}" >&2
+              return 1
+            fi
 
             while IFS=$'\t' read -r tag updated; do
               [ -n "$tag" ] || continue

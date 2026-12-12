@@ -114,7 +114,7 @@ describe("buildEngagementOverview — CLIENT", () => {
     expect(view.deliverables.viewAllHref).toBeNull();
   });
 
-  it("shows published deliverables even when none of the drafts would qualify", () => {
+  it("lists nothing when every deliverable is unpublished", () => {
     const onlyDrafts = buildEngagementOverview(
       "CLIENT",
       source({
@@ -124,6 +124,43 @@ describe("buildEngagementOverview — CLIENT", () => {
       }),
     );
     expect(onlyDrafts.deliverables.items).toEqual([]);
+  });
+
+  // The two cases below pin the bugs a read-only reviewer found in the first
+  // cut of this module: the filter applied *after* the four-row preview cap,
+  // and the cap applied to a CLIENT at all.
+
+  it("is not hidden behind drafts that fill the preview cap", () => {
+    const buried = buildEngagementOverview(
+      "CLIENT",
+      source({
+        deliverables: [
+          { id: "d1", title: `${DRAFT_TITLE} 1`, type: "COST_ANALYSIS", publishedAt: null, createdAt: CREATED_AT },
+          { id: "d2", title: `${DRAFT_TITLE} 2`, type: "COST_ANALYSIS", publishedAt: null, createdAt: CREATED_AT },
+          { id: "d3", title: `${DRAFT_TITLE} 3`, type: "COST_ANALYSIS", publishedAt: null, createdAt: CREATED_AT },
+          { id: "d4", title: `${DRAFT_TITLE} 4`, type: "COST_ANALYSIS", publishedAt: null, createdAt: CREATED_AT },
+          { id: "d5", title: PUBLISHED_TITLE, type: "EXECUTIVE_SUMMARY", publishedAt: PUBLISHED_AT, createdAt: CREATED_AT },
+        ],
+      }),
+    );
+    // Slicing before filtering would have thrown the one published row away.
+    expect(buried.deliverables.items.map((d) => d.title)).toEqual([PUBLISHED_TITLE]);
+  });
+
+  it("receives every published deliverable, not a capped preview", () => {
+    // A CLIENT has no "View all" and no deliverables index — `/deliverables`
+    // and `/client-deliverables` are both gated at `engagement:readInternal` —
+    // so a cap here would make the oldest published rows unreachable.
+    const many = Array.from({ length: 9 }, (_, i) => ({
+      id: `pub${i}`,
+      title: `Published Report ${i} for Example Org`,
+      type: "TECHNICAL_REPORT",
+      publishedAt: PUBLISHED_AT,
+      createdAt: CREATED_AT,
+    }));
+    const view9 = buildEngagementOverview("CLIENT", source({ deliverables: many }));
+    expect(view9.deliverables.items).toHaveLength(9);
+    expect(view9.deliverables.viewAllHref).toBeNull();
   });
 });
 

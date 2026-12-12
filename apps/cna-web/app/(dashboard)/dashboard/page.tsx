@@ -89,9 +89,11 @@ export default async function DashboardPage() {
               Create an engagement to start a Cloud Network Assessment.
             </p>
           </div>
-          <Link href="/engagements/new" className="btn-teal mt-2">
-            Create first engagement
-          </Link>
+          {canCreateEngagement && (
+            <Link href="/engagements/new" className="btn-teal mt-2">
+              Create first engagement
+            </Link>
+          )}
         </div>
       )}
 

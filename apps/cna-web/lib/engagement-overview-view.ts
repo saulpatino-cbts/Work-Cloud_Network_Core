@@ -220,11 +220,17 @@ export function buildEngagementOverview(
   // A CLIENT sees published deliverables only. The overview is, today, the one
   // place they can see them at all — `client-deliverables` is the staff-side
   // publishing screen and is gated at `engagement:readInternal`.
-  const visibleDeliverables = (
-    canReadInternal
-      ? [...source.deliverables]
-      : source.deliverables.filter((d) => d.publishedAt !== null)
-  ).slice(0, DELIVERABLE_PREVIEW_LIMIT);
+  //
+  // The four-row cap is therefore a *preview* cap for internal roles only: they
+  // get `viewAllHref` and the `/deliverables` index behind it. Capping a CLIENT
+  // would silently drop their oldest published deliverables — rows are ordered
+  // newest first — with no "View all" and no other page to reach them from, so
+  // a CLIENT gets every published row. Filter first, then cap: capping first
+  // would let four drafts hide a published deliverable.
+  const published = source.deliverables.filter((d) => d.publishedAt !== null);
+  const visibleDeliverables = canReadInternal
+    ? [...source.deliverables].slice(0, DELIVERABLE_PREVIEW_LIMIT)
+    : published;
 
   return {
     findings,

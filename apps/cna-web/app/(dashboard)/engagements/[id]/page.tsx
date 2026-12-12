@@ -1,6 +1,7 @@
 import type { CSSProperties } from "react";
 import { prisma } from "@/lib/prisma";
 import { requireEngagement } from "@/lib/engagement-authz";
+import { roleCan } from "@/lib/authz";
 import {
   SEVERITY_ORDER,
   buildEngagementOverview,
@@ -42,6 +43,7 @@ export default async function EngagementOverviewPage({ params }: PageProps) {
   // This page carried no authorization of its own and relied on the layout.
   // A layout is not a dependable authorization boundary, so gate it here too.
   const role = await requireEngagement(id, "engagement:read");
+  const canReadInternal = roleCan(role, "engagement:readInternal");
 
   // CORE #196: `members: { include: { user: true } }` used to be selected here.
   // Nothing on this page ever read it, but `include: { user: true }` selects
@@ -50,33 +52,55 @@ export default async function EngagementOverviewPage({ params }: PageProps) {
   // server memory on every request to a page a CLIENT may open, one careless
   // `base.members` away from reaching a browser. There is no consumer, so the
   // include is gone rather than narrowed.
+  //
+  // Unpublished deliverables are excluded in SQL for a viewer who may not see
+  // them, so their titles never leave the database. `buildEngagementOverview`
+  // filters again on the same rule; that redundancy is deliberate.
   const base = await prisma.engagement.findUnique({
     where: { id },
     select: {
       status:       true,
-      findings:     { select: { severity: true, aiGenerated: true } },
-      deliverables: { orderBy: { createdAt: "desc" }, select: { id: true, title: true, type: true, publishedAt: true, createdAt: true } },
-      documents:    { select: { id: true } },
+      deliverables: {
+        where:   canReadInternal ? {} : { publishedAt: { not: null } },
+        orderBy: { createdAt: "desc" },
+        select:  { id: true, title: true, type: true, publishedAt: true, createdAt: true },
+      },
     },
   });
   if (!base) notFound();
 
+  // Findings, documents and discovery runs are work in progress. A viewer
+  // without `engagement:readInternal` has no use for them and the view model
+  // would discard them, so they are not read at all rather than read and
+  // thrown away.
+  const internal = canReadInternal
+    ? await prisma.engagement.findUnique({
+        where: { id },
+        select: {
+          findings:  { select: { severity: true, aiGenerated: true } },
+          documents: { select: { id: true } },
+        },
+      })
+    : null;
+
   let jobSummary: { completedAt: Date | null } | null = null;
-  try {
-    jobSummary = await prisma.discoveryJob.findFirst({
-      where:  { engagementId: id, status: "COMPLETED" },
-      orderBy: { completedAt: "desc" },
-      select:  { completedAt: true },
-    });
-  } catch { /* table not migrated yet */ }
+  if (canReadInternal) {
+    try {
+      jobSummary = await prisma.discoveryJob.findFirst({
+        where:  { engagementId: id, status: "COMPLETED" },
+        orderBy: { completedAt: "desc" },
+        select:  { completedAt: true },
+      });
+    } catch { /* table not migrated yet */ }
+  }
 
   // CORE #196 Decision 2: everything the viewer may not see is removed here,
   // on the server, before any JSX exists. The render below reads only `view`.
   const view: EngagementOverviewView = buildEngagementOverview(role, {
     engagementId: id,
-    findings: base.findings,
+    findings: internal?.findings ?? [],
     deliverables: base.deliverables,
-    documentCount: base.documents.length,
+    documentCount: internal?.documents.length ?? 0,
     lastDiscoveryAt: jobSummary?.completedAt ?? null,
   });
 

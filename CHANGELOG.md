@@ -9,6 +9,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **`200-build-images` now verifies that every tag it applied resolves to the digest that
+  was signed (T-722).** `docker buildx imagetools create` exiting 0 says the registry
+  accepted the call; it does not say the tag now points where it was asked to. A concurrent
+  publish, a retry that landed after a partial write, or a registry that accepted the request
+  and applied something else would all have looked like success, and nothing downstream would
+  have caught it: the appliances deploy the combined `<tag>@<digest>` form, so the digest
+  still decides which bytes run, and `390-scan-images` re-verifies signatures against the
+  manifest's `digests{}` rather than its tags. The tag would simply have been a lie about
+  what is deployed.
+  The tag step now reads every tag back after the last one is written and compares it with
+  the built-and-signed digest. Both failure paths fail the job before
+  `publish-build-manifest` can run: a mismatch, and a tag that could not be resolved at all —
+  an unreadable tag must not pass as a verified one. The read is given the same bounded retry
+  as the write.
+  `tests/unit/test_tag_digest_verification.py` pins it structurally (the verification exists,
+  runs after the last tag is applied, covers every component and every tag including the
+  floating ones, and exits non-zero on a mismatch) and behaviourally (the loop is extracted
+  and run under `bash` against a fake `docker` and the real `jq`, proving it accepts a
+  matching digest and rejects a different one). The behavioural pair skips on a machine with
+  no usable `bash` or `jq` and is a hard failure under CI, so the evidence cannot quietly
+  vanish. Verified on Linux in a container: 9 tests, all pass, none skipped.
+  **No tag was applied and no registry was contacted.** The first run of `200` on `main` is
+  what exercises this against Docker Hub. The two legacy CLI tags T-722 also names
+  (`3cb68dc`, `18b8752`) are **not** removed — deleting a tag needs registry credentials
+  these workflows do not hold; that half stays on the worker-retirement item, which already
+  covers deleting Docker Hub tags by hand.
+
 ### Changed
 - **PyYAML installs as a wheel again; the source-build workaround is gone**
   (board [CORE T-726](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/178)).

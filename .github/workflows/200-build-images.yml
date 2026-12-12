@@ -727,6 +727,43 @@ jobs:
             done
           done
 
+          # T-722: `imagetools create` exiting 0 is not proof that the tag now
+          # resolves to the digest we asked for. A concurrent publish, a retry
+          # that succeeded after a partial write, or a registry that accepted
+          # the call and applied something else would all look like success
+          # here — and the appliances deploy `<tag>@<digest>`, so a tag pointing
+          # somewhere else is a visible lie about what is running even though
+          # the digest still pulls the right bytes. Resolve every tag that was
+          # just applied and compare.
+          #
+          # This reads the registry, so it is given the same bounded retry as
+          # the write: a tag can take a moment to become readable.
+          echo "Verifying every applied tag resolves to the digest that was signed."
+          for c in $COMPONENTS; do
+            while IFS= read -r t; do
+              [ -n "$t" ] || continue
+              RESOLVED=""
+              for attempt in 1 2 3; do
+                RESOLVED=$(
+                  docker buildx imagetools inspect --format '{{json .Manifest}}' "$t" \
+                    2>/dev/null | jq -r '.digest // empty'
+                ) || RESOLVED=""
+                [ -n "$RESOLVED" ] && break
+                echo "::warning::Could not resolve '${t}' (attempt ${attempt}/3); retrying."
+                sleep $((attempt * 2))
+              done
+              if [ -z "$RESOLVED" ]; then
+                echo "::error::Tag '${t}' could not be resolved after 3 attempts; cannot confirm it points at ${DIGESTS[$c]}."
+                exit 1
+              fi
+              if [ "$RESOLVED" != "${DIGESTS[$c]}" ]; then
+                echo "::error::Tag '${t}' resolves to ${RESOLVED}, not the signed digest ${DIGESTS[$c]}. Refusing to publish the build manifest."
+                exit 1
+              fi
+              echo "OK ${t} -> ${RESOLVED}"
+            done < <(jq -r '.[]' <<< "${TAGS[$c]}")
+          done
+
   publish-build-manifest:
     runs-on: ubuntu-latest
     timeout-minutes: 10

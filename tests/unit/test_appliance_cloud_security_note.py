@@ -80,6 +80,12 @@ def inventory_note() -> str:
     return "\n".join(lines[start : entry + 1])
 
 
+def flowed_note() -> str:
+    """The note with its comment markers and line wrapping removed, lower-cased."""
+    stripped = " ".join(line.lstrip().lstrip("#") for line in inventory_note().splitlines())
+    return re.sub(r"\s+", " ", stripped).lower()
+
+
 def shipped_sources() -> list[Path]:
     roots = (REPO_ROOT / "apps", REPO_ROOT / "cna")
     found: list[Path] = []
@@ -109,18 +115,21 @@ class TestTheInventoryNote:
 
     @pytest.mark.parametrize("phrase", REQUIRED_IN_NOTE)
     def test_the_note_states(self, phrase: str) -> None:
-        assert phrase in inventory_note().lower(), f"{phrase!r} missing from the {VARIABLE} note"
+        # Compared against the unwrapped note, so reflowing a comment to keep the file
+        # inside its margin is not a guard failure. The note has to SAY these things,
+        # not say them on one line.
+        assert phrase in flowed_note(), f"{phrase!r} missing from the {VARIABLE} note"
 
     def test_the_note_records_the_startup_error_decision(self) -> None:
         """Issue action 2: the choice must be written down, not left to be rediscovered."""
-        note = inventory_note().lower()
+        note = flowed_note()
         assert "decision" in note
         assert "startup error" in note
         # And it must say which way the decision went, with its reason.
         assert "not" in note and "outage" in note
 
     def test_the_note_names_all_three_buckets(self) -> None:
-        note = inventory_note().lower()
+        note = flowed_note()
         for bucket in ("edge-absent", "edge-rejected", "trusted"):
             assert bucket in note, bucket
 

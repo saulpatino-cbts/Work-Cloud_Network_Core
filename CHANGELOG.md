@@ -10,6 +10,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **`validate_shape_catalog.py` takes its catalogs as arguments**
+  (board [CORE T-406](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/159)).
+  The three target paths were a module constant with no seam, so the only test the guard could
+  have was "it passes against the real tree" — which says nothing about whether the failing
+  branch still fails. `main()` now parses positional catalog paths, with the repository's own
+  three catalogs as the resolved default (`DEFAULT_CATALOG_PATHS`, built from `__file__`, so a
+  bare invocation from any working directory still checks this tree). No call site changed:
+  CI and the new hook both invoke it with no arguments.
+- **The `ty` hook's comment now records a verified finding count, and the hook stays
+  manual-stage**
+  (board [CORE T-410](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/160)).
+  The comment claimed 2 remaining diagnostics, both an `azure-ai-projects` lazy-import stub
+  artifact. Re-run on 2026-12-12 against the locked environment (`uv sync --locked
+  --all-extras --all-groups`, ty 0.0.107), `ty check cna/` exits 1 with **10** diagnostics, and
+  none of them is that artifact: four are `AgentsOperations` missing `.threads` / `.messages` /
+  `.runs` in `foundry_agent_client.py` under the azure-ai-projects **2.x** the lock installs,
+  three are the `azure-mgmt-managementgroups` / `-monitor` / `-costmanagement` renames that
+  `pyproject.toml`'s own `enrichment` comment already describes, two are `list[dict]` turn
+  lists passed to the anthropic and openai SDKs' TypedDict message parameters, and one is a
+  mypy-style `# type: ignore` in `throttle.py` that ty does not read. T-410 says to record the
+  finding as accepted rather than force a green, so nothing was suppressed and the hook keeps
+  `stages: [manual]`.
+  Two of those are worse than "accepted type-check noise" and are called out in the comment:
+  the comment above the azure-ai-projects pin still opens "Pinned to 1.x deliberately" while
+  the constraint below it is `>=2.11.0,<3`, so `FoundryAgentClient` calls an operation surface
+  the declared bound does not provide; and `azure-mgmt-monitor` sits in the **`api`** extra as
+  well as `enrichment`, so `MonitorManagementClient.diagnostic_settings` is missing in the
+  shipped `cna-api` image, not only on a path a user may never install. Neither is fixed here
+  — this change only corrects the record — and both are filed for their own change.
 - **Contract item 5: the cosign pin inventory is eight files, not six.** Each appliance's
   `320-publish-portal` became a signature-verification site — it resolves the CLI digest from
   this repository's `latest-build.json` and hands the container a cloud session, so it verifies
@@ -35,6 +64,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [Azure #73](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/pull/73).
 
 ### Added
+- **The three repository guardrails run as pre-commit hooks**
+  (board [CORE T-406](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/159)).
+  `validate_documentation_model.py`, `validate_module_deps.py` and `validate_shape_catalog.py`
+  ran only in CI's `repository-guardrails` job, so a stray `docs/NOTES.md` or a broken
+  `depends_on` surfaced after a push. All three are now `repo: local` hooks
+  (`language: system`, `always_run`, `pass_filenames: false` — each validates the whole tree,
+  and the documentation model reads `git ls-files`, so a staged-file filter would miss the
+  deletions and renames they exist to catch). Measured 0.525 s wall for all three on this
+  tree, before pre-commit's own per-hook overhead. The hooks need `python` on PATH to be the
+  project environment — stated in the config, because a minimal Debian or Ubuntu clone
+  without `python-is-python3` has no bare `python`. CI is unaffected: the
+  `repository-guardrails` job invokes the scripts directly.
+- **Tests that the shape-catalog guard actually fails, and that no guardrail hook can be
+  dropped.** `TestShapeCatalog` now runs the guard against fixture catalogs in `tmp_path`:
+  the `shape=mxgraph.azure2.*` blue-box regression, a library outside `ALLOWED_LIBS`, a
+  list-shaped index entry with no pinned library, a missing file and invalid JSON each exit 1
+  with the diagnostic named, and a valid fixture exits 0. `TestPreCommitGuardrailHooks` reads
+  `.pre-commit-config.yaml` and fails if any of the three hooks is missing, stops invoking
+  exactly `python scripts/<guard>.py`, stops being `always_run` / `pass_filenames: false` /
+  `language: system`, or gains a `stages:` key. Both classes were proved non-vacuous against
+  mutants of a scratch copy of the config: dropping a hook, repointing an entry, flipping
+  each flag and adding `stages: [manual]` are all caught, and the entry assertion is an exact
+  match rather than a substring because `echo scripts/validate_module_deps.py` satisfied a
+  substring test.
 - **A guard over this repository's `COSIGN_VERSION` pins, and the real count in `CLAUDE.md`**
   (board [CORE ARCH-05](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/198)).
   Contract item 5 said the cosign release is "pinned identically in all three, and again in

@@ -75,27 +75,68 @@ def _probe_management_groups() -> None:
 
 
 def _probe_monitor_operation_groups() -> None:
-    """azure_discovery reads three operation groups off MonitorManagementClient.
+    """azure_discovery reads two operation groups off MonitorManagementClient.
 
-    `diagnostic_settings` is the one that matters: azure-mgmt-monitor 7.0.0
-    "only targets the latest Api-Version available on Azure and removes APIs of
-    other Api-Version" (CHANGELOG 7.0.0), which took it out of the package.
+    It used to read three. `diagnostic_settings` was the one that pinned the
+    whole distribution to 6.x: azure-mgmt-monitor 7.0.0 "only targets the
+    latest Api-Version available on Azure and removes APIs of other
+    Api-Version" (CHANGELOG 7.0.0), which took it out of the package. Board
+    CORE #229 moved that read to generic ARM — see
+    ``_probe_generic_arm_diagnostic_settings`` — so this probe now covers only
+    the two alert groups, which are present in the current major.
+
+    `diagnostic_settings` is deliberately *not* asserted absent. The bound has
+    no upper edge to defend on its account any more, and 8.0.0b4 restored the
+    group, so asserting its absence would fail on a package that is fine.
 
     Read off an *instance*, like every other probe here, and not off the class.
-    6.0.2 is the multi-api client and exposes its operation groups as class
+    6.0.2 was the multi-api client and exposed its operation groups as class
     properties, so a class-level ``hasattr`` would pass on that implementation
-    detail rather than on the surface: against 7.0.0 and the single-api 8.x
-    line the groups are instance attributes, so the class check reports all
-    three missing when only ``diagnostic_settings`` actually is — and it would
-    fail spuriously on the 8.x upgrade this bound is waiting for.
+    detail rather than on the surface; from 7.0.0 the groups are instance
+    attributes.
     """
     from azure.mgmt.monitor import MonitorManagementClient
 
     client = MonitorManagementClient(_NoNetworkCredential(), "00000000-0000-0000-0000-000000000000")
-    for operation_group in ("diagnostic_settings", "metric_alerts", "activity_log_alerts"):
+    for operation_group in ("metric_alerts", "activity_log_alerts"):
         assert hasattr(client, operation_group), (
             f"MonitorManagementClient has no `.{operation_group}`; azure_discovery.py calls it."
         )
+
+
+def _probe_generic_arm_diagnostic_settings() -> None:
+    """azure_discovery._has_la_diagnostic reads diagnosticSettings through ARM.
+
+    `Microsoft.Insights/diagnosticSettings` has no stable ARM api-version, only
+    `2021-05-01-preview`, so a generated package whose policy is "latest
+    Api-Version only" keeps dropping it. The read therefore goes through
+    `ResourceManagementClient.send_request`, the generic protocol method, which
+    carries the configured credential, endpoint and retry policies (board CORE
+    #229).
+
+    What this asserts is the one thing only the INSTALLED distribution can
+    answer: that `ResourceManagementClient` still offers a callable
+    `send_request`, the surface that replaced the pinned one. No network call:
+    the credential above raises if anything asks for a token.
+
+    It deliberately does NOT rebuild the request and assert the api-version is
+    in it. An earlier version did, and it was a tautology — it interpolated two
+    module constants into a URL and then asserted one of them was in the
+    result, against a path shape the implementation does not even build. It
+    passed with `_has_la_diagnostic` deleted. The request is covered where it
+    can fail for a real reason instead: `test_azure_diagnostic_settings_arm.py`
+    drives the real method through a real SDK pipeline and asserts on the URL
+    the SDK produced.
+    """
+    from azure.mgmt.resource.resources import ResourceManagementClient
+
+    client = ResourceManagementClient(
+        _NoNetworkCredential(), "00000000-0000-0000-0000-000000000000"
+    )
+    assert callable(getattr(client, "send_request", None)), (
+        "ResourceManagementClient has no callable `.send_request`; "
+        "azure_discovery._has_la_diagnostic reads diagnosticSettings through it."
+    )
 
 
 def _probe_cost_management_filter() -> None:
@@ -145,6 +186,11 @@ SDK_SURFACES: tuple[SdkSurface, ...] = (
         distribution="azure-mgmt-monitor",
         call_sites=("cna/modules/network/discovery/azure_discovery.py",),
         probe=_probe_monitor_operation_groups,
+    ),
+    SdkSurface(
+        distribution="azure-mgmt-resource",
+        call_sites=("cna/modules/network/discovery/azure_discovery.py",),
+        probe=_probe_generic_arm_diagnostic_settings,
     ),
     SdkSurface(
         distribution="azure-mgmt-costmanagement",

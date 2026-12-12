@@ -32,7 +32,8 @@ cli.add_command(review_group)
 cli.add_command(report_group)
 cli.add_command(publish_group)
 cli.add_command(batch_group)
-# Still stubs: the diagram and module engines have no CLI wiring yet.
+# `cna module list` reads the real registry (CORE T-714); `module install` and
+# the diagram group are still stubs.
 cli.add_command(diagram_cmd.diagram)
 cli.add_command(module_cmd.module)
 

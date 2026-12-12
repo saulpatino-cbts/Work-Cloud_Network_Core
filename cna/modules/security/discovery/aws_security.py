@@ -233,8 +233,10 @@ def collect_security_findings(
 ) -> list[AWSSecurityFinding]:
     """Collect normalized AWS security findings for one account + region.
 
-    Function-style entry point mirroring
-    cna.modules.security.discovery.azure_security.collect_defender_assessments.
+    Function-style entry point. The Azure side has no counterpart: its
+    `azure_security.collect_defender_assessments` shim was deleted by CORE
+    T-714 (nothing called it, and `AzureDiscovery` already collects Defender
+    assessments inline).
     """
     return AWSSecurityDiscovery(session, account_id, region).collect()
 

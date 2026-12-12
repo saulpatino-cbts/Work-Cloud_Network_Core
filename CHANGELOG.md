@@ -37,6 +37,95 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   these workflows do not hold; that half stays on the worker-retirement item, which already
   covers deleting Docker Hub tags by hand.
 
+### Removed
+- **19 `cna.*` modules that nothing reached are gone, and one is wired to the caller that
+  should always have had it** (board
+  [CORE T-714](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/169)).
+  The import graph was rebuilt with `ast` over `cna/`, `apps/`, `tests/` and `scripts/`,
+  plus the `[project.scripts]` entry point, and checked for dynamic reach (`importlib`,
+  `__import__`, plugin registries, string-selected names) and for anything named in a
+  Dockerfile, a workflow or a setting. There is no dynamic import of a `cna.*` module
+  anywhere, so the static graph is the whole story. It found **26** unreachable modules --
+  the same total the board item carried, but not the same set. The item's `cna/review`
+  package, which it counted at 17 files, does not exist in the tree at all (the only
+  "review" left is `cna/cli/review.py`), and two shims that a plain text search credits as
+  used are named only in prose inside another module's docstring. Of the 26: 19 deleted,
+  1 wired, 6 kept behind a documented allow-list.
+  Deleted, by category:
+  - **Superseded duplicates** -- `cna/core/observed_state_validator.py` (the live
+    hedge-language control is `cna/ai_engine/observed_state_enforcer.py`, which
+    `AnalysisEngine` constructs) and `cna/report_engine/knowledge_transfer.py` (a
+    docstring-only pointer; the Obsidian vault absorbed the Phase E knowledge-transfer
+    package, and `obsidian_vault.py`'s own docstring now says so without naming a deleted
+    file).
+  - **Re-export and delegation shims for a phase that never shipped** --
+    `cna/modules/network/discovery/{aws_network,azure_network}.py` (every consumer imports
+    `AWSDiscovery` / `AzureDiscovery` from `aws_discovery` / `azure_discovery` directly) and
+    `cna/modules/security/discovery/azure_security.py`, which additionally reached into
+    `AzureDiscovery._collect_defender_assessments` from another package while
+    `azure_discovery` already calls that method inline.
+  - **File-writing diagram wrappers the current architecture routes around** -- the whole of
+    `cna/modules/network/diagrams/` (`vpc_topology`, `vnet_topology`, `tgw_topology`,
+    `account_hierarchy`) and `cna/modules/landingzone/diagrams/lz_mermaid.py`. The draw.io
+    bundle is built in memory by `cna/ai_engine/diagram_authoring.py`, which calls the
+    generators directly. The landing-zone wrapper needed a `design_notes` dict no part of
+    the platform produces, and `account_hierarchy` could not be revived either: see the
+    follow-up below.
+  - **`# TODO` files with no code in them** --
+    `cna/modules/security/diagrams/{security_overlay,traffic_flow,trust_boundaries}.py` and
+    `cna/modules/zerotrust/analysis/zt_scorer.py`, with the empty package `__init__.py`
+    files whose directories they were the only contents of. The work they stood for lives on
+    the board, not in a placeholder file.
+  The `diagrams` (mingrammer) runtime dependency goes with
+  `cna/diagram_engine/diagrams_generator.py`, its only importer: `uv.lock` drops `diagrams`
+  and its `graphviz` binding. The stale `[tool.ruff.lint.per-file-ignores]` entry and the
+  diagram and registry `[tool.coverage.run] omit` entries are removed too, so the code that
+  remains is measured rather than excused.
+  Two things deliberately **not** done here, each because it is a different change:
+  - The `graphviz` **apt** package stays in the three Dockerfiles. Removing it is an image
+    change that touches `tests/unit/test_image_security_upgrade.py`'s pinned install line.
+  - `cna/modules/network/diagrams/account_hierarchy.py` was deleted rather than wired,
+    because the data it needs is not persisted. `AWSDiscovery` populates
+    `AWSTopology.accounts` in memory, but only per-region checkpoints are written, and
+    `EngagementStore.load_aws_topology` says so itself: "Account and organization metadata
+    is not carried by the checkpoints and stays at the model defaults." Rendering the
+    hierarchy from the store would therefore have emitted
+    `flowchart TD / EMPTY["No accounts discovered"]` for every real engagement, and
+    advertised that empty file to the appliances' portal as a deliverable. Restoring the
+    AWS account/OU hierarchy needs an organization-metadata checkpoint first; that, and the
+    now test-only `generate_aws_account_hierarchy` / `generate_landing_zone_diagram` /
+    `generate_tgw_topology` generators, are a follow-up.
+
+### Added
+- **`cna module list` shows the real module registry** (CORE T-714). This is the one module
+  T-714 wired rather than deleted. `cna/modules/registry.py` had no caller anywhere while
+  `cna module list` printed `Phase A: TODO -- module registry display`; it now renders every
+  `module.yaml` the registry finds, as a table of name, version, status, dependencies and
+  display name, with the status labels declared once in the module rather than spelled out
+  at the call site. Because a malformed manifest now reaches an operator's terminal, the
+  registry reads manifests as UTF-8 (it previously used the platform locale, so a non-ASCII
+  `display_name` would have worked in the Linux image and raised `UnicodeDecodeError` on a
+  Windows dev box) and skips anything that is not a mapping with a warning instead of
+  raising, and the table coerces and escapes every manifest-supplied value rather than
+  trusting YAML's types. `get_stub_modules`, which had no caller either, is gone.
+- **A guard so unreachable modules cannot silently come back** (CORE T-714).
+  `tests/unit/test_unreferenced_module_guard.py` rebuilds the same `ast` import graph on
+  every run and fails, naming the module, when a `cna.*` module is not reachable. It asks
+  for reachability, not mentions: roots are the console-script entry points plus every
+  `cna.*` module imported from outside the `cna` package, and `cna` -> `cna` edges are
+  followed from there. A mention-counting guard would pass two dead modules that import
+  each other -- which is exactly the re-export-shim shape this change deleted.
+  It is a ratchet in the shape of `test_azure_broad_except_guard.py`: a pinned count
+  (`ALLOWED_UNREACHABLE_COUNT = 6`) beside a named allow-list, both of which move only
+  downward. The six exceptions are the package markers of the module directories whose
+  `module.yaml` is what the registry and `scripts/validate_module_deps.py` actually read --
+  `container`, `dns`, `hybrid` and `iam` ship no code at all, and `landingzone` and
+  `zerotrust` are manifest-declared analysis layers with no module to import. The guard also
+  self-tests its own graph -- three named edges and an edge-count floor -- so a graph that
+  silently resolves nothing fails loudly instead of reporting that everything is reachable.
+  Known limit, stated in the file: it works at module granularity and counts a reference
+  from a test as reaching, so a module whose only caller is its own test still passes.
+
 ### Changed
 - **Azure discovery discriminates Azure SDK errors instead of catching everything**
   (board [CORE T-404](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/158)).

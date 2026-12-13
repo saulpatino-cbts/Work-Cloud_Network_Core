@@ -11,6 +11,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The ruff version is declared in one place, and CI runs the version the hook runs
+  (#254).** Three declarations, two of them floors, already disagreeing: `rev: v0.15.10`
+  in `.pre-commit-config.yaml`, `ruff>=0.17.6` in `pyproject.toml`'s dev group, and
+  `pip install "ruff>=0.15.10"` in `300-test-codebase.yml` ahead of the **gating**
+  `ruff format --check .`. CI therefore formatted against whatever ruff had released
+  that morning while the hook ran exactly 0.15.10, so a formatting change in any ruff
+  release failed a build for code nobody touched, detached from the commit that caused
+  it, while the local hook kept calling the tree clean — the `COSIGN_VERSION` shape
+  `CLAUDE.md` already warns about. `300`'s lint job now runs `pre-commit run ruff` and
+  `pre-commit run ruff-format`, the shape the AWS appliance adopted in its own
+  `300-validate` (AWS #150): the hook's `rev:` is the version, and the hook a
+  contributor runs and the gate that fails the build are the same invocation of the
+  same binary. The two spellings were converged on the newer, **0.17.6** — the value
+  CI was already effectively running — rather than on the hook's stale 0.15.10, and
+  `pyproject.toml` now pins `ruff==0.17.6` exactly, the same reasoning as the `ty` pin
+  beside it, so a contributor's own `ruff check .` is that binary too. `ruff format`
+  still gates: the `ruff-format` hook reformats in place and pre-commit fails any hook
+  that modified a file, so CI fails exactly where `ruff format --check .` did, with the
+  diff printed. Given up: `--output-format=github`, so lint findings are in the job log
+  rather than as inline annotations — not worth a second version pin.
+  `tests/unit/test_shared_list_reconciliation.py` closes the row, measuring every
+  spelling against the hook's `rev:` as its one source: the dev-group pin must equal it,
+  no other tracked configuration, workflow or Dockerfile may declare a ruff version at
+  all, and the lint job must invoke both hooks through pre-commit. Each case was shown
+  red against a mutated tree before being relied on. This is a static read of file text:
+  it proves the declarations agree, not that a CI run installed what they say. The rest
+  of #247's deferred version-pin sweep (the vendored-pack exclusion lists, the `80`
+  coverage threshold, the `3.11` floor, `[build-system].requires` and the third
+  `detect-secrets` declaration) is untouched and stays on #247.
+
 - **The diagram editor is self-hosted; no customer topology can reach a draw.io-operated
   host any more (#183).** The editor was an iframe of the public draw.io embed service.
   The topology never travelled over HTTP to that service — it was passed by

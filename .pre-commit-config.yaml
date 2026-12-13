@@ -103,8 +103,16 @@ repos:
         exclude: ^(\.claude|\.agents|\.codex|\.kiro|\.deployment-catalog)/|^uv\.lock$|^apps/cna-web/tsconfig\.tsbuildinfo$|^apps/cna-web/scripts/drawio-webapp\.pin\.mjs$|^\.secrets\.history-baseline\.json$
 
   # --- Python linting ---
+  #
+  # This `rev:` is the ONE place the ruff version is declared (board CORE #254).
+  # `300-test-codebase`'s lint job runs these two hooks through pre-commit
+  # rather than installing its own ruff, so the hook and the gate are the same
+  # invocation; `pyproject.toml`'s dev group pins the same version exactly so a
+  # contributor's `ruff check .` agrees with both, and
+  # `tests/unit/test_shared_list_reconciliation.py` fails if the two spellings
+  # ever diverge or if a third appears. Bump this line and that pin together.
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.15.10
+    rev: v0.17.6
     hooks:
       - id: ruff
         name: ruff lint

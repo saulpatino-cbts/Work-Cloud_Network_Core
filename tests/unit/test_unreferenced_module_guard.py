@@ -163,12 +163,14 @@ ALLOWED_UNREACHABLE_COUNT = 6
 # while a named decision is outstanding. Lower the pin and drop the entry when
 # one is wired or deleted; never add one to make a red build green.
 #
-# Measured and classified for CORE #244. Every one was read; none is reached
-# dynamically — the package has no `importlib`, no `__import__`, no entry-point
-# group beyond `cna = "cna.cli.main:cli"`, and no name-keyed dispatch table, so
-# "nothing imports it" is the whole story here. `cna.core.topology_models` was
-# the thirteenth and was deleted rather than listed: it was a superseded draft
-# of `cna.core.topology_schema`, which 21 production modules import.
+# Measured and classified for CORE #244: twelve modules, eleven listed here.
+# Every one was read; none is reached dynamically — the package has no
+# `importlib.import_module` (only `importlib.metadata` version lookups), no
+# `__import__`, no `pkgutil`, no entry-point group beyond
+# `cna = "cna.cli.main:cli"`, and no name-keyed dispatch table, so "nothing
+# imports it" is the whole story here. `cna.core.topology_models` was the
+# twelfth and was deleted rather than listed: it was a superseded draft of
+# `cna.core.topology_schema`, which 21 production modules import.
 ALLOWED_TEST_ONLY = frozenset(
     {
         # Designed-but-unwired. Implements the Phase-A credential model
@@ -508,6 +510,14 @@ def _roots(*, include_tests: bool = True) -> frozenset[str]:
     the production view of the same graph (CORE #244). `apps/` and `scripts/`
     stay roots either way: the API and the CI utilities are both things that
     actually run.
+
+    The hole in that, named rather than left to be discovered: `scripts/ci/`
+    holds a few checks that are tests in everything but location — notably
+    `drawio_export_smoke.py`. An import added there would confer production
+    reachability on a module nothing ships. Nothing is masked today (that
+    script reaches only modules production reaches anyway), but an import
+    added to a `scripts/ci/` check to quiet this guard is laundering, not
+    wiring, and should be reviewed as such.
     """
     modules = _cna_modules()
     roots = {name for name in _entry_point_modules() if name in modules}
@@ -691,8 +701,26 @@ def test_the_production_root_set_is_smaller_but_not_empty():
             f"{reached} is not reachable from a production root. The second "
             f"graph is broken — fix it before trusting any other result here."
         )
-    # The API is a production root in its own right, not via the CLI.
-    assert "cna.core.topology_schema" in production
+
+    # `apps/` is a production root in its own right, not only via the CLI.
+    # Asserted against the referrer we mean: `cna.core.topology_schema` is
+    # reached by seventeen `cna/*` modules too, so merely asserting it is
+    # production-reached would stay green after the API edge had gone.
+    api_roots = {
+        name
+        for source, imported in _import_edges().items()
+        if source.relative_to(REPO_ROOT).parts[0] == "apps"
+        for name in imported
+    }
+    assert "cna.core.topology_schema" in api_roots, (
+        "no file under apps/ contributes a root — the API is not being "
+        "treated as production, so the two root sets differ by more than "
+        "tests/."
+    )
+    assert api_roots <= production, (
+        f"module(s) rooted in apps/ are missing from the production set: "
+        f"{', '.join(sorted(api_roots - production))}."
+    )
 
 
 def test_the_two_allow_lists_do_not_overlap():
@@ -752,20 +780,51 @@ def test_a_module_only_a_test_imports_is_reported_as_test_only():
     and by nothing else, so it must be reachable overall and unreachable from
     production. Without this, every assertion above would still pass if
     `_test_only_modules` always returned nothing.
+
+    The specimen is deliberately an allow-list entry, so the day it is wired
+    or deleted — the point of `ALLOWED_TEST_ONLY` — this test fails. That is
+    not a reason to delete the test: repoint `specimen` at another entry from
+    the list. It only becomes removable when the list is empty, and then the
+    ratchet is finished.
     """
-    assert "cna.core.module_runner" in _reachable_modules(include_tests=True)
-    assert "cna.core.module_runner" not in _reachable_modules(include_tests=False)
-    assert "cna.core.module_runner" in _test_only_modules()
-    # And the production-reached control, measured the same way.
-    assert "cna.modules.registry" not in _test_only_modules()
+    specimen = "cna.core.module_runner"
+    assert specimen in ALLOWED_TEST_ONLY, (
+        f"{specimen} left ALLOWED_TEST_ONLY. Repoint this canary at another "
+        f"entry from the list rather than deleting it."
+    )
+    assert specimen in _reachable_modules(include_tests=True), (
+        f"{specimen} is reachable from nothing at all — it belongs to "
+        f"ALLOWED_UNREACHABLE, not here."
+    )
+    assert specimen not in _reachable_modules(include_tests=False), (
+        f"{specimen} is reachable from a production root now. If it was "
+        f"wired, drop it from ALLOWED_TEST_ONLY and repoint this canary."
+    )
+    assert specimen in _test_only_modules(), (
+        f"{specimen} is reachable overall and not from production, yet "
+        f"_test_only_modules() omits it — the set difference is broken."
+    )
+    # And the production-reached control, measured the same way: a module the
+    # CLI genuinely reaches must never land in the test-only set.
+    assert "cna.modules.registry" not in _test_only_modules(), (
+        "cna.modules.registry is production-reached (cna module list) but was "
+        "reported test-only — the production root set is too narrow."
+    )
 
 
 def test_the_superseded_topology_draft_is_gone():
     """CORE #244 deleted `cna.core.topology_models`; `topology_schema` is the
     contract. A reappearance would be the draft coming back, not a new module.
     """
-    assert "cna.core.topology_models" not in _cna_modules()
-    assert "cna.core.topology_schema" in _cna_modules()
+    assert "cna.core.topology_models" not in _cna_modules(), (
+        "cna/core/topology_models.py is back. It was a superseded draft of "
+        "cna.core.topology_schema, deleted by CORE #244; if a new module "
+        "genuinely needs this name, say so here and drop this test."
+    )
+    assert "cna.core.topology_schema" in _cna_modules(), (
+        "cna.core.topology_schema is gone — the contract 21 production "
+        "modules import. This test's premise no longer holds."
+    )
 
 
 # ---------------------------------------------------------------------------

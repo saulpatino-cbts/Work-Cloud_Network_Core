@@ -24,7 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and a pinned count, both moving down only. The two lists are disjoint by
   construction and a test asserts it. Eleven modules are listed, every one read and
   classified rather than taken from the graph; none is reached dynamically, because
-  the package has no `importlib`, no `__import__`, no entry-point group beyond
+  the package has no `importlib.import_module` (only `importlib.metadata` version
+  lookups), no `__import__`, no `pkgutil`, no entry-point group beyond
   `cna = "cna.cli.main:cli"` and no name-keyed dispatch, so `cna.core.module_runner`
   — the obvious suspect — is unwired rather than hidden. Being on the list is not an
   acceptance: `cna.modules.security.discovery.aws_security` is on it so the ratchet

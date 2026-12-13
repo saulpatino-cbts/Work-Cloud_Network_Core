@@ -5,14 +5,18 @@ pre-signed download URLs with configurable TTL.
 
 Design contracts:
   - Content-type headers set per file extension (Gap #14)
-  - CORS configuration applied to bucket on every publish run (Gap #13)
+  - CORS configuration applied to bucket on every publish run (Gap #13), unless
+    the caller owns the bucket's CORS and opts out (``configure_cors_on_upload``)
   - Pre-signed URL TTL is configurable with a hard cap of 7 days (Gap #11)
   - Upload progress reported via callback (Gap #15)
   - Credentials from environment / instance profile / STS — never hardcoded
 
 Required IAM permissions for CNA-Publish role:
   s3:PutObject         — upload deliverables
-  s3:PutBucketCors     — CORS configuration
+  s3:PutBucketCors     — CORS configuration; NOT needed when the caller passes
+                         configure_cors_on_upload=False. The appliance API does,
+                         because its task role deliberately holds no such grant
+                         and a shared bucket's CORS is not one publish's to write
   s3:GetObject         — pre-signed URL generation
   s3:DeleteObject      — retention cleanup (called by RetentionEngine)
   s3:ListBucket        — status checks
@@ -30,6 +34,8 @@ logger = logging.getLogger("cna.portal.s3")
 
 _MAX_PRESIGNED_TTL_SECONDS = 7 * 24 * 3600  # 7 days hard cap
 _DEFAULT_PRESIGNED_TTL_SECONDS = 7 * 24 * 3600
+# The CLI publishes to a bucket it owns, so it keeps configuring CORS per run.
+_DEFAULT_CONFIGURE_CORS_ON_UPLOAD = True
 
 _CORS_CONFIGURATION = {
     "CORSRules": [
@@ -47,14 +53,19 @@ _CORS_CONFIGURATION = {
 class S3Deployer:
     """Uploads deliverables to S3 and generates pre-signed URLs."""
 
+    # Class-level default so an instance built without ``__init__`` still has it.
+    _configure_cors_on_upload = _DEFAULT_CONFIGURE_CORS_ON_UPLOAD
+
     def __init__(
         self,
         bucket: str,
         prefix: str = "",
         region: str = "us-east-1",
         presigned_ttl_seconds: int = _DEFAULT_PRESIGNED_TTL_SECONDS,
+        configure_cors_on_upload: bool = _DEFAULT_CONFIGURE_CORS_ON_UPLOAD,
     ):
         self._bucket = bucket
+        self._configure_cors_on_upload = configure_cors_on_upload
         self._prefix = prefix.rstrip("/")
         self._region = region
         self._ttl = min(presigned_ttl_seconds, _MAX_PRESIGNED_TTL_SECONDS)
@@ -169,8 +180,15 @@ class S3Deployer:
         """Upload all files and return {local_path_str: presigned_url}.
 
         progress_callback(filename, bytes_transferred, total_bytes)
+
+        CORS is configured first only when this deployer owns the bucket's CORS.
+        ``put_bucket_cors`` replaces the whole document with
+        ``AllowedOrigins: ["*"]``, so a caller publishing into a bucket it
+        shares passes ``configure_cors_on_upload=False`` and then needs no
+        s3:PutBucketCors grant at all.
         """
-        self.configure_cors()
+        if self._configure_cors_on_upload:
+            self.configure_cors()
         signed_urls = {}
         for fp in file_paths:
             cb = (

@@ -10,10 +10,25 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllEnvs());
 
 describe("storage configuration and independent portal capability", () => {
-  it("enables configured AWS storage, but not the Azure-only API portal publisher", () => {
+  it("enables configured AWS storage and the API portal publisher with it", () => {
+    // The API selects its portal deployer from CNA_APPLIANCE_CLOUD
+    // (cna/delivery_portal/portal_publisher.py, CORE #70), so publishing is no
+    // longer an Azure-only capability.
     expect(getStorageConfig()).toEqual({ cloud: "aws", bucket: "cna-test-artifacts", engagements: "raw-artifacts" });
     expect(isBlobStorageAvailable()).toBe(true);
-    expect(isPortalPublishingAvailable()).toBe(false);
+    expect(isPortalPublishingAvailable()).toBe(true);
+  });
+
+  it("gates portal publishing on configured storage, not on the cloud", () => {
+    for (const cloud of ["aws", "azure"]) {
+      vi.stubEnv("CNA_APPLIANCE_CLOUD", cloud);
+      expect(isPortalPublishingAvailable()).toBe(true);
+      vi.stubEnv("CNA_STORAGE_BUCKET", undefined);
+      vi.stubEnv("AZURE_STORAGE_ACCOUNT_NAME", undefined);
+      expect(isPortalPublishingAvailable()).toBe(false);
+      vi.stubEnv("CNA_STORAGE_BUCKET", "cna-test-artifacts");
+      vi.stubEnv("AZURE_STORAGE_ACCOUNT_NAME", "cnateststorage");
+    }
   });
 
   it("uses the established cloud normalizer and keeps Azure as the legacy default", () => {
@@ -40,6 +55,7 @@ describe("storage configuration and independent portal capability", () => {
   ])("rejects invalid AWS bucket configuration: %s", (bucket) => {
     vi.stubEnv("CNA_STORAGE_BUCKET", bucket);
     expect(isBlobStorageAvailable()).toBe(false);
+    expect(isPortalPublishingAvailable()).toBe(false);
     expect(getStorageConfig).toThrow("CNA_STORAGE_BUCKET");
   });
 

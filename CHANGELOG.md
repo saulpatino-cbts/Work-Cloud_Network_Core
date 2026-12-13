@@ -82,6 +82,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   than quietly dropped, because the wrong version was the one that would have been
   read during an incident.
 
+- **The client delivery portal publishes on AWS as well as Azure (#70).** Both clouds have
+  had a Phase F deployer since the beginning (`cna/delivery_portal/s3_deployer.py`,
+  `azure_blob_deployer.py`), and `cna publish` picked between them from its `--cloud`
+  option, but the appliance API's `/publish` handler only ever constructed
+  `AzureBlobDeployer`. An AWS appliance therefore had no external client portal at all:
+  `isPortalPublishingAvailable()` returned false on AWS and the UI hid the control. The
+  handler no longer names a cloud. `cna/delivery_portal/portal_publisher.py` is the one
+  place the choice is made: `resolve_portal_storage()` reads `CNA_APPLIANCE_CLOUD`
+  through the same normaliser the AI engine rules share with
+  `apps/cna-web/lib/ai-engine-rules.ts`, validates that cloud's storage variable with the
+  same rules `apps/cna-web/lib/storage.ts` applies, and returns a target;
+  `build_portal_publisher()` turns the target into a publisher and imports only that
+  cloud's SDK. Because the resolution is pure configuration — no SDK, no credential, no
+  network — a misconfigured appliance is rejected with a 503 naming the variable before
+  anything is queried or uploaded, and an engagement id that could escape its own storage
+  scope is now a 422 rather than a sanitised 500.
+  **No new environment variable, and no key material.** The AWS appliance already injects
+  `CNA_STORAGE_BUCKET` and `AWS_REGION` into the api task and already grants its task role
+  `s3:{Get,Put,Delete}Object` and `s3:ListBucket` on that bucket plus `kms:Decrypt` and
+  `kms:GenerateDataKey` on the CMK; the S3 path uses boto3's default credential chain, so
+  the task role signs everything and nothing reads an access key. The runtime environment
+  contract is unchanged. The portal scope is `portal-<engagement id>` on both clouds — an
+  Azure container, the matching S3 key prefix — which is exactly what
+  `apps/cna-web/lib/blob.ts` already deletes on engagement teardown, so AWS cleanup was
+  waiting for this and needed no change. `S3Deployer` gained
+  `configure_cors_on_upload` (default `True`, so the CLI is unchanged) and the appliance
+  passes `False`: the artifacts bucket's CORS belongs to the appliance's Terraform and the
+  task role deliberately has no `s3:PutBucketCors`, so publishing one engagement's portal
+  must not rewrite a bucket every engagement shares. `isPortalPublishingAvailable()` is now
+  simply "is storage configured", on either cloud.
+  **The scope is exact, after an independent review.** It is `portal-<engagement id>` with
+  no case fold and no truncation: both are many-to-one and `blob.ts` applies neither, so
+  folding would let two engagements share one scope — the second publish overwriting the
+  first behind an already-issued signed URL — while leaving a scope teardown can never
+  name, so retention would quietly never complete. An id that cannot make a scope both
+  clouds accept is a 422 instead, and the id pattern uses `fullmatch` because Python's `$`
+  (unlike the TypeScript regex it mirrors) also matches before a trailing newline.
+  `build_portal_publisher` raises on an unrecognised cloud rather than falling back to one,
+  and `ttl_hours` gains a floor of 1.
+  **One honest non-parity, documented in the module rather than hidden:** an S3 pre-signed
+  URL dies with the credentials that signed it, and the ECS task role hands out ~6-hour
+  sessions, so a 168-hour portal link on AWS lasts the remainder of the signing session
+  while an Azure user delegation SAS really does last its TTL. Closing that gap needs a
+  longer-lived signing identity or a CloudFront signed URL, which is appliance-side work.
+  **Not verified here:** no S3 bucket and no storage account was contacted — both
+  deployers are mocked in `tests/unit/test_portal_publisher.py`, and a live both-cloud
+  publish smoke test is still outstanding.
+
 - **The ruff version is declared in one place, and CI runs the version the hook runs
   (#254).** Three declarations, two of them floors, already disagreeing: `rev: v0.15.10`
   in `.pre-commit-config.yaml`, `ruff>=0.17.6` in `pyproject.toml`'s dev group, and

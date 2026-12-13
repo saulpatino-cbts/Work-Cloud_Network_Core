@@ -81,9 +81,10 @@ export function PortalPublishPanel({
             </p>
           )}
         </div>
-        {/* CR-CORE-01 / AWS-F-04: the portal upload uses blob storage (Azure-only
-            today). On AWS, show a short disabled-state note instead of a button
-            that would fail. */}
+        {/* CR-CORE-01 / AWS-F-04: the portal upload needs the appliance's object
+            storage, which both clouds now provide (board CORE #70). When it is
+            not configured at all, show a short disabled-state note instead of a
+            button that would fail. */}
         {storageAvailable ? (
           <button
             type="button"

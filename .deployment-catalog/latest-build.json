@@ -1,18 +1,18 @@
 {
-  "sha_tag": "sha-6cec94c",
-  "commit": "6cec94c98e6603131887749c0ed106d962d0a9ac",
-  "built_at": "2026-12-13T06:54:08Z",
-  "run_id": "49078571630",
+  "sha_tag": "sha-d929ffd",
+  "commit": "d929ffde30407006b84a23f4be1dc88efe9ee2c6",
+  "built_at": "2026-12-13T08:10:59Z",
+  "run_id": "49085085861",
   "images": {
-    "cli":      "docker.io/hybridcloudworks/cna:sha-6cec94c",
-    "api":      "docker.io/hybridcloudworks/cna:api-sha-6cec94c",
-    "web":      "docker.io/hybridcloudworks/cna:web-sha-6cec94c",
-    "migrator": "docker.io/hybridcloudworks/cna:migrator-sha-6cec94c"
+    "cli":      "docker.io/hybridcloudworks/cna:sha-d929ffd",
+    "api":      "docker.io/hybridcloudworks/cna:api-sha-d929ffd",
+    "web":      "docker.io/hybridcloudworks/cna:web-sha-d929ffd",
+    "migrator": "docker.io/hybridcloudworks/cna:migrator-sha-d929ffd"
   },
   "digests": {
-    "cli":      "docker.io/hybridcloudworks/cna@sha256:8d78d93bccfe00b2d2058f52a892f1162eee5168cab5c742fbd0eb3fd5b0b027",
-    "api":      "docker.io/hybridcloudworks/cna@sha256:446700adedf2db6e20dc4bc5ef7a02aff6e74ee4cec49eeeb6e83f128efad6b5",
-    "web":      "docker.io/hybridcloudworks/cna@sha256:38a6100f809f8c42484395c5a1618a0415f35976a50efa290733e89ef0c2dafb",
-    "migrator": "docker.io/hybridcloudworks/cna@sha256:b5a94133abdb0f7e5d2d27c1f346580036a50dd62be39001409ad9ff5e0acf3f"
+    "cli":      "docker.io/hybridcloudworks/cna@sha256:66bb75e861a74c5582d44f69f07e64e528f70db39f2bb05cad608602a3b03e13",
+    "api":      "docker.io/hybridcloudworks/cna@sha256:0ba0ef5f0243a1aa8a8b02faa6b9834f51d1c86a03026b02e1ceae9b82adcba9",
+    "web":      "docker.io/hybridcloudworks/cna@sha256:b6807fa66a8fdbfd60937d29a1dfc5cde77e6331723d9ea3e917925fb3a5074a",
+    "migrator": "docker.io/hybridcloudworks/cna@sha256:b183f9df9e1cbb2ff09efecdc856514b434d5945ed01065476fa84c931de86aa"
   }
 }

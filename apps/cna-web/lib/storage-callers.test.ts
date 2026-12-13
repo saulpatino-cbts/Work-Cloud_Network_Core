@@ -175,11 +175,28 @@ describe.each(["aws", "azure"])("%s authorized storage callers", (cloud) => {
   });
 });
 
-it("keeps external portal publishing disabled on AWS before any API call", async () => {
+it("disables external portal publishing only when storage is unconfigured", async () => {
+  // CORE #70: the API now selects its portal deployer from CNA_APPLIANCE_CLOUD,
+  // so the remaining guard is an appliance with no storage configured at all.
+  vi.stubEnv("CNA_STORAGE_BUCKET", undefined);
   expect(await publishClientPortal("eng-a")).toEqual({
     error: "External client portal publishing is not available on this appliance.",
   });
   expect(mocks.fetch).not.toHaveBeenCalled();
+});
+
+it("publishes through the API on a configured AWS appliance", async () => {
+  vi.stubEnv("CNA_API_INTERNAL_URL", "https://api.invalid");
+  mocks.member.mockResolvedValueOnce(null);
+  expect(await publishClientPortal("eng-a")).toEqual({ error: "Access denied." });
+  expect(mocks.fetch).not.toHaveBeenCalled();
+  mocks.fetch.mockResolvedValue({
+    ok: true, json: async () => ({ portal_url: "https://portal.invalid", expires_at: "later", deliverable_count: 1 }),
+  });
+  await publishClientPortal("eng-a");
+  expect(mocks.fetch).toHaveBeenCalledWith("https://api.invalid/publish", expect.objectContaining({
+    method: "POST", body: JSON.stringify({ engagement_id: "eng-a", ttl_hours: 168 }),
+  }));
 });
 
 it("retains the configured Azure API publishing path and membership gate", async () => {

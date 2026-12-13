@@ -1,6 +1,8 @@
 import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 
+import { DRAWIO_BASE_PATH } from "@/lib/drawio-embed";
+
 // Auth.js v5 with PrismaAdapter (database sessions) cannot run in Edge Runtime.
 // Importing `auth` from "@/lib/auth" here would instantiate PrismaClient in
 // Edge Runtime, which is unsupported and causes UnknownAction errors.
@@ -10,7 +12,50 @@ import type { NextRequest } from "next/server";
 // running in Node.js runtime. The middleware is NOT the security gate — server
 // components are. This matches the Auth.js v5 recommended pattern for
 // database-session adapters.
+/**
+ * Content-Security-Policy for the self-hosted draw.io editor (CORE #183).
+ *
+ * The editor is a third-party application we serve ourselves, so it gets its
+ * own policy rather than the app's. Every directive resolves to this origin
+ * and nothing else: there is no host source anywhere in it, which is what
+ * turns "the bundle does not call out" from an observation about one release
+ * into an enforced property of every release we ever ship.
+ *
+ * `frame-ancestors 'self'` rather than `'none'`, because the editor is framed
+ * by the diagram page. `style-src` needs `'unsafe-inline'`: mxGraph styles
+ * shapes through the `style` attribute. `script-src` deliberately does NOT
+ * carry `'unsafe-inline'` or `'unsafe-eval'` — draw.io 32.8.3 was observed
+ * booting, loading a topology and exporting SVG under exactly this policy with
+ * no violation reported.
+ */
+const DRAWIO_CSP = [
+  "default-src 'none'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "font-src 'self' data:",
+  "connect-src 'self' data: blob:",
+  "media-src 'self' data: blob:",
+  "worker-src 'self' blob:",
+  "frame-src 'self' data: blob:",
+  "frame-ancestors 'self'",
+  "base-uri 'none'",
+  "form-action 'none'",
+  "object-src 'none'",
+].join("; ");
+
 export function middleware(req: NextRequest) {
+  // The draw.io bundle is static third-party content with its own policy, and
+  // it needs neither the nonce nor the session redirect below.
+  if (
+    req.nextUrl.pathname === DRAWIO_BASE_PATH ||
+    req.nextUrl.pathname.startsWith(`${DRAWIO_BASE_PATH}/`)
+  ) {
+    const drawioResponse = NextResponse.next();
+    drawioResponse.headers.set("Content-Security-Policy", DRAWIO_CSP);
+    return drawioResponse;
+  }
+
   // OWA-01: Generate a unique nonce for script elements
   const nonce = Buffer.from(crypto.randomUUID()).toString("base64");
   const isProd = process.env.NODE_ENV === "production";
@@ -23,7 +68,7 @@ export function middleware(req: NextRequest) {
     img-src 'self' data:;
     font-src 'self';
     connect-src 'self' https://login.microsoftonline.com https://*.openai.azure.com;
-    frame-src 'self' https://embed.diagrams.net;
+    frame-src 'self';
     frame-ancestors 'none';
     object-src 'none';
     upgrade-insecure-requests;

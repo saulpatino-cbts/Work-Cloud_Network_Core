@@ -36,6 +36,16 @@ const nextConfig: NextConfig = {
         source: "/engagements/:id/presentation/(.*)",
         headers: [{ key: "X-Frame-Options", value: "SAMEORIGIN" }],
       },
+      {
+        // The self-hosted draw.io editor (CORE #183) is framed by the diagram
+        // page. The blanket `X-Frame-Options: DENY` above would stop the
+        // browser rendering it at all, even same-origin, so this route needs
+        // SAMEORIGIN — and nothing wider: `middleware.ts` sends this path a
+        // CSP whose `frame-ancestors 'self'` is the modern control, and both
+        // say the same thing.
+        source: "/drawio/(.*)",
+        headers: [{ key: "X-Frame-Options", value: "SAMEORIGIN" }],
+      },
     ];
   },
 };

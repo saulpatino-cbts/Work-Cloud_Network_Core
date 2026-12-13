@@ -27,3 +27,7 @@ out
 .vscode
 .idea
 *.log
+
+# A locally fetched draw.io bundle must not ride in on the build context; the
+# image gets it from the pinned drawio-webapp stage (CORE #183).
+public/drawio

@@ -116,10 +116,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   imports `from ._patch import *` only under `if TYPE_CHECKING:`, then rebinds
   `AIProjectClient` unconditionally from `._client`, so a checker resolves the
   generated class and cannot see the patched `get_openai_client` even though
-  `_patch.pyi` declares it. One per-line `# ty: ignore[unresolved-attribute]` remains,
+  `_patch.pyi` declares it. One per-line `# ty: ignore[missing-attribute]` remains,
   with the reason at the call site, and the attribute's real existence is asserted
-  against the installed distribution by the surface contract test. `ty check` is back
-  at "All checks passed!".
+  against the installed distribution by the surface contract test. The rule is spelled
+  `missing-attribute`, which is what the **pinned** `ty==0.0.107` calls it; a newer ty
+  renamed it to `unresolved-attribute`, and a local checkout running an older or newer
+  binary than the pin will disagree about the name. `ty check` is back at "All checks
+  passed!" under the pinned version.
 
 - **Both module permission lists are rebuilt from the calls the code actually makes
   (#192).** `cna/modules/network/module.yaml` and `cna/modules/security/module.yaml`

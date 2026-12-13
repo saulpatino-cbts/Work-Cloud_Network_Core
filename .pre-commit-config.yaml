@@ -165,7 +165,7 @@ repos:
   # --all-groups`, ty 0.0.107, verified 2026-12-12). It reached 0 by fixing
   # the causes, not by widening an ignore list: nothing is suppressed here,
   # `[tool.ty]` in pyproject.toml sets no rule overrides, and the single
-  # `# ty: ignore[unresolved-attribute]` in foundry_agent_client.py is
+  # `# ty: ignore[missing-attribute]` in foundry_agent_client.py is
   # per-line, carries its reason, and covers one upstream packaging defect —
   # azure-ai-projects' `__init__.py` rebinds `AIProjectClient` to the unpatched
   # generated class after its `TYPE_CHECKING` import of the patched one, so no

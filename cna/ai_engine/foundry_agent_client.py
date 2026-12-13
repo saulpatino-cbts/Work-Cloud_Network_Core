@@ -191,7 +191,7 @@ class FoundryAgentClient:
             # callable on an instance. That it really exists is asserted against the
             # installed distribution by tests/unit/test_sdk_surface_contract.py, so
             # this suppression cannot hide a genuine break.
-            openai_client = project.get_openai_client()  # ty: ignore[unresolved-attribute]
+            openai_client = project.get_openai_client()  # ty: ignore[missing-attribute]
             response = openai_client.responses.create(
                 input=prompt,
                 extra_body={

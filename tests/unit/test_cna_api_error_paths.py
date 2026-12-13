@@ -166,6 +166,33 @@ def test_publish_missing_database_url_is_503_not_200(client, api_main, monkeypat
     assert resp.status_code != 200
 
 
+def test_publish_on_aws_without_a_bucket_is_503_naming_the_variable(client, api_main, monkeypatch):
+    """2.2: an AWS appliance whose portal bucket is unset is a 503, not a 500.
+
+    The check is configuration-only and runs before any database or cloud call
+    (board CORE #70), so nothing is contacted here.
+    """
+    from cna.api_status import Outcome, status_for
+
+    monkeypatch.setattr(api_main, "DATABASE_URL", "postgresql://unused/db", raising=False)
+    monkeypatch.setenv("CNA_APPLIANCE_CLOUD", "aws")
+    monkeypatch.setenv("CNA_STORAGE_BUCKET", "")
+    resp = client.post("/publish", json={"engagement_id": "e1"})
+    assert resp.status_code == status_for(Outcome.NOT_CONFIGURED)
+    assert "CNA_STORAGE_BUCKET" in resp.json()["detail"]
+
+
+def test_publish_rejects_an_engagement_id_that_escapes_its_portal_scope(
+    client, api_main, monkeypatch
+):
+    """2.2: a traversal-shaped engagement id is a 4xx client fault, not a 5xx."""
+    monkeypatch.setattr(api_main, "DATABASE_URL", "postgresql://unused/db", raising=False)
+    monkeypatch.setenv("CNA_APPLIANCE_CLOUD", "aws")
+    monkeypatch.setenv("CNA_STORAGE_BUCKET", "cna-dev-use1-artifacts")
+    resp = client.post("/publish", json={"engagement_id": "../other"})
+    assert 400 <= resp.status_code < 500
+
+
 def test_discovery_start_invalid_request_is_4xx(client):
     """2.2: a client-fault request (missing tenant_id) maps to a 4xx class."""
     resp = client.post(

@@ -27,7 +27,7 @@ import psycopg2.extras
 from fastapi import BackgroundTasks, FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 # Ensure the repo root is on the path so `cna` package is importable.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -1471,7 +1471,10 @@ def intake(body: dict) -> dict:
 
 class PublishRequest(BaseModel):
     engagement_id: str
-    ttl_hours: int = 168  # AccessManager hard-caps at 7 days
+    # AccessManager and both deployers hard-cap at 7 days, so only the floor is
+    # stated here: zero or negative would ask the SDK to sign an already-expired
+    # link, which surfaces as a sanitised downstream error rather than a 422.
+    ttl_hours: int = Field(168, ge=1)
 
 
 def _slugify_filename(title: str, extension: str) -> str:
@@ -1537,26 +1540,44 @@ def _record_publication(engagement_id: str, record: dict) -> None:
 def publish(request: PublishRequest) -> dict:
     """Publish the engagement's published deliverables to a client portal.
 
-    Uploads them to a private per-engagement blob container, generates the
-    portal index via cna.delivery_portal, and returns a TTL-capped SAS portal
-    URL. The signed URL itself is never persisted (AccessManager's contract) —
-    only the publication metadata is recorded, so the caller must surface the
-    URL immediately. The cna-worker placeholder that once sketched this job is
-    superseded by this endpoint.
+    Uploads them to a private per-engagement scope of the appliance's object
+    storage — an Azure Blob container, or the matching ``portal-<id>/`` prefix
+    of the AWS artifacts bucket — generates the portal index via
+    cna.delivery_portal, and returns a TTL-capped signed portal URL. Which
+    cloud that is comes from cna.delivery_portal.portal_publisher, which reads
+    CNA_APPLIANCE_CLOUD; this handler never names a cloud itself (board
+    CORE #70). The signed URL itself is never persisted (AccessManager's
+    contract) — only the publication metadata is recorded, so the caller must
+    surface the URL immediately. The cna-worker placeholder that once sketched
+    this job is superseded by this endpoint.
     """
     if not DATABASE_URL:
         raise HTTPException(
             status_code=status_for(Outcome.NOT_CONFIGURED),
             detail="DATABASE_URL not configured",
         )
-    account_name = os.environ.get("AZURE_STORAGE_ACCOUNT_NAME", "")
-    if not account_name:
-        raise HTTPException(
-            status_code=status_for(Outcome.NOT_CONFIGURED),
-            detail="AZURE_STORAGE_ACCOUNT_NAME is not configured on the API.",
-        )
 
     engagement_id = request.engagement_id
+
+    # Configuration only: no SDK, no credential, no network. A misconfigured
+    # appliance is rejected before anything is queried or uploaded.
+    from cna.delivery_portal.portal_publisher import (
+        InvalidPortalScope,
+        PortalStorageNotConfigured,
+        resolve_portal_storage,
+    )
+
+    try:
+        storage_target = resolve_portal_storage(engagement_id)
+    except PortalStorageNotConfigured as exc:
+        raise HTTPException(
+            status_code=status_for(Outcome.NOT_CONFIGURED), detail=str(exc)
+        ) from None
+    except InvalidPortalScope as exc:
+        raise HTTPException(
+            status_code=status_for(Outcome.INVALID_REQUEST), detail=str(exc)
+        ) from None
+
     deliverables = _load_published_deliverables(engagement_id)
     if not deliverables:
         raise HTTPException(
@@ -1567,11 +1588,12 @@ def publish(request: PublishRequest) -> dict:
             ),
         )
 
-    # Lazy: the delivery_portal stack needs azure-storage-blob, which older
-    # API images may not carry.
+    # Lazy: the delivery_portal stack needs a cloud storage SDK, which older
+    # API images may not carry. build_portal_publisher imports only the one the
+    # resolved target needs.
     from cna.delivery_portal.access_manager import AccessManager
-    from cna.delivery_portal.azure_blob_deployer import AzureBlobDeployer
     from cna.delivery_portal.portal_generator import PortalGenerator
+    from cna.delivery_portal.portal_publisher import build_portal_publisher
     from cna.delivery_portal.retention_engine import RetentionEngine, RetentionExpiredError
     from cna.report_engine.deliverable_manifest import DeliverableManifest, DeliverableRecord
 
@@ -1628,21 +1650,17 @@ def publish(request: PublishRequest) -> dict:
                     detail="No publishable deliverable content found for this engagement.",
                 )
 
-            # Container per engagement: private, SAS-only, and deletable as a
-            # unit when DD-019 retention expires. Engagement ids are cuids
-            # (lowercase alphanumeric), which are valid container name parts.
-            container = f"portal-{engagement_id.lower()}"[:63]
-            deployer = AzureBlobDeployer(
-                account_name=account_name,
-                container_name=container,
-                sas_ttl_hours=request.ttl_hours,
-            )
-            signed_urls = deployer.upload_all(file_paths)
-            storage_location = f"https://{account_name}.blob.core.windows.net/{container}"
+            # One private scope per engagement, signed-URL-only and deletable
+            # as a unit when DD-019 retention expires: a container on Azure,
+            # the matching key prefix on AWS. apps/cna-web/lib/blob.ts deletes
+            # the same scope on engagement teardown.
+            publisher = build_portal_publisher(storage_target, ttl_hours=request.ttl_hours)
+            signed_urls = publisher.upload_all(file_paths)
+            storage_location = storage_target.storage_location
 
             access_record = AccessManager.build_record(
                 engagement_id=engagement_id,
-                cloud="azure",
+                cloud=storage_target.cloud,
                 storage_location=storage_location,
                 deliverable_count=len(file_paths),
                 ttl_hours=request.ttl_hours,
@@ -1661,13 +1679,12 @@ def publish(request: PublishRequest) -> dict:
                 expires_at=access_record.expires_at,
                 output_path=portal_path,
             )
-            portal_blob = deployer.upload(portal_path)
-            portal_url = deployer.generate_sas_token(portal_blob)
+            portal_url = publisher.publish_portal(portal_path)
 
         _record_publication(
             engagement_id,
             {
-                "cloud": "azure",
+                "cloud": storage_target.cloud,
                 "storage_location": storage_location,
                 "deliverable_count": len(file_paths),
                 "ttl_hours": access_record.ttl_hours,

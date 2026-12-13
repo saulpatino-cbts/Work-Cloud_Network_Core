@@ -27,6 +27,8 @@ def _make_s3_deployer(mock_client: MagicMock | None = None, **kwargs) -> S3Deplo
     deployer._region = kwargs.get("region", "us-east-1")
     deployer._ttl = kwargs.get("ttl", _MAX_PRESIGNED_TTL_SECONDS)
     deployer._client = mock_client or MagicMock()
+    if "configure_cors_on_upload" in kwargs:
+        deployer._configure_cors_on_upload = kwargs["configure_cors_on_upload"]
     return deployer
 
 
@@ -117,6 +119,44 @@ class TestS3DeployerConfigureCors:
         call_kwargs = mock_client.put_bucket_cors.call_args[1]
         rules = call_kwargs["CORSConfiguration"]["CORSRules"]
         assert any("GET" in rule.get("AllowedMethods", []) for rule in rules)
+
+
+# ── S3Deployer — upload_all honours the CORS ownership flag ───────────────────
+
+
+class TestS3DeployerUploadAllCors:
+    """The appliance API shares a bucket whose CORS its Terraform owns, and its
+    task role has no s3:PutBucketCors; the CLI owns its own publish bucket."""
+
+    def test_default_still_configures_cors_per_run(self, tmp_path):
+        mock_client = MagicMock()
+        deployer = _make_s3_deployer(mock_client=mock_client)
+        report = tmp_path / "report.md"
+        report.write_text("x", encoding="utf-8")
+        deployer.upload_all([report])
+        mock_client.put_bucket_cors.assert_called_once()
+        mock_client.upload_file.assert_called_once()
+
+    def test_opting_out_uploads_without_touching_bucket_cors(self, tmp_path):
+        mock_client = MagicMock()
+        deployer = _make_s3_deployer(mock_client=mock_client, configure_cors_on_upload=False)
+        report = tmp_path / "report.md"
+        report.write_text("x", encoding="utf-8")
+        signed = deployer.upload_all([report])
+        mock_client.put_bucket_cors.assert_not_called()
+        mock_client.upload_file.assert_called_once()
+        assert str(report) in signed
+
+    def test_the_constructor_records_the_choice(self):
+        with patch("cna.delivery_portal.s3_deployer.S3Deployer._make_client") as mock_mk:
+            mock_mk.return_value = MagicMock()
+            assert S3Deployer(bucket="bucket")._configure_cors_on_upload is True
+            assert (
+                S3Deployer(
+                    bucket="bucket", configure_cors_on_upload=False
+                )._configure_cors_on_upload
+                is False
+            )
 
 
 # ── S3Deployer — generate_presigned_url ───────────────────────────────────────

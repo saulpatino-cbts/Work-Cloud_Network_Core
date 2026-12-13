@@ -43,10 +43,15 @@ export function isBlobStorageAvailable(): boolean {
   }
 }
 
-/** The Python API's external portal publisher still uses AzureBlobDeployer. */
+/**
+ * The Python API's portal publisher now selects its deployer from
+ * CNA_APPLIANCE_CLOUD (cna/delivery_portal/portal_publisher.py, board
+ * CORE #70), so publishing needs the same configured backend as the rest of
+ * storage and nothing more. It stays a named capability because its failure
+ * message names the portal rather than document storage.
+ */
 export function isPortalPublishingAvailable(): boolean {
-  return normalizeApplianceCloud(process.env.CNA_APPLIANCE_CLOUD) !== "aws" &&
-    isBlobStorageAvailable();
+  return isBlobStorageAvailable();
 }
 
 export const STORAGE_UNAVAILABLE_MESSAGE =

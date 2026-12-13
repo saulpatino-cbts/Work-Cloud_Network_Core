@@ -270,9 +270,11 @@ export async function publishClientPortal(
   expiresAt?: string;
   deliverableCount?: number;
 }> {
-  // CR-CORE-01 / AWS-F-04: publishing the client portal uploads deliverables to
-  // a blob container (the API's AzureBlobDeployer) — Azure-only today. Disable
-  // it cleanly on AWS instead of returning a backend storage failure.
+  // CR-CORE-01 / AWS-F-04: publishing uploads the deliverables to the
+  // appliance's object storage through the API, which picks its deployer from
+  // CNA_APPLIANCE_CLOUD (board CORE #70) — both clouds are wired. What is left
+  // to guard is an appliance whose storage is not configured at all: disable
+  // the control cleanly rather than return a backend storage failure.
   if (!isPortalPublishingAvailable()) return { error: PORTAL_UNAVAILABLE_MESSAGE };
 
   const gate = await authorizeEngagement(engagementId, "deliverable:publish");

@@ -33,14 +33,20 @@ export const UNSTORED_ACCOUNT_TOKEN_FIELDS = [
  * Stripping here rather than in the schema keeps the control in one readable
  * place: the fields are named once, above, and the guard test asserts both
  * that they are absent from the schema and that this wrapper is in use.
+ *
+ * Exported so `prisma/schema.guard.test.ts` can exercise `linkAccount` with a
+ * provider's full token set and assert on what actually reaches Prisma — a
+ * behavioural check, where asserting the field names appear in this file is
+ * only a text match.
  */
-function tokenlessPrismaAdapter(): Adapter {
+export function tokenlessPrismaAdapter(): Adapter {
   const adapter = PrismaAdapter(prisma);
   return {
     ...adapter,
     linkAccount: (account) => {
       const stripped: Record<string, unknown> = { ...account };
       for (const field of UNSTORED_ACCOUNT_TOKEN_FIELDS) delete stripped[field];
+
       return adapter.linkAccount?.(stripped as AdapterAccount);
     },
   };

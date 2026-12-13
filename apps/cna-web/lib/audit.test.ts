@@ -6,7 +6,9 @@ vi.mock("@/lib/prisma", () => ({ prisma: { auditEvent: { create: mocks.create } 
 import {
   AUDIT_ACTIONS,
   DROPPED_PLACEHOLDER,
+  MAX_FIELD_VALUE_LENGTH,
   MAX_METADATA_VALUE_LENGTH,
+  NON_SCALAR_PLACEHOLDER,
   TRUNCATION_MARKER,
   recordAuditEvent,
   sanitizeAuditMetadata,
@@ -92,6 +94,28 @@ describe("recordAuditEvent", () => {
     expect(line).not.toContain("11111111-2222-3333-4444-555555555555");
   });
 
+  // `engagementId` comes straight off a form and `targetLabel` is a
+  // user-chosen credential label. Unbounded, any signed-in caller could grow
+  // this table without limit, and a newline in a label would forge a line in
+  // whatever an operator reads the trail with.
+  it.each(["engagementId", "targetId", "targetLabel", "actorEmail", "actorRole", "actorId"])(
+    "bounds the caller-controlled column %s",
+    async (column) => {
+      await recordAuditEvent({
+        action: "engagement.delete",
+        [column]: "x".repeat(MAX_FIELD_VALUE_LENGTH + 500),
+      });
+      expect(writtenRow()[column]).toBe(
+        "x".repeat(MAX_FIELD_VALUE_LENGTH) + TRUNCATION_MARKER,
+      );
+    },
+  );
+
+  it("strips control characters from a column, not only from metadata", async () => {
+    await recordAuditEvent({ action: "credential.delete", targetLabel: "label\nFORGED" });
+    expect(writtenRow().targetLabel).toBe("label FORGED");
+  });
+
   it("keeps the action list free of duplicates", () => {
     expect(new Set(AUDIT_ACTIONS).size).toBe(AUDIT_ACTIONS.length);
   });
@@ -129,6 +153,27 @@ describe("sanitizeAuditMetadata", () => {
 
   it("strips control characters so a value cannot forge a line", () => {
     expect(sanitizeAuditMetadata({ label: "ok\nFORGED\u0000" })!.label).toBe("ok FORGED ");
+  });
+
+  // `AuditMetadataValue` is erased at runtime; an object reaching here would
+  // otherwise be stored whole, with nested keys never tested for a secret.
+  it("drops a non-scalar value instead of serialising it", () => {
+    const out = sanitizeAuditMetadata({
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      result: { SessionToken: "AQoDY-not-a-real-value" } as any,
+    })!;
+    expect(out.result).toBe(NON_SCALAR_PLACEHOLDER);
+    expect(JSON.stringify(out)).not.toContain("AQoDY-not-a-real-value");
+  });
+
+  // Slicing by UTF-16 unit can leave a lone surrogate, which Postgres rejects
+  // in jsonb — the row would be refused and the event lost over an emoji.
+  it("truncates on code points, leaving no lone surrogate", () => {
+    const value = "a".repeat(MAX_METADATA_VALUE_LENGTH - 1) + "😀😀";
+    const out = sanitizeAuditMetadata({ note: value })!;
+    const truncated = (out.note as string).replace(TRUNCATION_MARKER, "");
+    expect(Array.from(truncated)).toHaveLength(MAX_METADATA_VALUE_LENGTH);
+    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(truncated)).toBe(false);
   });
 
   it("returns undefined for absent metadata rather than an empty object", () => {

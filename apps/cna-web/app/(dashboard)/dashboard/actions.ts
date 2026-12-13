@@ -72,7 +72,12 @@ export async function deleteEngagement(formData: FormData) {
   if (!roleCan(role, "engagement:delete")) {
     // DATA-009: a refused teardown is worth recording. Silently returning is
     // what the UI needs; it is not what an operator reading the trail needs.
-    void recordAuditEvent({
+    //
+    // Awaited, not fire-and-forget: the action returns nothing the caller is
+    // waiting on, and an unawaited promise is only as durable as the container
+    // happens to be. The row most worth having would be the one most often
+    // lost. `recordAuditEvent` cannot reject, so this cannot throw here.
+    await recordAuditEvent({
       action: "engagement.delete",
       outcome: "failure",
       actorId: session.user.id,

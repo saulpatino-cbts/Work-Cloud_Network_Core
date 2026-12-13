@@ -1,7 +1,16 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+
+const mocks = vi.hoisted(() => ({ accountCreate: vi.fn() }));
+vi.mock("@/lib/prisma", () => ({ prisma: { account: { create: mocks.accountCreate } } }));
+// `@auth/prisma-adapter` stays REAL — it is the thing under test, and the
+// point is what the wrapper hands the adapter's own `prisma.account.create`.
+// Only Auth.js's framework entry points are faked, because importing them
+// pulls in Next.js's server runtime, which does not resolve under vitest.
+vi.mock("next-auth", () => ({ default: () => ({ handlers: {}, auth: vi.fn(), signIn: vi.fn(), signOut: vi.fn() }) }));
+vi.mock("next-auth/providers/microsoft-entra-id", () => ({ default: () => ({ id: "microsoft-entra-id" }) }));
 
 /**
  * DATA-009 / CORE T-708: the NextAuth `Account` row must never hold an OAuth
@@ -37,6 +46,12 @@ describe("Account has no OAuth token columns", () => {
     expect(new RegExp(`^\\s*${field}\\b`, "m").test(modelBody("Account"))).toBe(false);
   });
 
+  // A field named `refreshToken` with `@map("refresh_token")` is the same
+  // column under another name, and the check above would not see it.
+  it.each(FORBIDDEN_ACCOUNT_FIELDS)("does not reach %s through @map", (field) => {
+    expect(modelBody("Account")).not.toContain(`@map("${field}")`);
+  });
+
   it("keeps the non-credential grant metadata the adapter still writes", () => {
     const body = modelBody("Account");
     for (const field of ["expires_at", "token_type", "scope", "session_state"]) {
@@ -52,6 +67,42 @@ describe("Account has no OAuth token columns", () => {
     for (const field of FORBIDDEN_ACCOUNT_FIELDS) {
       expect(migrations).toContain(`ALTER TABLE "Account" DROP COLUMN "${field}"`);
     }
+  });
+
+  // The behavioural half: what actually reaches Prisma. Auth.js calls
+  // `linkAccount({ ...account, userId })` with everything the provider's token
+  // endpoint returned, so this feeds the wrapper exactly that shape.
+  it("strips the tokens out of what linkAccount hands Prisma", async () => {
+    const { tokenlessPrismaAdapter } = await import("../lib/auth");
+    mocks.accountCreate.mockReset().mockResolvedValue({});
+
+    await tokenlessPrismaAdapter().linkAccount!({
+      userId: "user-a",
+      type: "oidc",
+      provider: "microsoft-entra-id",
+      providerAccountId: "subject-a",
+      access_token: "at-value-must-not-be-stored",
+      refresh_token: "rt-value-must-not-be-stored",
+      id_token: "it-value-must-not-be-stored",
+      expires_at: 1_800_000_000,
+      token_type: "bearer",
+      scope: "openid profile email",
+      session_state: "opaque",
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    } as any);
+
+    const written = mocks.accountCreate.mock.calls[0][0].data as Record<string, unknown>;
+    for (const field of FORBIDDEN_ACCOUNT_FIELDS) expect(written).not.toHaveProperty(field);
+    expect(JSON.stringify(written)).not.toContain("must-not-be-stored");
+    // The grant metadata the schema still keeps must survive the strip.
+    expect(written).toMatchObject({
+      userId: "user-a",
+      providerAccountId: "subject-a",
+      expires_at: 1_800_000_000,
+      token_type: "bearer",
+      scope: "openid profile email",
+      session_state: "opaque",
+    });
   });
 
   // Dropping the columns without this wrapper breaks sign-in: Prisma rejects

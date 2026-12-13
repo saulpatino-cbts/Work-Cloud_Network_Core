@@ -62,10 +62,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not these columns. The migration
   `20261213000017_audit_event_and_drop_oauth_tokens` is **destructive and
   irreversible** for that column data, which is the intent: the values are bearer
-  tokens that expire long before any rollback window, and a redeployed older image
-  would simply write NULLs. Both appliances run it on their next migrator pass; it is
-  a schema change inside the images and touches no item of the core ↔ appliance
-  contract — no new environment variable, no tag or manifest or signing change.
+  tokens that expire long before any rollback window could matter. **Deploy ordering
+  matters, and not in the obvious direction** — an image built before this change
+  carries a Prisma client generated from the old schema, which still declares the
+  columns, so it does *not* write NULLs: it names columns the database no longer has
+  and Prisma fails the statement. While an older image runs against a migrated
+  database, **new sign-ins and new account links fail**; users who already have an
+  `Account` row are unaffected, because Auth.js resolves them through
+  `getUserByAccount` and never calls `linkAccount`, and all existing sessions are
+  unaffected either way. The new image must be live before, or together with, the
+  migration, and the image must not be rolled back past it alone. Both appliances run
+  the migration on their next migrator pass; it is a schema change inside the images
+  and touches no item of the core ↔ appliance contract — no new environment variable,
+  no tag or manifest or signing change.
+
+  The first draft of this entry, of the migration comment and of the PR description
+  all claimed the older image "would simply write NULLs". An independent read-only
+  review of the commit caught that it would not. The claim is corrected here rather
+  than quietly dropped, because the wrong version was the one that would have been
+  read during an incident.
 
 - **The ruff version is declared in one place, and CI runs the version the hook runs
   (#254).** Three declarations, two of them floors, already disagreeing: `rev: v0.15.10`

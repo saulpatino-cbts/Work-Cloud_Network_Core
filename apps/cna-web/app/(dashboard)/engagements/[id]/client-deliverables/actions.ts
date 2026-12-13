@@ -13,6 +13,16 @@ import {
 } from "@/lib/storage";
 import { sanitizeBackendDetail } from "@/lib/summarize-error";
 import { apiHeaders } from "@/lib/api-client";
+import { recordAuditEvent } from "@/lib/audit";
+import {
+  boundPortalTtlHours,
+  portalLinkBase,
+  PORTAL_BASE_URL_UNAVAILABLE,
+  PORTAL_TOKEN_DEFAULT_TTL_HOURS,
+  signPortalToken,
+  tokenExpirySeconds,
+} from "@/lib/portal-token";
+import { randomBytes } from "node:crypto";
 
 // ─── Multi-subscription topology merge (same pattern as deliverables/actions.ts) ─
 async function getMergedTopologyJson(engagementId: string): Promise<string | null> {
@@ -258,12 +268,24 @@ export async function deleteDocument(formData: FormData) {
 
 // ─── Publish client portal ───────────────────────────────────────────────────
 // Delegates to the CNA API, which uploads the published deliverables to a
-// private per-engagement blob container and returns a TTL-capped SAS portal
-// URL. The URL is returned to the caller ONCE and never persisted.
+// private per-engagement blob container.
+//
+// Board CORE #260 changed what the client is handed. The portal may need to be
+// reachable for 30 days, and neither cloud can serve a 30-day object URL — an
+// Azure user delegation SAS caps at 7 days and an S3 pre-signed URL dies with
+// the ECS task session. So this action mints a signed portal access token,
+// records it, and asks the API to publish a portal whose links point back at
+// THIS appliance. The appliance validates the token per request and mints a
+// short-lived object URL then. The link lives 30 days; the object credential
+// lives minutes; and the link can be revoked, which no signed URL can be.
+//
+// Ordering matters and is fail-closed: the token row is written only AFTER the
+// API reports a successful publication. If publishing fails, no row exists, so
+// the token embedded in anything that was uploaded authenticates to nothing.
 
 export async function publishClientPortal(
   engagementId: string,
-  ttlHours: number = 168,
+  ttlHours: number = PORTAL_TOKEN_DEFAULT_TTL_HOURS,
 ): Promise<{
   error?: string;
   portalUrl?: string;
@@ -283,11 +305,35 @@ export async function publishClientPortal(
   const apiUrl = process.env.CNA_API_INTERNAL_URL;
   if (!apiUrl) return { error: "Discovery API is not configured." };
 
+  // Minted before the publish call because the API bakes this base into every
+  // link of the generated portal page. `randomBytes` rather than letting the
+  // database default the id: the id must exist before the row does.
+  const effectiveTtl = boundPortalTtlHours(ttlHours);
+  const tokenId = randomBytes(16).toString("base64url");
+  const expiresAt = tokenExpirySeconds(new Date(Date.now() + effectiveTtl * 3600 * 1000));
+  let linkBase: string;
+  try {
+    linkBase = portalLinkBase(signPortalToken({ jti: tokenId, engagementId, expiresAt }));
+  } catch (err: unknown) {
+    // A missing signing key or public URL. The message is one of this
+    // module's own constants, never the underlying error.
+    const message = err instanceof Error ? err.message : "";
+    return {
+      error: message === PORTAL_BASE_URL_UNAVAILABLE
+        ? PORTAL_BASE_URL_UNAVAILABLE
+        : "This appliance cannot sign a client portal link.",
+    };
+  }
+
   try {
     const res = await fetch(`${apiUrl}/publish`, {
       method: "POST",
       headers: apiHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify({ engagement_id: engagementId, ttl_hours: ttlHours }),
+      body: JSON.stringify({
+        engagement_id: engagementId,
+        ttl_hours: effectiveTtl,
+        portal_link_base: linkBase,
+      }),
     });
 
     if (!res.ok) {
@@ -304,7 +350,71 @@ export async function publishClientPortal(
       portal_url: string;
       expires_at: string;
       deliverable_count: number;
+      storage_scope?: string | null;
+      index_object?: string | null;
     };
+
+    // The API confirms an appliance-mediated publication by returning the
+    // scope it wrote into and the name it gave the portal page. Without both
+    // there is nothing for the redirect endpoint to serve, so no token row is
+    // written and the link that was baked in stays inert.
+    if (!data.storage_scope || !data.index_object) {
+      return {
+        error:
+          "The publishing service did not return an appliance-mediated portal. " +
+          "Update the API image and try again.",
+      };
+    }
+
+    // Republishing SUPERSEDES. The publish just overwrote the objects every
+    // older link for this engagement points at, so those links now resolve to
+    // content the operator did not publish for their holders — and the
+    // "Withdraw portal link" control only ever shows the newest link, so an
+    // operator who republished and then withdrew would believe access was gone
+    // while an earlier link kept resolving. One link per engagement at a time
+    // is the only state an operator can reason about.
+    const now = new Date();
+    const superseded = await prisma.portalAccessToken.updateMany({
+      where: { engagementId, revokedAt: null, expiresAt: { gt: now } },
+      data: { revokedAt: now, revokedById: gate.userId },
+    });
+
+    await prisma.portalAccessToken.create({
+      data: {
+        id: tokenId,
+        engagementId,
+        scope: data.storage_scope,
+        cloud: process.env.CNA_APPLIANCE_CLOUD ?? "",
+        indexObject: data.index_object,
+        expiresAt,
+      },
+    });
+
+    if (superseded.count > 0) {
+      await recordAuditEvent({
+        action: "portal.access.revoke",
+        actorId: gate.userId,
+        actorRole: gate.role,
+        engagementId,
+        targetType: "PortalAccessToken",
+        targetId: tokenId,
+        metadata: { revokedCount: superseded.count, reason: "superseded-by-republish" },
+      });
+    }
+
+    await recordAuditEvent({
+      action: "portal.access.issue",
+      actorId: gate.userId,
+      actorRole: gate.role,
+      engagementId,
+      targetType: "PortalAccessToken",
+      targetId: tokenId,
+      metadata: {
+        ttlHours: effectiveTtl,
+        expiresAt: expiresAt.toISOString(),
+        deliverableCount: data.deliverable_count,
+      },
+    });
 
     revalidatePath(`/engagements/${engagementId}/client-deliverables`);
     return {
@@ -313,10 +423,67 @@ export async function publishClientPortal(
       deliverableCount: data.deliverable_count,
     };
   } catch (err: unknown) {
-    console.error("[publishClientPortal] error:", err);
+    // The error NAME only. A fetch or Prisma error renders its input, and
+    // this function's inputs include the minted link base — which carries the
+    // token. The token never reaches a log line (board CORE #260).
+    const name = err instanceof Error ? err.name : "unknown error";
+    console.error(`[publishClientPortal] failed: ${name}`);
     return {
       error:
         "Could not reach the publishing service. Please try again, or contact your administrator if it persists.",
     };
   }
+}
+
+// ─── Revoke client portal access ─────────────────────────────────────────────
+// Board CORE #260. The reason the indirection design was chosen over a longer
+// signed URL: a SAS, a pre-signed URL and a CloudFront signed URL are all
+// irrevocable once issued — nothing can withdraw them before they expire. At
+// seven days that was tolerable. A 30-day bearer link that stays live after a
+// client relationship ends is a materially different risk, so withdrawing one
+// is a feature, not a follow-on.
+//
+// Revocation is a row update, and it takes effect on the NEXT request: the
+// redirect endpoint reads `revokedAt` on every exchange. An object URL already
+// minted keeps working until it expires on its own, which is minutes, not
+// days — that short window is the whole point of minting them short.
+//
+// Every live link for the engagement is withdrawn, not one chosen by id. An
+// operator revoking access wants access gone, and leaving an older link alive
+// because its id was not the one on screen is the failure mode worth closing.
+
+export async function revokePortalAccess(
+  engagementId: string,
+): Promise<{ error?: string; revokedCount?: number }> {
+  // The same authority that issues a link withdraws it.
+  const gate = await authorizeEngagement(engagementId, "deliverable:publish");
+  if (!gate.ok) return { error: denialMessage(gate) };
+
+  const now = new Date();
+  let revokedCount: number;
+  try {
+    const result = await prisma.portalAccessToken.updateMany({
+      where: { engagementId, revokedAt: null, expiresAt: { gt: now } },
+      data: { revokedAt: now, revokedById: gate.userId },
+    });
+    revokedCount = result.count;
+  } catch (err) {
+    // Name only, for the same reason as the publish path: a Prisma error
+    // renders the query it failed on, and this module's queries sit beside
+    // the ones that carry a portal token id.
+    console.error(`[revokePortalAccess] failed: ${err instanceof Error ? err.name : "unknown error"}`);
+    return { error: "Could not withdraw the portal link. Please try again." };
+  }
+
+  await recordAuditEvent({
+    action: "portal.access.revoke",
+    actorId: gate.userId,
+    actorRole: gate.role,
+    engagementId,
+    targetType: "PortalAccessToken",
+    metadata: { revokedCount },
+  });
+
+  revalidatePath(`/engagements/${engagementId}/client-deliverables`);
+  return { revokedCount };
 }

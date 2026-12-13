@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useTransition } from "react";
-import { publishClientPortal } from "./actions";
+import { publishClientPortal, revokePortalAccess } from "./actions";
 
 interface LatestPublication {
   issuedAt: string;
@@ -28,16 +28,36 @@ export function PortalPublishPanel({
     deliverableCount?: number;
   } | null>(null);
   const [copied, setCopied] = useState(false);
+  // Board CORE #260. A portal link now lives up to 30 days and can be
+  // withdrawn, which no signed storage URL can be — so the control for doing
+  // it has to be on this panel, next to the one that issues it.
+  const [isRevoking, startRevoke] = useTransition();
+  const [revoked, setRevoked] = useState<{ error?: string; revokedCount?: number } | null>(null);
 
   const isLive =
     latestPublication !== null && new Date(latestPublication.expiresAt) > new Date();
 
   function handlePublish() {
     setResult(null);
+    setRevoked(null);
     setCopied(false);
     startPublish(async () => {
       const r = await publishClientPortal(engagementId);
       setResult(r);
+    });
+  }
+
+  function handleRevoke() {
+    setRevoked(null);
+    startRevoke(async () => {
+      const r = await revokePortalAccess(engagementId);
+      // The link that was on screen is dead now; clear it so it cannot be
+      // copied out of a stale panel.
+      if (!r.error) {
+        setResult(null);
+        setCopied(false);
+      }
+      setRevoked(r);
     });
   }
 
@@ -60,8 +80,10 @@ export function PortalPublishPanel({
           </h3>
           <p className="mt-1 max-w-xl text-sm text-navy-400">
             Publishes the published deliverables to a private storage container and issues a
-            time-limited link the client can open without signing in. The link expires
-            automatically and is shown only once — copy it now.
+            time-limited link the client can open without signing in. The link points at
+            this appliance, which mints a short-lived storage credential for each request,
+            so it can be withdrawn at any time. It expires automatically and is shown only
+            once — copy it now. Publishing again withdraws the previous link.
           </p>
           {latestPublication && !result?.portalUrl && (
             <p className="mt-2 text-xs text-navy-500">
@@ -109,6 +131,37 @@ export function PortalPublishPanel({
           </span>
         )}
       </div>
+
+      {storageAvailable && (isLive || result?.portalUrl) && (
+        <div className="mt-4 flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            onClick={handleRevoke}
+            disabled={isRevoking}
+            className="inline-flex items-center rounded-lg border border-red-800/40 px-3 py-1.5 text-xs font-medium text-red-600 hover:bg-red-100/60 disabled:cursor-not-allowed disabled:opacity-50 dark:text-red-400 dark:hover:bg-red-900/30"
+          >
+            {isRevoking ? "Withdrawing…" : "Withdraw portal link"}
+          </button>
+          <span className="text-xs text-navy-500">
+            Stops every live link for this engagement immediately. Downloads already
+            in flight finish; nothing new opens.
+          </span>
+        </div>
+      )}
+
+      {revoked?.error && (
+        <div className="mt-4 rounded-lg border border-red-800/40 bg-red-50 px-3 py-2 text-sm text-red-600 dark:bg-red-900/20 dark:text-red-400">
+          {revoked.error}
+        </div>
+      )}
+
+      {revoked?.revokedCount !== undefined && (
+        <div className="mt-4 rounded-lg border border-navy-700/40 bg-navy-50 px-3 py-2 text-sm text-navy-600 dark:bg-navy-800/30 dark:text-navy-300">
+          {revoked.revokedCount === 0
+            ? "No live portal link to withdraw."
+            : `Withdrawn — ${revoked.revokedCount} portal link(s) no longer open.`}
+        </div>
+      )}
 
       {result?.error && (
         <div className="mt-4 rounded-lg border border-red-800/40 bg-red-50 px-3 py-2 text-sm text-red-600 dark:bg-red-900/20 dark:text-red-400">

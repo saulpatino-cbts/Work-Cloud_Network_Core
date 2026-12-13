@@ -26,7 +26,12 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from cna.delivery_portal.access_manager import AccessManager, AccessRecord
+from cna.delivery_portal.access_manager import (
+    APPLIANCE_LINK_MAX_TTL_HOURS,
+    DIRECT_LINK_MAX_TTL_HOURS,
+    AccessManager,
+    AccessRecord,
+)
 from cna.delivery_portal.portal_generator import PortalEntry, PortalGenerator
 from cna.delivery_portal.retention_engine import RetentionEngine, RetentionExpiredError
 from cna.report_engine.deliverable_manifest import DeliverableManifest, DeliverableRecord
@@ -214,6 +219,67 @@ class TestAccessManager:
             ttl_hours=9999,
         )
         assert record.ttl_hours == 168
+
+
+class TestLinkLifetimeCeilings:
+    """Board CORE #260 — two kinds of link, two different ceilings.
+
+    The old single ``_MAX_TTL_HOURS = 7 * 24`` was a faithful statement of a
+    STORAGE ceiling, and it still is for a link the client resolves against
+    cloud storage. It is NOT the ceiling for a link the client resolves against
+    the appliance, which trades a signed token for a freshly minted short-lived
+    object URL — there the limit is the token's, so 30 days is reachable on
+    both clouds.
+
+    The tests above pin the direct ceiling and are deliberately untouched:
+    ``cna publish`` and workflow 320 take the default and must keep behaving
+    exactly as they did.
+    """
+
+    def test_the_direct_ceiling_is_the_storage_platform_limit(self):
+        assert DIRECT_LINK_MAX_TTL_HOURS == 7 * 24
+
+    def test_the_appliance_ceiling_is_the_thirty_days_the_owner_asked_for(self):
+        assert APPLIANCE_LINK_MAX_TTL_HOURS == 30 * 24
+
+    def test_an_appliance_link_reaches_thirty_days(self):
+        _, _, effective = AccessManager.compute_expiry(
+            ttl_hours=30 * 24, max_ttl_hours=APPLIANCE_LINK_MAX_TTL_HOURS
+        )
+        assert effective == 30 * 24
+
+    def test_an_appliance_link_is_still_capped_above_thirty_days(self):
+        _, _, effective = AccessManager.compute_expiry(
+            ttl_hours=365 * 24, max_ttl_hours=APPLIANCE_LINK_MAX_TTL_HOURS
+        )
+        assert effective == APPLIANCE_LINK_MAX_TTL_HOURS
+
+    def test_the_default_is_the_storage_ceiling_so_a_caller_cannot_drift_into_thirty_days(self):
+        # A caller that has not thought about indirection must not be able to
+        # record an expiry the cloud will never honour.
+        _, _, effective = AccessManager.compute_expiry(ttl_hours=30 * 24)
+        assert effective == DIRECT_LINK_MAX_TTL_HOURS
+
+    def test_build_record_carries_the_appliance_ceiling_into_the_record(self):
+        record = AccessManager.build_record(
+            engagement_id="test",
+            cloud="azure",
+            storage_location="https://acct.blob.core.windows.net/portal-test",
+            deliverable_count=1,
+            ttl_hours=30 * 24,
+            max_ttl_hours=APPLIANCE_LINK_MAX_TTL_HOURS,
+        )
+        assert record.ttl_hours == 30 * 24
+        assert record.is_expired() is False
+        assert record.hours_remaining() > 29 * 24
+
+    def test_the_expiry_written_matches_the_effective_ttl_not_the_request(self):
+        issued, expires, effective = AccessManager.compute_expiry(
+            ttl_hours=999 * 24, max_ttl_hours=APPLIANCE_LINK_MAX_TTL_HOURS
+        )
+        span = datetime.fromisoformat(expires) - datetime.fromisoformat(issued)
+        assert effective == APPLIANCE_LINK_MAX_TTL_HOURS
+        assert abs(span - timedelta(hours=effective)) < timedelta(seconds=5)
 
 
 # ---------------------------------------------------------------- RetentionEngine

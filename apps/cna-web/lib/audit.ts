@@ -84,6 +84,21 @@ export const AUDIT_ACTIONS = [
   "ai.byo-key.save",
   /** A BYO AI provider API key was removed. */
   "ai.byo-key.clear",
+  /**
+   * A client delivery portal link was issued (board CORE #260). The link is a
+   * bearer credential that may live 30 days, so who created it and when is
+   * part of the trail.
+   */
+  "portal.access.issue",
+  /** A client delivery portal link was withdrawn before its expiry. */
+  "portal.access.revoke",
+  /**
+   * A portal link was presented at the appliance — the access record for an
+   * external, unauthenticated caller. `outcome` is `failure` when the link was
+   * refused, and `metadata.reason` says why. There is no actor: whoever holds
+   * the link is the actor, and the appliance knows nothing else about them.
+   */
+  "portal.access.use",
 ] as const;
 
 export type AuditAction = (typeof AUDIT_ACTIONS)[number];

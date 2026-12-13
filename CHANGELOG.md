@@ -11,6 +11,101 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The client delivery portal link reaches 30 days, and can be withdrawn (#260).**
+  The owner needs a deployed appliance's delivery portal reachable for up to 30 days.
+  It was hard-capped at 7 days, and that cap was not arbitrary: **neither cloud can
+  serve a 30-day object URL.** An Azure user delegation SAS cannot outlive its
+  delegation key, which Azure caps at 7 days; an S3 pre-signed URL stops working when
+  the credentials that signed it expire, and the appliance's ECS task role hands out
+  ~6-hour sessions, so AWS failed sooner than Azure rather than later. A long-lived
+  IAM user access key tops out at the same 7 days and reintroduces a static credential.
+  CloudFront signed URLs would have solved it on AWS alone — Azure Front Door has no
+  signed-URL equivalent — and would have split the platform in two.
+
+  So the link no longer points at storage. It points at **the appliance**, which is
+  already internet-reachable through its CDN, and carries a signed portal access
+  token. `GET /api/portal/<token>` and `/api/portal/<token>/d/<name>` validate the
+  token and mint a **short-lived** SAS or pre-signed URL — five minutes, ceiling
+  fifteen — then redirect. The link lives 30 days; the object credential lives
+  minutes; and it is one design on both clouds.
+
+  **Revocation is the point, not a bonus.** No SAS, pre-signed URL or CloudFront
+  signed URL can be withdrawn before it expires. At seven days that was tolerable; a
+  30-day bearer link that stays live after a client relationship ends is a different
+  risk. `revokePortalAccess` sets `revokedAt` on every live token for the engagement
+  and the redirect endpoint checks it on every exchange, so withdrawal takes effect on
+  the next request. The new `PortalAccessToken` table (migration
+  `20261214000018_portal_access_token`) holds the token's id, scope, cloud, index
+  object, expiry, revocation and a use counter — **and no part of the signature**, so
+  a reader of that table can see which links exist but cannot mint or forge one.
+
+  **No new environment variable, and no appliance Terraform change.** The token is
+  signed with HMAC-SHA256 under a key derived by HKDF-SHA256 from the existing
+  `CREDENTIAL_ENCRYPTION_KEY`, with the `info` label
+  `cna:portal-access-token:v1`. That derivation is domain separation, not decoration:
+  `lib/crypto.ts` uses the same root secret as an AES-256-GCM key, and using one key
+  as both an AEAD key and a MAC key is the classic key-reuse mistake. The link's
+  origin comes from `NEXTAUTH_URL`, which both appliances already set, and both CDNs
+  already forward `/*` to the web origin, so the route needs no new behaviour there.
+  The runtime environment contract (`CLAUDE.md` item 4) is unchanged.
+
+  **`cna publish` and workflow 320 are untouched.** They are not appliance-mediated
+  and have no 30-day requirement, so they keep issuing direct signed URLs under the
+  storage ceiling. That is enforced structurally rather than by convention:
+  `access_manager.py` now has two named ceilings — `DIRECT_LINK_MAX_TTL_HOURS`
+  (7 days, the platform limit) and `APPLIANCE_LINK_MAX_TTL_HOURS` (30 days, the
+  token's) — and `compute_expiry` **defaults to the storage one**, so a caller that
+  has not thought about indirection cannot record an expiry the cloud will not
+  honour. `/publish` opts in by supplying `portal_link_base`; without it the handler
+  behaves exactly as before, signed URLs and all.
+
+  The portal page's own deliverable links go through the appliance too. A 30-day page
+  whose downloads died after six hours would not have been a fix, so `/publish` now
+  uploads the deliverables **unsigned** when it is publishing an appliance-mediated
+  portal and writes `<base>/d/<name>` links into the generated `index.html` — no
+  signing credential is spent on a URL nobody will use.
+
+  Security properties worth stating plainly: the token is **signed, not encrypted**,
+  and carries only a token id, an engagement id and an expiry — nothing about storage.
+  A holder of the link can read that one engagement's `portal-<id>` scope, read-only,
+  until the token expires or is revoked; `generatePortalObjectUrl` builds the
+  reference from the token's own scope, so no spelling of the object name reaches
+  another engagement. Every refusal — unknown, revoked, expired, tampered, wrong
+  engagement — returns the same 404 with the same body, so nothing can be probed. The
+  redirect carries `Cache-Control: no-store` and `Referrer-Policy: no-referrer`,
+  because the page the client is on contains the token and the target *is* a
+  credential. **The token and the minted URL are never logged, returned in an error,
+  or written to an audit row.** Each exchange is recorded as `portal.access.use`
+  against the token id, with issue and revocation recorded as `portal.access.issue`
+  and `portal.access.revoke`; audit writes are budgeted per token so an endpoint
+  anyone holding a link can call cannot grow the table without bound, and a token that
+  fails its signature is never audited at all.
+
+  Five further properties came out of an adversarial review of the above and are
+  tested the same way. Publishing again **supersedes**: the new publication
+  overwrites the objects every older link addresses, and the withdraw control only
+  ever shows the newest link, so republishing revokes the engagement's live tokens
+  and records why. The exchange itself is **budgeted** per token id — a leaked link
+  is held outside the organisation with no session in front of it, and each request
+  past the signature costs a database read and a paid call to the cloud's control
+  plane to mint a credential; because the key is taken from the *signed* payload, no
+  caller can invent keys to fill the limiter. The link base the web tier supplies is
+  pinned to the redirect **route**, not just to an https origin, so the page that
+  leaves the appliance cannot be aimed at any other endpoint of it. The scope
+  recorded on a token row is **reconciled** against the one the signer would build,
+  rather than being decoration. And the object name the API chooses is now
+  ASCII-folded to a name the web tier's reader accepts: a deliverable titled
+  "Café Ltd" used to produce `café-ltd.html`, which the redirect endpoint refuses —
+  and because every refusal is deliberately identical, that would have looked exactly
+  like a revoked link. `tests/unit/test_portal_object_name_contract.py` reads the
+  reader's regex out of `apps/cna-web/lib/blob.ts` and applies it to the writer's real
+  output, so the two cannot drift apart again.
+
+  One residual risk, which code here cannot close: **the token is in the URL path**,
+  so it appears in CDN, load-balancer and ingress access logs. That is inherent to a
+  link a client pastes into a browser. Shortening the access-log retention, or
+  redacting the path, is appliance-side work and is tracked there.
+
 - **An audit trail, and the plaintext OAuth tokens are gone from the database (#166).**
   Two halves of DATA-009. The appliance kept no record of who performed an
   administrative or destructive action: deleting an engagement removes the engagement

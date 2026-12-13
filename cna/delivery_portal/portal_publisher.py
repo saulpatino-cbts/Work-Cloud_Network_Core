@@ -45,14 +45,25 @@ overwriting the first behind an already-issued signed URL — while leaving a
 scope the deleter can never name, so retention would quietly never complete. An
 engagement id that cannot make a valid scope is refused instead (422).
 
-**Known AWS limitation, deliberately not papered over.** An S3 pre-signed URL
-is signed with the caller's credentials, so it stops working when those
-credentials expire even if its own expiry is later. The appliance's ECS task
-role hands out ~6-hour sessions, so a 168-hour portal link on AWS is in
-practice good for the remainder of the signing session, while an Azure user
-delegation SAS really does last its TTL. Making the two equal needs a longer
-signing identity or a CloudFront signed URL, which is an appliance-side change
-and its own piece of work.
+**The signed-URL lifetime problem, and what CORE #260 did about it.** An S3
+pre-signed URL is signed with the caller's credentials, so it stops working
+when those credentials expire even if its own expiry is later. The appliance's
+ECS task role hands out ~6-hour sessions, so a 168-hour *direct* portal link
+on AWS is in practice good only for the remainder of the signing session,
+while an Azure user delegation SAS lasts its TTL but can never exceed 7 days.
+Neither cloud can serve a 30-day object URL at all.
+
+CORE #260 therefore stopped trying to make the object URL long-lived.
+``upload_unsigned`` / ``publish_portal_unsigned`` publish the same objects
+without signing anything, and the caller hands the client an **appliance** URL
+carrying a signed portal access token. The appliance validates that token and
+mints a short-lived SAS or pre-signed URL per request. The link lives 30 days;
+the object credential lives minutes; and the same design works on both clouds,
+which a CloudFront signed URL would not (Azure Front Door has no equivalent).
+
+``upload_all`` / ``publish_portal`` keep signing directly and are unchanged:
+``cna publish`` and workflow 320 are not appliance-mediated and have no 30-day
+requirement.
 """
 
 from __future__ import annotations
@@ -64,6 +75,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
+from urllib.parse import quote, urlsplit
 
 from cna.ai_engine.chat_agent import resolve_appliance_cloud
 
@@ -154,6 +166,84 @@ def portal_scope(engagement_id: str) -> str:
     return scope
 
 
+#: Longest accepted appliance portal link base. A portal access token is well
+#: under 300 characters; this bounds what can be baked into every link of a
+#: generated ``index.html``.
+MAX_PORTAL_LINK_BASE_LENGTH = 512
+
+#: The path segment the appliance serves one deliverable under. The redirect
+#: endpoint is ``<base>/d/<object name>``; ``<base>`` alone is the portal page.
+PORTAL_OBJECT_PATH_SEGMENT = "d"
+
+#: The one route on the appliance a portal link base may address. Mirrors
+#: ``PORTAL_ROUTE_PREFIX`` in ``apps/cna-web/lib/portal-token.ts``, which is
+#: what builds the value this module receives.
+PORTAL_ROUTE_PATH_PREFIX = "/api/portal/"
+
+#: ``<prefix>/<token>`` and nothing else. The token's own alphabet is
+#: ``v1.<base64url>.<base64url>``, so a single segment of unreserved
+#: characters is the whole of what a legitimate base can carry after the
+#: prefix.
+_PORTAL_LINK_PATH_RE = re.compile(r"^/api/portal/[A-Za-z0-9._~-]{1,900}$")
+
+
+class InvalidPortalLinkBase(ValueError):
+    """The caller-supplied appliance portal link base is not usable."""
+
+
+def validate_portal_link_base(value: str) -> str:
+    """Return ``value`` if it is a safe appliance portal link base.
+
+    The base is supplied by the appliance's web tier over the authenticated
+    internal API call, and it is baked into every link of the generated
+    ``index.html``. It is still validated here rather than trusted: a malformed
+    or attacker-influenced base would turn the delivered portal into an open
+    redirect toward another origin, and the portal is the one artifact that
+    leaves the appliance for an external client.
+
+    HTTPS only, no credentials in the authority, no query, no fragment, no
+    whitespace or control characters, no trailing slash, and bounded length.
+    """
+    if not value or len(value) > MAX_PORTAL_LINK_BASE_LENGTH:
+        raise InvalidPortalLinkBase("Portal link base is missing or too long.")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise InvalidPortalLinkBase("Portal link base contains whitespace or control characters.")
+    parsed = urlsplit(value)
+    if parsed.scheme != "https":
+        raise InvalidPortalLinkBase("Portal link base must be an https URL.")
+    if not parsed.hostname or parsed.username or parsed.password:
+        raise InvalidPortalLinkBase("Portal link base must be a plain https origin and path.")
+    if parsed.query or parsed.fragment:
+        raise InvalidPortalLinkBase("Portal link base must carry no query string or fragment.")
+    if not parsed.path or parsed.path.endswith("/"):
+        raise InvalidPortalLinkBase("Portal link base must be a path without a trailing slash.")
+    # A dot segment would let the deliverable links climb out of the token's
+    # own path and address another endpoint of the appliance.
+    if any(part in (".", "..") for part in parsed.path.split("/")):
+        raise InvalidPortalLinkBase("Portal link base must not contain a dot segment.")
+    # The path must address the redirect endpoint and only it. Host trust
+    # rests on the authenticated internal API call (``CNA_API_TOKEN``), but the
+    # PATH is pinned here as well: the base is baked into every link of a page
+    # that leaves the appliance for an external client, so a base pointing at
+    # any other route — a sign-in page, an authenticated API — would turn the
+    # delivered portal into a link farm aimed at the appliance's own surface.
+    if not _PORTAL_LINK_PATH_RE.fullmatch(parsed.path):
+        raise InvalidPortalLinkBase(
+            f"Portal link base path must be {PORTAL_ROUTE_PATH_PREFIX}<token>."
+        )
+    return value
+
+
+def portal_object_link(link_base: str, object_name: str) -> str:
+    """Build the appliance URL that serves one portal object.
+
+    ``object_name`` is percent-encoded whole — it is a single path segment, so
+    a ``/`` in it must not become a separator.
+    """
+    encoded = quote(object_name, safe="")
+    return f"{link_base}/{PORTAL_OBJECT_PATH_SEGMENT}/{encoded}"
+
+
 @dataclass(frozen=True)
 class PortalStorageTarget:
     """Where one engagement's portal is published. Configuration only."""
@@ -203,7 +293,22 @@ def resolve_portal_storage(
 
 
 class PortalPublisher(Protocol):
-    """Upload deliverables, then publish the portal page and sign it once."""
+    """Upload deliverables, then publish the portal page.
+
+    Two modes, and a publisher implements both (board CORE #260):
+
+    * **Direct** — ``upload_all`` / ``publish_portal`` sign every object as
+      they go. The client resolves those URLs against cloud storage, so their
+      lifetime is the storage platform's, capped at 7 days on Azure and in
+      practice at the signing session (~6 hours) on the appliance's AWS task
+      role. This is what ``cna publish`` and workflow 320 use, unchanged.
+    * **Appliance-mediated** — ``upload_unsigned`` / ``publish_portal_unsigned``
+      upload the same objects and sign **nothing**. The caller publishes
+      appliance URLs instead, and the appliance mints a short-lived object
+      credential per request after validating a portal access token. Nothing
+      long-lived is signed here, so no signing credential is spent on a URL
+      nobody will use.
+    """
 
     def upload_all(self, file_paths: list[Path]) -> dict[str, str]:
         """Upload each file and return ``{local path: signed download URL}``."""
@@ -211,6 +316,20 @@ class PortalPublisher(Protocol):
 
     def publish_portal(self, portal_path: Path) -> str:
         """Upload the portal page and return its single time-limited URL."""
+        ...
+
+    def upload_unsigned(self, file_paths: list[Path]) -> dict[str, str]:
+        """Upload each file and return ``{local path: object name in scope}``.
+
+        The name is relative to the engagement's portal scope on both clouds —
+        the blob name inside the Azure container, and the key *after* the
+        ``portal-<id>/`` prefix on S3 — because that is the one identifier the
+        appliance's redirect endpoint can use on either cloud.
+        """
+        ...
+
+    def publish_portal_unsigned(self, portal_path: Path) -> str:
+        """Upload the portal page and return its object name in scope."""
         ...
 
 
@@ -232,6 +351,16 @@ class _AzurePortalPublisher:
     def publish_portal(self, portal_path: Path) -> str:
         return self._deployer.generate_sas_token(self._deployer.upload(portal_path))
 
+    def upload_unsigned(self, file_paths: list[Path]) -> dict[str, str]:
+        # upload_all() calls this itself; the unsigned path must too, or the
+        # first publication into a new engagement writes into no container.
+        self._deployer.ensure_container()
+        return {str(fp): self._deployer.upload(fp) for fp in file_paths}
+
+    def publish_portal_unsigned(self, portal_path: Path) -> str:
+        self._deployer.ensure_container()
+        return self._deployer.upload(portal_path)
+
 
 class _S3PortalPublisher:
     """S3: the ``portal-<engagement id>/`` prefix of the artifacts bucket."""
@@ -239,6 +368,7 @@ class _S3PortalPublisher:
     def __init__(self, bucket: str, prefix: str, ttl_hours: int) -> None:
         from cna.delivery_portal.s3_deployer import S3Deployer
 
+        self._prefix = prefix
         self._deployer = S3Deployer(
             bucket=bucket,
             prefix=prefix,
@@ -251,6 +381,28 @@ class _S3PortalPublisher:
 
     def publish_portal(self, portal_path: Path) -> str:
         return self._deployer.generate_presigned_url(self._deployer.upload(portal_path))
+
+    def _name_in_scope(self, object_key: str) -> str:
+        """Strip the ``portal-<id>/`` prefix S3 keys carry and Azure names do not.
+
+        Fails closed rather than returning a name outside the scope: the
+        appliance's redirect endpoint rebuilds the key from scope and name, so
+        a name that did not come from this scope would address another object.
+        """
+        if not self._prefix:
+            return object_key
+        marker = f"{self._prefix}/"
+        if not object_key.startswith(marker):
+            raise PortalStorageNotConfigured(
+                "S3 returned an object key outside the engagement's portal scope."
+            )
+        return object_key[len(marker) :]
+
+    def upload_unsigned(self, file_paths: list[Path]) -> dict[str, str]:
+        return {str(fp): self._name_in_scope(self._deployer.upload(fp)) for fp in file_paths}
+
+    def publish_portal_unsigned(self, portal_path: Path) -> str:
+        return self._name_in_scope(self._deployer.upload(portal_path))
 
 
 def build_portal_publisher(target: PortalStorageTarget, ttl_hours: int) -> PortalPublisher:

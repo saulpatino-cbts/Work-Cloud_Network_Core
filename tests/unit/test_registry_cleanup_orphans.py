@@ -471,6 +471,14 @@ def _shell_options(script: str, before: int) -> set[str]:
     `set -euo pipefail`, `set -e`, `set -o pipefail` and `set -eo pipefail` are all
     recognised: the letters of each bundled short option are taken individually, and an
     `-o <name>` pair contributes that name.
+
+    `+` DISABLES, and that is the whole point of tracking state rather than collecting a
+    union (CORE #225). `set +o pipefail` — the natural thing to write around a
+    `grep -c … | …` that may legitimately return 1 — tokenizes to `["+o", "pipefail"]`,
+    which a union-only pass skips entirely while the earlier `set -euo pipefail` keeps
+    the guard green. A maintainer who forgets to re-enable it then has the exact
+    condition this guard exists to detect, with a passing build. `set +e` is the same
+    hole. Both are now removals.
     """
     options: set[str] = set()
     for match in re.finditer(r"^\s*set\s+([^\n#]*)", script[:before], re.MULTILINE):
@@ -478,18 +486,28 @@ def _shell_options(script: str, before: int) -> set[str]:
         index = 0
         while index < len(words):
             word = words[index]
-            if word == "-o" and index + 1 < len(words):
-                options.add(words[index + 1])
-                index += 2
+            sign = word[:1]
+            if sign not in "-+" or word.startswith("--"):
+                index += 1
                 continue
-            if word.startswith("-") and not word.startswith("--"):
-                for letter in word[1:]:
-                    if letter == "o":
-                        if index + 1 < len(words):
-                            options.add(words[index + 1])
-                            index += 1
-                    else:
-                        options.add(letter)
+            apply = options.add if sign == "-" else options.discard
+            if word == f"{sign}o":
+                if index + 1 < len(words):
+                    apply(words[index + 1])
+                    index += 2
+                    continue
+                # A bare `set -o` / `set +o` only LISTS the options; it changes nothing.
+                index += 1
+                continue
+            for position, letter in enumerate(word[1:], start=1):
+                if letter == "o":
+                    # `-eo pipefail`: the operand belongs to the `o`, and only a
+                    # trailing `o` can take it.
+                    if position == len(word) - 1 and index + 1 < len(words):
+                        apply(words[index + 1])
+                        index += 1
+                    continue
+                apply(letter)
             index += 1
     return options
 
@@ -570,6 +588,37 @@ class TestTheFailClosedReturnIsNotEatenByThePipe:
     def test_dropping_the_whole_set_line_is_caught(self) -> None:
         findings = fail_closed_pipeline_findings(self._mutate("set -euo pipefail", ":"))
         assert len(findings) == 2, findings
+
+    def test_disabling_pipefail_again_later_is_caught(self) -> None:
+        """`+` disables. A union-only parse calls this green (CORE #225 review, F7).
+
+        `set +o pipefail` is the natural thing to write around a command that may
+        legitimately return non-zero inside a pipeline; forgetting to re-enable it
+        restores exactly the defect this class exists to detect.
+        """
+        findings = fail_closed_pipeline_findings(
+            self._mutate("set -euo pipefail", "set -euo pipefail\nset +o pipefail")
+        )
+        assert findings, "a later `set +o pipefail` left the guard green"
+        assert all("pipefail" in f for f in findings), findings
+
+    def test_disabling_errexit_again_later_is_caught(self) -> None:
+        findings = fail_closed_pipeline_findings(
+            self._mutate("set -euo pipefail", "set -euo pipefail\nset +e")
+        )
+        assert findings, "a later `set +e` left the guard green"
+
+    def test_re_enabling_after_a_disable_is_accepted(self) -> None:
+        """The negative control for the two above: state, not a one-way latch."""
+        assert (
+            fail_closed_pipeline_findings(
+                self._mutate(
+                    "set -euo pipefail",
+                    "set -euo pipefail\nset +o pipefail\nset -o pipefail",
+                )
+            )
+            == []
+        )
 
     def test_removing_the_fail_closed_return_is_caught(self) -> None:
         """The guard protects a `return 1`; if that goes, the guard must notice."""

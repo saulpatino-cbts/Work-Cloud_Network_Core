@@ -12,18 +12,34 @@ These guards check, and they *discover* the call sites rather than listing them,
 because a listed inventory is what went stale in the first place:
 
   1. `test_no_mutating_cloud_api_call_in_the_module_layer` scans every `.py`
-     under `cna/modules/` for any attribute whose name is a real mutating boto3
-     operation, for the AWS services this repository actually uses. It needs no
-     knowledge of which variable holds which client, so a mutating call cannot
-     hide behind a receiver the resolver fails to type.
+     under `cna/modules/` for any attribute whose name is an operation of an
+     in-use AWS service that does *not* begin with a read verb. It needs no
+     knowledge of which variable holds which client, so a write cannot hide
+     behind a receiver the resolver fails to type. The read allow-list is
+     deliberate: a denylist of mutating verbs cannot be complete, and the gaps
+     are not obscure — `securityhub:BatchUpdateFindings`,
+     `guardduty:ArchiveFindings` and `organizations:CloseAccount` each begin
+     with a verb nobody thinks to add.
   2. `test_module_yaml_aws_permissions_match_the_calls_the_code_makes` resolves
      each receiver back to its `.client("<service>")` string and rebuilds the
      required-permission list from botocore's own service models, so the IAM
      action spelling (`wafv2:ListWebACLs`, not `ListWebAcls`) is authoritative
      rather than guessed. Drift in either direction fails.
-  3. The Azure list is pinned to `azure_permissions.py`, the module that already
-     resolves Azure's RBAC facts at runtime, so the two cannot diverge; and no
-     Azure SDK call in the module layer may use a mutating method.
+  3. `test_every_boto3_looking_call_resolves_to_a_service` stops guard 2 from
+     being satisfied by making the code less analyzable: an attribute that is a
+     known operation name but whose receiver cannot be traced fails by file and
+     line, instead of quietly vanishing from the derived list and inviting
+     someone to delete the action from the manifest.
+  4. `test_every_service_in_use_has_a_vetted_iam_prefix` forces a human to
+     confirm a new service's IAM prefix, which is usually but not always the
+     `boto3.client()` string (`elbv2` is `elasticloadbalancing`). A wrong guess
+     would put a non-existent action into a customer's role.
+  5. For Azure, any `begin_*` call that is not one of the three gateway BGP
+     lookups fails — resolution-free as well, because `begin_` is Azure's
+     long-running-operation prefix and its writes are long-running operations.
+     The allow-list and the manifest's Azure list both come from
+     `azure_permissions.py`, the module that already resolves Azure's RBAC
+     facts at runtime, so none of the three can drift from the others.
 
 What these guards do NOT prove, stated plainly so the green tick is not read as
 more than it is:

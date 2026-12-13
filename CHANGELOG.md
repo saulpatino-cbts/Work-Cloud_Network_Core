@@ -11,6 +11,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **An audit trail, and the plaintext OAuth tokens are gone from the database (#166).**
+  Two halves of DATA-009. The appliance kept no record of who performed an
+  administrative or destructive action: deleting an engagement removes the engagement
+  row and, by cascade, every credential, finding, document and deliverable under it,
+  and the only trace was a `console.error` emitted when a blob delete happened to
+  fail. Changing a cloud credential or saving a BYO AI provider key left nothing at
+  all. The new `AuditEvent` table records who (`actorId`, `actorEmail`, `actorRole`,
+  captured at write time), what (`action`, `outcome`), to which row (`engagementId`,
+  `targetType`, `targetId`, `targetLabel`) and non-secret detail (`metadata`), written
+  by engagement teardown, cloud-credential save and delete, the AI engine switch and
+  BYO AI key save and clear. It carries **no foreign keys on purpose**: an
+  `onDelete: Cascade` on `engagementId` would delete the record of a teardown along
+  with the engagement, and one on `actorId` would do the same when a user is removed,
+  erasing exactly the two events the table exists to keep. It has no `updatedAt` and
+  nothing updates or deletes a row; database-level append-only enforcement (revoking
+  UPDATE and DELETE from the application role) belongs to the appliances, which own
+  the database role, and is **not** done here.
+
+  `lib/audit.ts` is the only writer. It never records a secret in any form — not a
+  value, not a prefix, not a length, not a hash — and two layers hold that: the static
+  one is `lib/audit.guard.test.ts`, which strips string and template literals from
+  every shipped file and fails the build if the argument text of a `recordAuditEvent(`
+  call names an identifier that holds a plaintext secret (`spClientSecret`,
+  `awsSecretAccessKey`, `apiKey`, `spSecretEnc`, …), also refuses any file but
+  `lib/audit.ts` touching `prisma.auditEvent`, and reconciles the declared action list
+  against the call sites in both directions; the runtime backstop drops secret-named
+  metadata keys and bounds every value. Unlike the header allow-list in
+  `lib/log-redaction.ts`, a static scan is *complete* here, because metadata keys are
+  authored in this repository and never supplied by a caller. `recordAuditEvent` also
+  never rejects — it returns whether the row was written — so an audit-table problem
+  cannot turn a completed delete into a 500 for an operator who cannot reach the box.
+  The trade is stated rather than hidden: the write is outside the action's
+  transaction, so this is a best-effort trail, not an evidential ledger.
+
+  The second half **drops `Account.refresh_token`, `Account.access_token` and
+  `Account.id_token`** rather than encrypting them. Nothing in this application has
+  ever called Entra ID on a user's behalf — the provider establishes identity and
+  nothing else — so the NextAuth Prisma adapter wrote three OAuth bearer tokens in
+  plaintext at every sign-in and no code path ever read one. Encrypting a credential
+  that is never used buys a key to manage and a decryption path to get wrong;
+  dropping it buys neither. `@auth/prisma-adapter` 2.11 passes the provider's whole
+  token set to `prisma.account.create`, and Prisma rejects an unknown argument rather
+  than ignoring it, so `lib/auth.ts` now wraps the adapter and strips those three keys
+  before the write — **without that wrapper the first sign-in after the migration
+  fails with `Unknown argument 'refresh_token'`.** `prisma/schema.guard.test.ts` fails
+  the build if a column or the wrapper goes away. `expires_at`, `token_type`, `scope`
+  and `session_state` stay: they describe a grant that is no longer retained and are
+  not credentials. Existing sessions are unaffected — session lookup reads `Session`,
+  not these columns. The migration
+  `20261213000017_audit_event_and_drop_oauth_tokens` is **destructive and
+  irreversible** for that column data, which is the intent: the values are bearer
+  tokens that expire long before any rollback window, and a redeployed older image
+  would simply write NULLs. Both appliances run it on their next migrator pass; it is
+  a schema change inside the images and touches no item of the core ↔ appliance
+  contract — no new environment variable, no tag or manifest or signing change.
+
 - **The ruff version is declared in one place, and CI runs the version the hook runs
   (#254).** Three declarations, two of them floors, already disagreeing: `rev: v0.15.10`
   in `.pre-commit-config.yaml`, `ruff>=0.17.6` in `pyproject.toml`'s dev group, and

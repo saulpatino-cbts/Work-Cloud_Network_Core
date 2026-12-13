@@ -19,7 +19,13 @@ vi.mock("@/lib/prisma", () => ({ prisma: {
     findFirst: mocks.document, findMany: mocks.documents,
     deleteMany: mocks.removeDocument, create: mocks.createDocument,
   },
-  engagement: { delete: mocks.removeEngagement, updateMany: mocks.updateEngagement },
+  engagement: {
+    delete: mocks.removeEngagement, updateMany: mocks.updateEngagement,
+    // DATA-009: deleteEngagement reads the label before the cascade so the
+    // audit row can still name what was torn down.
+    findUnique: vi.fn().mockResolvedValue({ name: "e", clientOrg: "o" }),
+  },
+  auditEvent: { create: vi.fn() },
 } }));
 vi.mock("@/lib/blob", () => ({
   deleteBlob: mocks.deleteBlob, deleteContainer: mocks.deleteContainer,

@@ -2,6 +2,7 @@
 
 import { revalidatePath } from "next/cache";
 
+import { recordAuditEvent } from "@/lib/audit";
 import {
   ByoKeyRejectedError,
   clearByoApiKey,
@@ -33,6 +34,15 @@ export async function setAiEngineAction(formData: FormData): Promise<void> {
   }
 
   await setActiveAiEngine(engine, session.user.id);
+  await recordAuditEvent({
+    action: "ai.engine.change",
+    actorId: session.user.id,
+    actorEmail: session.user.email ?? null,
+    actorRole: session.user.role,
+    targetType: "AppSetting",
+    targetId: "ai.engine.active",
+    metadata: { engine },
+  });
   revalidatePath("/admin/ai-engine");
 }
 
@@ -51,10 +61,33 @@ export async function setByoApiKeyAction(
   try {
     await setByoApiKey(provider, apiKey, session.user.id);
   } catch (error) {
-    if (error instanceof ByoKeyRejectedError) return { error: error.message };
+    if (error instanceof ByoKeyRejectedError) {
+      await recordAuditEvent({
+        action: "ai.byo-key.save",
+        outcome: "failure",
+        actorId: session.user.id,
+        actorEmail: session.user.email ?? null,
+        actorRole: session.user.role,
+        targetType: "AppSetting",
+        targetId: `ai.byo.${provider}.apiKey`,
+        // The provider rejected the key. Which provider and that it was
+        // rejected is the whole record — no part of the key is written.
+        metadata: { provider, reason: "rejected-by-provider" },
+      });
+      return { error: error.message };
+    }
     throw error;
   }
 
+  await recordAuditEvent({
+    action: "ai.byo-key.save",
+    actorId: session.user.id,
+    actorEmail: session.user.email ?? null,
+    actorRole: session.user.role,
+    targetType: "AppSetting",
+    targetId: `ai.byo.${provider}.apiKey`,
+    metadata: { provider },
+  });
   revalidatePath("/admin/ai-engine");
   return { success: "Key saved and verified." };
 }
@@ -63,12 +96,21 @@ export async function clearByoApiKeyAction(
   _prev: ByoKeyActionState,
   formData: FormData,
 ): Promise<ByoKeyActionState> {
-  await requireAdmin("manage AI provider keys");
+  const session = await requireAdmin("manage AI provider keys");
 
   const provider = formData.get("provider")?.toString() ?? "";
   if (!isByoProvider(provider)) return { error: "Invalid provider." };
 
   await clearByoApiKey(provider);
+  await recordAuditEvent({
+    action: "ai.byo-key.clear",
+    actorId: session.user.id,
+    actorEmail: session.user.email ?? null,
+    actorRole: session.user.role,
+    targetType: "AppSetting",
+    targetId: `ai.byo.${provider}.apiKey`,
+    metadata: { provider },
+  });
   revalidatePath("/admin/ai-engine");
   return { success: "Key removed." };
 }

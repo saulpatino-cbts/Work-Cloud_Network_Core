@@ -1,5 +1,6 @@
 "use server";
 
+import { recordAuditEvent } from "@/lib/audit";
 import { authorizeAnyEngagement, authorizeEngagement, denialMessage } from "@/lib/engagement-authz";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { prisma } from "@/lib/prisma";
@@ -54,6 +55,19 @@ export async function addCloudCredential(
       spClientId,
       spSecretEnc,
     },
+  });
+
+  // DATA-009: that the credential changed, and which one. Never the secret,
+  // and never the encrypted secret either.
+  await recordAuditEvent({
+    action: "credential.save",
+    actorId: gate.userId,
+    actorEmail: gate.email,
+    actorRole: gate.role,
+    engagementId,
+    targetType: "CloudCredential",
+    targetLabel: label,
+    metadata: { platform: "AZURE", tenantId, subscriptionCount: subscriptionIds.length },
   });
 
   revalidatePath(`/engagements/${engagementId}`);
@@ -112,6 +126,16 @@ export async function addBulkCredentials(params: {
     }),
   );
 
+  await recordAuditEvent({
+    action: "credential.save",
+    actorId: gate.userId,
+    actorEmail: gate.email,
+    actorRole: gate.role,
+    engagementId,
+    targetType: "CloudCredential",
+    metadata: { platform: "AZURE", tenantId, bulk: true, credentialCount: unique.length },
+  });
+
   revalidatePath(`/engagements/${engagementId}`);
   return { success: true, count: unique.length };
 }
@@ -134,9 +158,11 @@ export async function deleteCloudCredential(
     // caller-supplied engagementId alone. Confirm the credential actually
     // belongs to the engagement the caller is a member of before mutating it,
     // and scope every downstream delete/update by that engagementId too.
+    // DATA-009 widens this select: the label and platform are read before the
+    // row goes away so the audit entry can name what was removed.
     const cred = await prisma.cloudCredential.findFirst({
       where: { id: credentialId, engagementId },
-      select: { id: true },
+      select: { id: true, label: true, platform: true },
     });
     if (!cred) return { error: "Credential not found." };
 
@@ -150,6 +176,18 @@ export async function deleteCloudCredential(
       data: { credentialId: null },
     });
     await prisma.cloudCredential.deleteMany({ where: { id: credentialId, engagementId } });
+
+    await recordAuditEvent({
+      action: "credential.delete",
+      actorId: gate.userId,
+      actorEmail: gate.email,
+      actorRole: gate.role,
+      engagementId,
+      targetType: "CloudCredential",
+      targetId: credentialId,
+      targetLabel: cred.label,
+      metadata: { platform: cred.platform },
+    });
 
     return { deleted: true };
   } catch {
@@ -275,6 +313,17 @@ export async function addAwsCredential(
       awsAccessKeyId,
       awsSecretEnc,
     },
+  });
+
+  await recordAuditEvent({
+    action: "credential.save",
+    actorId: gate.userId,
+    actorEmail: gate.email,
+    actorRole: gate.role,
+    engagementId,
+    targetType: "CloudCredential",
+    targetLabel: label,
+    metadata: { platform: "AWS", awsRoleArn, regionCount: awsRegions.length },
   });
 
   revalidatePath(`/engagements/${engagementId}`);

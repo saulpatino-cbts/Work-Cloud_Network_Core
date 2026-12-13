@@ -1,8 +1,50 @@
 import NextAuth from "next-auth";
+import type { Adapter, AdapterAccount } from "next-auth/adapters";
 import MicrosoftEntraID from "next-auth/providers/microsoft-entra-id";
 import { PrismaAdapter } from "@auth/prisma-adapter";
 import { prisma } from "@/lib/prisma";
 import { UserRole } from "@prisma/client";
+
+/**
+ * The OAuth token fields this application refuses to store (DATA-009 /
+ * CORE T-708). Declared once, consumed by {@link tokenlessPrismaAdapter} and
+ * asserted against the Prisma schema by `prisma/schema.guard.test.ts`.
+ */
+export const UNSTORED_ACCOUNT_TOKEN_FIELDS = [
+  "refresh_token",
+  "access_token",
+  "id_token",
+] as const;
+
+/**
+ * `PrismaAdapter`, with the OAuth bearer tokens stripped before they are
+ * written.
+ *
+ * Auth.js calls `linkAccount({ ...account, userId })` with everything the
+ * provider's token endpoint returned, and `@auth/prisma-adapter` 2.11 passes
+ * that object straight to `prisma.account.create({ data })`. The `Account`
+ * model no longer has `refresh_token`, `access_token` or `id_token` columns —
+ * this application never calls Entra ID on the user's behalf, so those
+ * credentials sat at rest in plaintext and were never read — and Prisma
+ * rejects an unknown argument rather than ignoring it. Without this wrapper
+ * the first sign-in after the migration fails with
+ * `Unknown argument 'refresh_token'`.
+ *
+ * Stripping here rather than in the schema keeps the control in one readable
+ * place: the fields are named once, above, and the guard test asserts both
+ * that they are absent from the schema and that this wrapper is in use.
+ */
+function tokenlessPrismaAdapter(): Adapter {
+  const adapter = PrismaAdapter(prisma);
+  return {
+    ...adapter,
+    linkAccount: (account) => {
+      const stripped: Record<string, unknown> = { ...account };
+      for (const field of UNSTORED_ACCOUNT_TOKEN_FIELDS) delete stripped[field];
+      return adapter.linkAccount?.(stripped as AdapterAccount);
+    },
+  };
+}
 
 export const { handlers, auth, signIn, signOut } = NextAuth({
   // Required when running behind a reverse proxy (Azure Front Door / Container Apps).
@@ -21,7 +63,7 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
       console.warn("[auth][warn]", code)
     },
   },
-  adapter: PrismaAdapter(prisma),
+  adapter: tokenlessPrismaAdapter(),
   providers: [
     MicrosoftEntraID({
       clientId: process.env.AZURE_AD_CLIENT_ID!,

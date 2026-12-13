@@ -1,5 +1,6 @@
 "use server";
 
+import { recordAuditEvent } from "@/lib/audit";
 import { auth } from "@/lib/auth";
 import { effectiveEngagementRole, roleCan } from "@/lib/authz";
 import { prisma } from "@/lib/prisma";
@@ -68,7 +69,29 @@ export async function deleteEngagement(formData: FormData) {
   // ADMIN may still tear down an engagement they are not a member of, which is
   // the one place membership is not required.
   const role = effectiveEngagementRole(session.user.role, member?.role);
-  if (!roleCan(role, "engagement:delete")) return;
+  if (!roleCan(role, "engagement:delete")) {
+    // DATA-009: a refused teardown is worth recording. Silently returning is
+    // what the UI needs; it is not what an operator reading the trail needs.
+    void recordAuditEvent({
+      action: "engagement.delete",
+      outcome: "failure",
+      actorId: session.user.id,
+      actorEmail: session.user.email ?? null,
+      actorRole: role ?? session.user.role ?? null,
+      engagementId,
+      targetType: "Engagement",
+      targetId: engagementId,
+      metadata: { reason: "forbidden" },
+    });
+    return;
+  }
+
+  // DATA-009: read the label before the cascade removes it. The audit row has
+  // to still make sense once the engagement it names no longer exists.
+  const doomed = await prisma.engagement.findUnique({
+    where: { id: engagementId },
+    select: { name: true, clientOrg: true },
+  });
 
   // DATA-001 / C6: remove backing object storage before the DB row so customer
   // artifacts are not orphaned. Best-effort — log and continue on blob errors,
@@ -110,6 +133,23 @@ export async function deleteEngagement(formData: FormData) {
   }
 
   await prisma.engagement.delete({ where: { id: engagementId } });
+
+  await recordAuditEvent({
+    action: "engagement.delete",
+    actorId: session.user.id,
+    actorEmail: session.user.email ?? null,
+    actorRole: role,
+    engagementId,
+    targetType: "Engagement",
+    targetId: engagementId,
+    targetLabel: doomed?.name ?? null,
+    metadata: {
+      clientOrg: doomed?.clientOrg ?? null,
+      // Counts, not paths: enough to see the blast radius without copying
+      // customer artifact names into a second table.
+      blobObjectsDeleted: blobPaths.length,
+    },
+  });
 
   revalidatePath("/dashboard");
   redirect("/dashboard");

@@ -1,5 +1,14 @@
 """Topology data contracts — bridge between discovery (Phase C) and diagram engine (Phase B).
 
+Version 1.4.0 — "not checked" separated from "absent" in diagnostic coverage.
+  Expanded: ObservabilityData (gateways_not_checked, bastion_not_checked,
+            firewalls_not_checked, appgw_not_checked, lb_not_checked)
+  A resource whose diagnostic-settings read was denied or failed is counted
+  here instead of silently landing in the `*_total` minus `*_with_diagnostics`
+  gap, which read as "the control is absent" (board CORE #238).
+  All new fields have defaults so v1.3.x data remains valid, but
+  `batch_record` matches the version exactly: re-export existing records.
+
 Version 1.3.0 — Phase E discovery gap-fill.
   Added Azure: AzureRouteServerBgpConnection, AzureRouteServer
   Expanded: AzureSubscriptionTopology (route_servers),
@@ -29,7 +38,7 @@ from enum import StrEnum
 
 from pydantic import BaseModel, Field
 
-TOPOLOGY_SCHEMA_VERSION = "1.3.0"
+TOPOLOGY_SCHEMA_VERSION = "1.4.0"
 
 
 # ── Enums ──────────────────────────────────────────────────────────────────
@@ -918,19 +927,31 @@ class ObservabilityData(BaseModel):
     nsg_flow_logs_total: int = 0
     # Traffic Analytics: how many enabled flow logs are feeding Traffic Analytics
     traffic_analytics_enabled: int = 0
+    # Diagnostic coverage is three-valued, not two (v1.4.0, board CORE #238).
+    # `*_total` counts the resources of that type; `*_with_diagnostics` the ones
+    # whose Log Analytics sink was observed; `*_not_checked` the ones whose read
+    # was denied (403), throttled (429), or otherwise failed. The resources that
+    # were looked at are `*_total - *_not_checked`, and that — not `*_total` — is
+    # the denominator of any coverage statement. Counting a denied read in the
+    # gap reported a control missing that was never looked at.
     gateways_with_diagnostics: int = 0
     gateways_total: int = 0
+    gateways_not_checked: int = 0
     # Bastion: how many bastion hosts have a Log Analytics diagnostic sink
     bastion_with_diagnostics: int = 0
     bastion_total: int = 0
+    bastion_not_checked: int = 0
     # Firewalls: how many Azure Firewalls have a Log Analytics diagnostic sink
     firewalls_with_diagnostics: int = 0
     firewalls_total: int = 0
+    firewalls_not_checked: int = 0
     # v1.3.0 — per-resource-type diagnostic coverage for AppGW and LB
     appgw_with_diagnostics: int = 0
     appgw_total: int = 0
+    appgw_not_checked: int = 0
     lb_with_diagnostics: int = 0
     lb_total: int = 0
+    lb_not_checked: int = 0
     # v1.3.0 — Azure Monitor alert-rule coverage (subscription-wide counts)
     metric_alert_count: int = 0
     activity_log_alert_count: int = 0

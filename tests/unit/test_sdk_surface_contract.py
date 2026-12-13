@@ -139,7 +139,7 @@ def _probe_monitor_operation_groups() -> None:
 
 
 def _probe_generic_arm_diagnostic_settings() -> None:
-    """azure_discovery._has_la_diagnostic reads diagnosticSettings through ARM.
+    """azure_discovery._check_la_diagnostic reads diagnosticSettings through ARM.
 
     `Microsoft.Insights/diagnosticSettings` has no stable ARM api-version, only
     `2021-05-01-preview`, so a generated package whose policy is "latest
@@ -157,7 +157,7 @@ def _probe_generic_arm_diagnostic_settings() -> None:
     in it. An earlier version did, and it was a tautology — it interpolated two
     module constants into a URL and then asserted one of them was in the
     result, against a path shape the implementation does not even build. It
-    passed with `_has_la_diagnostic` deleted. The request is covered where it
+    passed with `_check_la_diagnostic` deleted. The request is covered where it
     can fail for a real reason instead: `test_azure_diagnostic_settings_arm.py`
     drives the real method through a real SDK pipeline and asserts on the URL
     the SDK produced.
@@ -169,7 +169,7 @@ def _probe_generic_arm_diagnostic_settings() -> None:
     )
     assert callable(getattr(client, "send_request", None)), (
         "ResourceManagementClient has no callable `.send_request`; "
-        "azure_discovery._has_la_diagnostic reads diagnosticSettings through it."
+        "azure_discovery._check_la_diagnostic reads diagnosticSettings through it."
     )
 
 

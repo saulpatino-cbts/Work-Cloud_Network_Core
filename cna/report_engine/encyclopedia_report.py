@@ -334,12 +334,22 @@ def _topology_tables(topology: Any | None) -> dict:
         "traffic_analytics_enabled": 0,
         "gateways_with_diagnostics": 0,
         "gateways_total": 0,
+        # `*_not_checked`: reads that were denied or failed. Kept out of the
+        # coverage gap so the table never reports a control absent on a
+        # resource nobody could read (board CORE #238).
+        "gateways_not_checked": 0,
         "firewalls_with_diagnostics": 0,
         "firewalls_total": 0,
+        "firewalls_not_checked": 0,
+        "bastion_with_diagnostics": 0,
+        "bastion_total": 0,
+        "bastion_not_checked": 0,
         "appgw_with_diagnostics": 0,
         "appgw_total": 0,
+        "appgw_not_checked": 0,
         "lb_with_diagnostics": 0,
         "lb_total": 0,
+        "lb_not_checked": 0,
         "metric_alert_count": 0,
         "activity_log_alert_count": 0,
     }

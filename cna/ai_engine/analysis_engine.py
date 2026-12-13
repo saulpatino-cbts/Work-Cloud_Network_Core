@@ -134,6 +134,37 @@ def _severity(rule_id: str) -> FindingSeverity:
     return FindingSeverity.LOW
 
 
+def _checked_count(total: int, not_checked: int) -> int:
+    """Resources actually looked at — the only honest coverage denominator.
+
+    Diagnostic coverage is three-valued since board CORE #238: a read that was
+    denied, throttled or failed is counted in ``*_not_checked`` rather than in
+    the gap. Counting those resources in the denominator asserted that a
+    control is absent on a resource nobody could read, and a subscription where
+    every read is denied would have reported as 0% coverage. Clamped at zero:
+    the two counters come from the same tally loop, but a malformed or
+    hand-edited record must not produce a negative denominator.
+    """
+    return max(total - not_checked, 0)
+
+
+def _not_checked_caveat(not_checked: int, total: int, noun: str) -> str:
+    """The sentence that keeps a coverage figure from implying it is complete.
+
+    Worded to pass ``ObservedStateEnforcer``: "was not checked" states what
+    happened, where "could not be checked" trips the hedge-word list. The
+    distinction the enforcer is drawing is the right one here — the observed
+    fact is that the read returned an error, not a judgement about access.
+    """
+    if not_checked <= 0:
+        return ""
+    return (
+        f" A further {not_checked} of {total} {noun} were NOT CHECKED: the "
+        f"diagnostic-settings read returned an error or was denied for them, so "
+        f"they are excluded from this count rather than counted as uncovered."
+    )
+
+
 @dataclass
 class AnalysisOptions:
     load_aws: bool = True
@@ -1336,8 +1367,9 @@ class AnalysisEngine:
                 )
             )
 
-        if obs.firewalls_total > 0 and obs.firewalls_with_diagnostics < obs.firewalls_total:
-            missing = obs.firewalls_total - obs.firewalls_with_diagnostics
+        fw_checked = _checked_count(obs.firewalls_total, obs.firewalls_not_checked)
+        if fw_checked > 0 and obs.firewalls_with_diagnostics < fw_checked:
+            missing = fw_checked - obs.firewalls_with_diagnostics
             self._emit(
                 Finding(
                     rule_id=R_AZ_FW_NO_DIAGNOSTICS,
@@ -1348,9 +1380,12 @@ class AnalysisEngine:
                     region="Global",
                     title="Azure Firewall lacks Log Analytics diagnostic settings",
                     observed_state=ObservedState(
-                        fact=f"{missing} of {obs.firewalls_total} Azure Firewall(s) "
+                        fact=f"{missing} of {fw_checked} Azure Firewall(s) "
                         f"in subscription {sub_id} have no Log Analytics diagnostic "
-                        f"sink. Firewall rule logs and threat intel logs are lost.",
+                        f"sink. Firewall rule logs and threat intel logs are lost."
+                        + _not_checked_caveat(
+                            obs.firewalls_not_checked, obs.firewalls_total, "Azure Firewall(s)"
+                        ),
                         evidence_ref=f"discovery:azure_{sub_id}.observability"
                         f".firewalls_with_diagnostics",
                     ),
@@ -1379,8 +1414,9 @@ class AnalysisEngine:
                 )
             )
 
-        if obs.bastion_total > 0 and obs.bastion_with_diagnostics < obs.bastion_total:
-            missing = obs.bastion_total - obs.bastion_with_diagnostics
+        bastion_checked = _checked_count(obs.bastion_total, obs.bastion_not_checked)
+        if bastion_checked > 0 and obs.bastion_with_diagnostics < bastion_checked:
+            missing = bastion_checked - obs.bastion_with_diagnostics
             self._emit(
                 Finding(
                     rule_id=R_AZ_BASTION_NO_DIAGNOSTICS,
@@ -1391,9 +1427,12 @@ class AnalysisEngine:
                     region="Global",
                     title="Azure Bastion lacks session audit logging",
                     observed_state=ObservedState(
-                        fact=f"{missing} of {obs.bastion_total} Bastion host(s) "
+                        fact=f"{missing} of {bastion_checked} Bastion host(s) "
                         f"in subscription {sub_id} have no Log Analytics diagnostic "
-                        f"sink. SSH/RDP session audit trails are unavailable.",
+                        f"sink. SSH/RDP session audit trails are unavailable."
+                        + _not_checked_caveat(
+                            obs.bastion_not_checked, obs.bastion_total, "Bastion host(s)"
+                        ),
                         evidence_ref=f"discovery:azure_{sub_id}.observability"
                         f".bastion_with_diagnostics",
                     ),

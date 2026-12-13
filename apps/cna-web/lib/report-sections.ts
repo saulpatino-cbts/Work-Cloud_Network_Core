@@ -332,7 +332,18 @@ export function extractObservabilityPosture(topologyJson?: string | null): strin
     if (!o) continue;
     lines.push(`Subscription ${subName(sub)}:`);
     lines.push(`  - NSG flow logs: ${o.nsg_flow_logs_enabled ?? 0}/${o.nsg_flow_logs_total ?? 0} NSGs enabled; Traffic Analytics on ${o.traffic_analytics_enabled ?? 0} of them`);
-    lines.push(`  - Diagnostics to Log Analytics: gateways ${o.gateways_with_diagnostics ?? 0}/${o.gateways_total ?? 0}, firewalls ${o.firewalls_with_diagnostics ?? 0}/${o.firewalls_total ?? 0}, AppGW ${o.appgw_with_diagnostics ?? 0}/${o.appgw_total ?? 0}, LB ${o.lb_with_diagnostics ?? 0}/${o.lb_total ?? 0}, bastion ${o.bastion_with_diagnostics ?? 0}/${o.bastion_total ?? 0}`);
+    // Denominators are the resources actually read: a denied or failed
+    // diagnostic-settings read is reported as not checked, never folded into
+    // the coverage gap as a control that is absent (board CORE #238).
+    const diag = (withDiag: unknown, total: unknown, notChecked: unknown): string => {
+      const n = Number(notChecked ?? 0);
+      return `${Number(withDiag ?? 0)}/${Number(total ?? 0) - n}${n ? ` (${n} not checked)` : ""}`;
+    };
+    lines.push(`  - Diagnostics to Log Analytics: gateways ${diag(o.gateways_with_diagnostics, o.gateways_total, o.gateways_not_checked)}, firewalls ${diag(o.firewalls_with_diagnostics, o.firewalls_total, o.firewalls_not_checked)}, AppGW ${diag(o.appgw_with_diagnostics, o.appgw_total, o.appgw_not_checked)}, LB ${diag(o.lb_with_diagnostics, o.lb_total, o.lb_not_checked)}, bastion ${diag(o.bastion_with_diagnostics, o.bastion_total, o.bastion_not_checked)}`);
+    const notChecked = ["gateways", "firewalls", "appgw", "lb", "bastion"].reduce((sum, k) => sum + Number(o[`${k}_not_checked`] ?? 0), 0);
+    if (notChecked > 0) {
+      lines.push(`  - NOT CHECKED: ${notChecked} resource(s) whose diagnostic-settings read was denied or failed; they are excluded from the counts above and are not evidence that logging is absent`);
+    }
     lines.push(`  - Alert rules: ${o.metric_alert_count ?? 0} metric alerts, ${o.activity_log_alert_count ?? 0} activity-log alerts (subscription-wide)`);
     const workspaces = (o.log_analytics_workspaces as Array<Record<string, unknown>> | undefined) ?? [];
     for (const w of workspaces) {

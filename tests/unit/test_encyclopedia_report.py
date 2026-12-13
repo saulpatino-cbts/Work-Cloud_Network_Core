@@ -299,6 +299,44 @@ def test_expanded_html_contains_all_chapters_and_toc(findings, topology):
     assert "Acme Corp" in html
 
 
+def test_telemetry_table_separates_not_checked_from_the_coverage_gap(findings, topology):
+    """Board CORE #238, at the end of the chain that starts in discovery.
+
+    The subscription fixture carries one gateway whose diagnostic-settings read
+    failed. It must render as not checked, and the Gap column must not count
+    it: a read that did not happen is not evidence that logging is absent.
+    """
+    sub = topology.subscriptions[0]
+    sub.observability.gateways_total = 2
+    sub.observability.gateways_with_diagnostics = 0
+    sub.observability.gateways_not_checked = 1
+
+    html = _render(findings, topology, EDITION_EXPANDED)
+
+    assert "Not checked" in html, "the telemetry table has no not-checked column"
+    assert "diagnostic-settings read(s) did not complete" in html
+    row = html.split("Gateway diagnostic settings", 1)[1].split("</tr>", 1)[0]
+    cells = [c.split("</td>")[0] for c in row.split("<td>")[1:]]
+    # enabled, checked, not checked, gap
+    assert cells == ["0", "1", "1", "1"], cells
+
+
+def test_a_fully_unreadable_subscription_does_not_render_as_zero_coverage(findings, topology):
+    sub = topology.subscriptions[0]
+    sub.observability.firewalls_total = 2
+    sub.observability.firewalls_with_diagnostics = 0
+    sub.observability.firewalls_not_checked = 2
+
+    html = _render(findings, topology, EDITION_EXPANDED)
+
+    row = html.split("Firewall diagnostic settings", 1)[1].split("</tr>", 1)[0]
+    cells = [c.split("</td>")[0] for c in row.split("<td>")[1:]]
+    assert cells == ["0", "0", "2", "0"], (
+        f"a subscription whose every firewall read was denied rendered as {cells}; "
+        "the checked denominator and the gap must both be zero"
+    )
+
+
 def test_condensed_html_is_shorter_and_omits_remediation_detail(findings, topology):
     expanded = _render(findings, topology, EDITION_EXPANDED)
     condensed = _render(findings, topology, EDITION_CONDENSED)

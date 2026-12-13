@@ -34,10 +34,19 @@ import urllib3
 from azure.core.credentials import AccessToken
 from azure.core.pipeline.transport import RequestsTransport
 
+# Bound here, before any test patches the module attribute: the canned-client
+# helper below must build a REAL client even while the constructor is patched.
+from azure.mgmt.resource.resources import (
+    ResourceManagementClient as _RealResourceManagementClient,
+)
+
+from cna.core.topology_schema import ObservabilityData
 from cna.modules.network.discovery import azure_discovery
 from cna.modules.network.discovery.azure_discovery import (
     AzureDiscovery,
     AzureDiscoveryOptions,
+    DiagnosticCheck,
+    _ObservabilityContext,
 )
 
 RESOURCE_ID = (
@@ -111,24 +120,24 @@ def _discovery() -> AzureDiscovery:
     return discovery
 
 
-def _run(adapter: _CannedAdapter, resource_id: str = RESOURCE_ID) -> bool:
+def _canned_client(adapter: _CannedAdapter, sub_id: str = "sub-1"):  # noqa: ANN201
+    """A real ResourceManagementClient whose only transport is *adapter*."""
     session = requests.Session()
     session.adapters.clear()
     session.mount("https://", adapter)
     transport = RequestsTransport(session=session, session_owner=False)
 
-    from azure.mgmt.resource.resources import ResourceManagementClient
+    return _RealResourceManagementClient(
+        _FixedCredential(), sub_id, transport=transport, retry_total=0
+    )
 
-    def _client(credential, subscription_id):  # noqa: ANN001, ANN202
-        return ResourceManagementClient(
-            credential, subscription_id, transport=transport, retry_total=0
-        )
 
-    with patch(
-        "azure.mgmt.resource.resources.ResourceManagementClient",
-        side_effect=_client,
-    ):
-        return _discovery()._has_la_diagnostic("sub-1", resource_id)
+def _run(adapter: _CannedAdapter, resource_id: str = RESOURCE_ID) -> DiagnosticCheck:
+    client = _canned_client(adapter)
+    try:
+        return _discovery()._check_la_diagnostic(client, resource_id)
+    finally:
+        client.close()
 
 
 def _collection(*settings: dict) -> str:
@@ -159,23 +168,23 @@ class TestRequestShape:
 
 
 class TestVerdict:
-    def test_a_log_analytics_sink_reports_true(self):
+    def test_a_log_analytics_sink_reports_present(self):
         adapter = _CannedAdapter(200, _collection({"properties": {"workspaceId": WORKSPACE_ID}}))
 
-        assert _run(adapter) is True
+        assert _run(adapter) is DiagnosticCheck.PRESENT
 
-    def test_no_settings_at_all_reports_false(self):
-        assert _run(_CannedAdapter(200, _collection())) is False
+    def test_no_settings_at_all_reports_absent(self):
+        assert _run(_CannedAdapter(200, _collection())) is DiagnosticCheck.ABSENT
 
-    def test_a_storage_only_sink_reports_false(self):
+    def test_a_storage_only_sink_reports_absent(self):
         adapter = _CannedAdapter(
             200,
             _collection({"properties": {"storageAccountId": "/subscriptions/x/sa"}}),
         )
 
-        assert _run(adapter) is False
+        assert _run(adapter) is DiagnosticCheck.ABSENT
 
-    def test_an_empty_workspace_id_reports_false(self):
+    def test_an_empty_workspace_id_reports_absent(self):
         """ARM returns `"workspaceId": ""` for a setting with no LA sink.
 
         The documented sample response carries exactly that, which is why the
@@ -183,9 +192,9 @@ class TestVerdict:
         """
         adapter = _CannedAdapter(200, _collection({"properties": {"workspaceId": ""}}))
 
-        assert _run(adapter) is False
+        assert _run(adapter) is DiagnosticCheck.ABSENT
 
-    def test_one_log_analytics_sink_among_several_reports_true(self):
+    def test_one_log_analytics_sink_among_several_reports_present(self):
         adapter = _CannedAdapter(
             200,
             _collection(
@@ -194,57 +203,93 @@ class TestVerdict:
             ),
         )
 
-        assert _run(adapter) is True
+        assert _run(adapter) is DiagnosticCheck.PRESENT
 
 
 class TestNonSuccess:
-    """A failed read must take the failure path, not the success path.
+    """A failed read is NOT CHECKED, never "the control is absent".
 
-    Asserting only `is False` here would be a tautology: a 403 body carries no
-    `value` key, so deleting `raise_for_status()` returns False too and the test
-    would stay green over the removed guard. What the guard actually changes is
-    observable — the read is routed through the `except AzureError` handler and
-    logged as a failure instead of passing silently as a clean empty collection —
-    so that is what these assert.
+    Board CORE #238. Before it, every one of these returned `False`, and
+    `_obs_tally_diagnostics` had already incremented `*_total`, so a 403 on a
+    firewall published "this firewall has no diagnostic settings" — a control
+    reported missing on a resource nobody could read.
 
-    The verdict itself is still False, which conflates "denied" with "absent".
-    That conflation predates board CORE #229 (the MonitorManagementClient path
-    did the same) and carrying a third outcome out through the analysis engine
-    and the report template is its own change; these tests pin the behaviour that
-    exists rather than describing one that does not.
+    Each failure mode is asserted separately rather than parametrized over a
+    status code, because they do not share a code path: 403 and 429 raise
+    `HttpResponseError` from `raise_for_status()`, while a 200 with an
+    unparsable body raises `ValueError` out of `.json()` and reaches a
+    different handler.
     """
 
-    def _failure_log(self, adapter: _CannedAdapter, caplog) -> list[str]:  # noqa: ANN001
+    def _outcome_and_log(
+        self,
+        adapter: _CannedAdapter,
+        caplog,  # noqa: ANN001
+    ) -> tuple[DiagnosticCheck, list[str]]:
         with caplog.at_level(logging.DEBUG, logger=azure_discovery.logger.name):
-            verdict = _run(adapter)
-        assert verdict is False
-        return [r.getMessage() for r in caplog.records]
+            outcome = _run(adapter)
+        return outcome, [r.getMessage() for r in caplog.records]
 
-    def test_a_403_takes_the_failure_path_and_is_logged(self, caplog):  # noqa: ANN001
+    def test_a_403_is_not_checked_and_is_logged(self, caplog):  # noqa: ANN001
         adapter = _CannedAdapter(403, json.dumps({"error": {"code": "AuthorizationFailed"}}))
 
-        messages = self._failure_log(adapter, caplog)
+        outcome, messages = self._outcome_and_log(adapter, caplog)
 
-        assert any("Diagnostic settings query failed" in m for m in messages), (
-            "a denied read passed through the success path; `raise_for_status()` "
-            f"is not doing its job. Logged: {messages}"
+        assert outcome is DiagnosticCheck.NOT_CHECKED, (
+            "a denied read was reported as a resource without diagnostics; the "
+            "assessment identity's permissions gap became a customer finding"
         )
-
-    def test_a_404_takes_the_failure_path_and_is_logged(self, caplog):  # noqa: ANN001
-        adapter = _CannedAdapter(404, json.dumps({"error": {"code": "NotFound"}}))
-
-        messages = self._failure_log(adapter, caplog)
-
         assert any("Diagnostic settings query failed" in m for m in messages), messages
 
-    def test_a_200_empty_collection_does_not_take_the_failure_path(self, caplog):  # noqa: ANN001
-        """The other half of the same assertion: a real clean read is not logged.
+    def test_a_429_is_not_checked_and_is_logged(self, caplog):  # noqa: ANN001
+        adapter = _CannedAdapter(429, json.dumps({"error": {"code": "TooManyRequests"}}))
 
-        Without this, a `raise_for_status()` that fired on every response would
-        satisfy the two tests above.
+        outcome, messages = self._outcome_and_log(adapter, caplog)
+
+        assert outcome is DiagnosticCheck.NOT_CHECKED, (
+            "a throttled read was reported as absent; ARM throttling would "
+            "silently depress the reported coverage of a large estate"
+        )
+        assert any("Diagnostic settings query failed" in m for m in messages), messages
+
+    def test_a_500_is_not_checked(self, caplog):  # noqa: ANN001
+        adapter = _CannedAdapter(500, json.dumps({"error": {"code": "InternalServerError"}}))
+
+        outcome, _ = self._outcome_and_log(adapter, caplog)
+
+        assert outcome is DiagnosticCheck.NOT_CHECKED
+
+    def test_a_404_is_not_checked_and_is_logged(self, caplog):  # noqa: ANN001
+        adapter = _CannedAdapter(404, json.dumps({"error": {"code": "NotFound"}}))
+
+        outcome, messages = self._outcome_and_log(adapter, caplog)
+
+        assert outcome is DiagnosticCheck.NOT_CHECKED
+        assert any("Diagnostic settings query failed" in m for m in messages), messages
+
+    def test_a_200_with_an_unparsable_body_is_not_checked_and_is_logged(self, caplog):  # noqa: ANN001
+        """A proxy sign-in page, or any 200 that is not JSON.
+
+        This is the `ValueError` arm, not the `AzureError` arm: the status says
+        success and the body says nothing, so the read did not happen either.
         """
-        messages = self._failure_log(_CannedAdapter(200, _collection()), caplog)
+        adapter = _CannedAdapter(200, "<html>a proxy sign-in page</html>", "text/html")
 
+        outcome, messages = self._outcome_and_log(adapter, caplog)
+
+        assert outcome is DiagnosticCheck.NOT_CHECKED
+        assert any("unparsable" in m for m in messages), messages
+
+    def test_a_200_empty_collection_does_not_take_the_failure_path(self, caplog):  # noqa: ANN001
+        """The other half of the same assertion: a real clean read is absent, not unchecked.
+
+        Without this, a `raise_for_status()` that fired on every response, or a
+        handler that answered NOT_CHECKED unconditionally, would satisfy every
+        test above.
+        """
+        outcome, messages = self._outcome_and_log(_CannedAdapter(200, _collection()), caplog)
+
+        assert outcome is DiagnosticCheck.ABSENT
         assert not any("Diagnostic settings query failed" in m for m in messages), messages
 
 
@@ -263,11 +308,6 @@ class TestAnUnusableResourceIdIsNotChecked:
             _run(adapter, resource_id=bad_id)
 
         assert adapter.urls == [], "an unusable id must not reach the network"
-
-    def test_a_200_that_is_not_json_reports_false(self):
-        adapter = _CannedAdapter(200, "<html>a proxy sign-in page</html>", "text/html")
-
-        assert _run(adapter) is False
 
 
 class TestNotCheckedIsNotAbsent:
@@ -291,10 +331,171 @@ class TestNotCheckedIsNotAbsent:
             _NoSendRequest,
         ):
             with pytest.raises(RuntimeError, match="NOT CHECKED"):
-                _discovery()._has_la_diagnostic("sub-1", RESOURCE_ID)
+                with _discovery()._arm_client_for("sub-1"):
+                    pass
 
-    def test_a_missing_sdk_is_not_swallowed_into_false(self):
-        """ImportError must reach _run_observability_scan, not become `False`."""
+    def test_a_missing_sdk_is_not_swallowed(self):
+        """ImportError must reach _run_observability_scan, not become a verdict."""
         with patch.dict("sys.modules", {"azure.mgmt.resource.resources": None}):
             with pytest.raises(ImportError):
-                _discovery()._has_la_diagnostic("sub-1", RESOURCE_ID)
+                with _discovery()._arm_client_for("sub-1"):
+                    pass
+
+
+class _Resource:
+    """The one attribute `_obs_tally_diagnostics` reads off a discovered resource."""
+
+    def __init__(self, name: str) -> None:
+        self.id = f"{RESOURCE_ID}-{name}"
+
+
+class _CountingClientFactory:
+    """Builds canned ARM clients and records construction and close calls."""
+
+    def __init__(self, adapter: _CannedAdapter) -> None:
+        self._adapter = adapter
+        self.built = 0
+        self.closed = 0
+
+    def __call__(self, credential, subscription_id):  # noqa: ANN001, ANN204
+        self.built += 1
+        client = _canned_client(self._adapter, subscription_id)
+        inner_close = client.close
+        factory = self
+
+        def _close() -> None:
+            factory.closed += 1
+            inner_close()
+
+        client.close = _close
+        return client
+
+
+def _context(**groups) -> _ObservabilityContext:  # noqa: ANN003
+    return _ObservabilityContext(net=MagicMock(), sub_id="sub-1", nsg_count=0, **groups)
+
+
+class TestTheTallyKeepsNotCheckedApartFromAbsent:
+    """The counters board CORE #238 added, end to end through the collector."""
+
+    def _collect(self, adapter: _CannedAdapter, ctx: _ObservabilityContext) -> ObservabilityData:
+        obs = ObservabilityData()
+        factory = _CountingClientFactory(adapter)
+        with patch(
+            "azure.mgmt.resource.resources.ResourceManagementClient",
+            side_effect=factory,
+        ):
+            _discovery()._obs_collect_diagnostics("sub-1", ctx, obs)
+        return obs
+
+    def test_a_denied_read_lands_in_not_checked_not_in_the_gap(self):
+        adapter = _CannedAdapter(403, json.dumps({"error": {"code": "AuthorizationFailed"}}))
+
+        obs = self._collect(adapter, _context(firewalls=[_Resource("afw-1")]))
+
+        assert obs.firewalls_total == 1
+        assert obs.firewalls_with_diagnostics == 0
+        assert obs.firewalls_not_checked == 1
+        assert obs.firewalls_total - obs.firewalls_not_checked == 0, (
+            "the checked denominator must be zero, so no coverage percentage "
+            "is computed over a resource nobody read"
+        )
+
+    def test_an_observed_sink_is_counted_as_present(self):
+        adapter = _CannedAdapter(200, _collection({"properties": {"workspaceId": WORKSPACE_ID}}))
+
+        obs = self._collect(adapter, _context(load_balancers=[_Resource("lb-1")]))
+
+        assert (obs.lb_total, obs.lb_with_diagnostics, obs.lb_not_checked) == (1, 1, 0)
+
+    def test_a_clean_empty_read_is_still_counted_as_absent(self):
+        obs = self._collect(_CannedAdapter(200, _collection()), _context(appgws=[_Resource("ag")]))
+
+        assert (obs.appgw_total, obs.appgw_with_diagnostics, obs.appgw_not_checked) == (1, 0, 0)
+
+    def test_a_fully_denied_subscription_does_not_render_as_zero_percent(self):
+        """Every read denied: the checked denominator is zero in every group.
+
+        This is the acceptance condition stated on board CORE #238 — such a
+        subscription used to publish "0 of N have diagnostics" for every
+        resource type in it.
+        """
+        adapter = _CannedAdapter(403, json.dumps({"error": {"code": "AuthorizationFailed"}}))
+        ctx = _context(
+            firewalls=[_Resource("afw-1")],
+            bastion_hosts=[_Resource("bas-1")],
+            gateways=[_Resource("vgw-1")],
+            appgws=[_Resource("agw-1")],
+            load_balancers=[_Resource("lb-1"), _Resource("lb-2")],
+        )
+
+        obs = self._collect(adapter, ctx)
+
+        for total_attr, diag_attr, unchecked_attr in (
+            ("firewalls_total", "firewalls_with_diagnostics", "firewalls_not_checked"),
+            ("bastion_total", "bastion_with_diagnostics", "bastion_not_checked"),
+            ("gateways_total", "gateways_with_diagnostics", "gateways_not_checked"),
+            ("appgw_total", "appgw_with_diagnostics", "appgw_not_checked"),
+            ("lb_total", "lb_with_diagnostics", "lb_not_checked"),
+        ):
+            total = getattr(obs, total_attr)
+            assert getattr(obs, unchecked_attr) == total, total_attr
+            assert getattr(obs, diag_attr) == 0, diag_attr
+            assert total - getattr(obs, unchecked_attr) == 0, (
+                f"{total_attr} leaves a nonzero checked denominator, so the "
+                "report would still compute a 0% coverage figure"
+            )
+
+
+class TestOneClientPerSubscription:
+    """Board CORE #239: construction was per resource, and nothing was closed."""
+
+    def _collect(self, ctx: _ObservabilityContext) -> _CountingClientFactory:
+        adapter = _CannedAdapter(200, _collection())
+        factory = _CountingClientFactory(adapter)
+        with patch(
+            "azure.mgmt.resource.resources.ResourceManagementClient",
+            side_effect=factory,
+        ):
+            _discovery()._obs_collect_diagnostics("sub-1", ctx, ObservabilityData())
+        return factory
+
+    def test_six_resources_across_three_groups_build_exactly_one_client(self):
+        factory = self._collect(
+            _context(
+                firewalls=[_Resource("afw-1"), _Resource("afw-2")],
+                gateways=[_Resource("vgw-1")],
+                load_balancers=[_Resource("lb-1"), _Resource("lb-2"), _Resource("lb-3")],
+            )
+        )
+
+        assert factory.built == 1, (
+            f"built {factory.built} ResourceManagementClient(s) for one "
+            "subscription; each one opens its own connection pool against the "
+            "same throttled ARM endpoint"
+        )
+
+    def test_the_client_is_closed_when_the_subscription_scan_ends(self):
+        factory = self._collect(_context(firewalls=[_Resource("afw-1")]))
+
+        assert factory.closed == 1
+
+    def test_the_client_is_closed_on_the_error_path(self):
+        """A resource with no usable ARM id aborts the scan mid-loop."""
+        adapter = _CannedAdapter(200, _collection())
+        factory = _CountingClientFactory(adapter)
+        broken = _Resource("afw-1")
+        broken.id = None
+        with patch(
+            "azure.mgmt.resource.resources.ResourceManagementClient",
+            side_effect=factory,
+        ):
+            with pytest.raises(RuntimeError, match="NOT CHECKED"):
+                _discovery()._obs_collect_diagnostics(
+                    "sub-1", _context(firewalls=[broken]), ObservabilityData()
+                )
+
+        assert (factory.built, factory.closed) == (1, 1)
+
+    def test_a_subscription_with_none_of_these_resources_builds_no_client(self):
+        assert self._collect(_context()).built == 0

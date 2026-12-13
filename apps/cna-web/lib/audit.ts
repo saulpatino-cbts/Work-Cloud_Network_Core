@@ -48,8 +48,9 @@
  * audit write that fails must not leave the caller believing a row was
  * recorded. `recordAuditEvent` therefore resolves to `true` when the row was
  * written and `false` when it was not, logs the failure, and never rejects.
- * Callers do not await a decision from it — the action's own outcome is what
- * the user sees.
+ * Callers await it — an unawaited promise is only as durable as the container
+ * happens to be — but none branches on the result: the action's own outcome is
+ * what the user sees.
  *
  * That is a deliberate trade: this is a best-effort trail, not a transactional
  * ledger. It is written outside the action's transaction, so a crash between

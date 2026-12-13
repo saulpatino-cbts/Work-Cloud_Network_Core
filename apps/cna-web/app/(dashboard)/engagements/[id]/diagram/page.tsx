@@ -1,3 +1,4 @@
+import { drawioStandaloneUrl } from "@/lib/drawio-embed";
 import { prisma } from "@/lib/prisma";
 import { requireEngagement } from "@/lib/engagement-authz";
 import { notFound } from "next/navigation";
@@ -57,13 +58,13 @@ export default async function DiagramPage({ params }: PageProps) {
             Current state
           </span>
           <a
-            href="https://app.diagrams.net/"
+            href={drawioStandaloneUrl()}
             target="_blank"
             rel="noopener noreferrer"
             className="inline-flex items-center gap-2 rounded-lg border border-teal-700/50 bg-teal-50 dark:bg-teal-900/20 px-3 py-2 text-sm font-semibold text-teal-700 dark:text-teal-300 transition-colors hover:bg-teal-50 dark:hover:bg-teal-900/40"
           >
-            Launch draw.io
-            <span className="sr-only"> (opens in new tab)</span>
+            Open blank editor
+            <span className="sr-only"> (opens the appliance&apos;s own draw.io in a new tab)</span>
           </a>
         </div>
         <p className="mb-4 text-sm text-navy-400">

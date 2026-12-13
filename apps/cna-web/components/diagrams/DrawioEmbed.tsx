@@ -2,19 +2,22 @@
 
 import { useEffect, useRef } from "react";
 
-const DRAWIO_ORIGIN = "https://embed.diagrams.net";
+import { drawioEditorUrl, receiveDrawioMessage } from "@/lib/drawio-embed";
 
 /**
- * Embedded draw.io editor with the proto=json handshake completed.
+ * Embedded draw.io editor, served from this appliance's own web tier.
  *
- * With proto=json, embed.diagrams.net shows its spinner and waits for the
- * host page to answer its "init" postMessage with a "load" action carrying
- * diagram XML. Without that reply the editor spins forever — which is
- * exactly what the previous bare <iframe> did.
+ * With proto=json the editor shows its spinner and waits for the host page to
+ * answer its "init" postMessage with a "load" action carrying diagram XML.
+ * Without that reply it spins forever.
  *
- * The editor's Save button (and Ctrl+S) posts an "save" event carrying the
+ * The editor's Save button (and Ctrl+S) posts a "save" event carrying the
  * current XML; when `onSave` is provided we forward the XML to it and answer
  * with a "status" action so the editor clears its modified indicator.
+ *
+ * The bundle behind `drawioEditorUrl()` is a pinned, pruned copy of draw.io
+ * built into the image — no customer topology, and no request of any kind,
+ * leaves the appliance. See `lib/drawio-embed.ts` for the evidence.
  */
 export function DrawioEmbed({
   initialXml = "",
@@ -33,28 +36,22 @@ export function DrawioEmbed({
 
   useEffect(() => {
     function onMessage(event: MessageEvent) {
-      if (event.origin !== DRAWIO_ORIGIN) return;
-      if (event.source !== frameRef.current?.contentWindow) return;
+      const action = receiveDrawioMessage({
+        origin: event.origin,
+        // The editor is same-origin now, so this is the page's own origin. It
+        // is read here rather than captured at module scope because the module
+        // is also evaluated during server rendering, where there is no window.
+        expectedOrigin: window.location.origin,
+        fromEditorFrame: event.source === frameRef.current?.contentWindow,
+        data: event.data,
+        initialXml,
+      });
 
-      let msg: { event?: string; xml?: string } | null = null;
-      try {
-        msg = JSON.parse(event.data as string) as { event?: string; xml?: string };
-      } catch {
-        return;
-      }
-      if (msg?.event === "init") {
-        frameRef.current?.contentWindow?.postMessage(
-          JSON.stringify({ action: "load", xml: initialXml, autosave: 0 }),
-          DRAWIO_ORIGIN,
-        );
-      } else if (msg?.event === "save" && typeof msg.xml === "string") {
-        onSaveRef.current?.(msg.xml);
-        frameRef.current?.contentWindow?.postMessage(
-          JSON.stringify({ action: "status", message: "Saved to engagement", modified: false }),
-          DRAWIO_ORIGIN,
-        );
-      }
+      if (action.kind === "ignore") return;
+      if (action.kind === "saved") onSaveRef.current?.(action.xml);
+      frameRef.current?.contentWindow?.postMessage(action.reply, window.location.origin);
     }
+
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
   }, [initialXml]);
@@ -63,7 +60,7 @@ export function DrawioEmbed({
     <iframe
       ref={frameRef}
       title="draw.io editor"
-      src={`${DRAWIO_ORIGIN}/?embed=1&ui=min&spin=1&proto=json&libraries=1&noExitBtn=1`}
+      src={drawioEditorUrl()}
       className="h-[560px] w-full"
     />
   );

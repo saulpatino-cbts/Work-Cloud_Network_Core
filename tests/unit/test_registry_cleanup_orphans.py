@@ -438,3 +438,196 @@ class TestTheOrphanPassActuallyRefuses:
         assert result.returncode == 0, result.stdout + result.stderr
         assert deleted == []
         assert "would delete orphaned referrer" in result.stdout
+
+
+# ── The fail-closed pipeline guard (CORE #225) ───────────────────────────────
+# `orphan_candidates` fails closed: it `return 1`s rather than emit a short list when
+# the tag listing is unusable, because a short list makes live images look orphaned and
+# the pass would delete their cosign signatures — unrecoverable, and it breaks every
+# appliance's pre-deploy verification (CLAUDE.md contract item 5).
+#
+# But both call sites invoke it on the LEFT-HAND SIDE of a pipe:
+#
+#     orphan_candidates "$SNAPSHOT_A" | sort -u > "$CANDIDATES_A"
+#
+# A pipeline's exit status is its LAST command's. `sort` succeeds on empty input, so
+# without `-o pipefail` the non-zero return is discarded and the step carries on with an
+# empty candidate list. The `return 1` would still be fail-closed in the sense that it
+# emits nothing — an empty intersection deletes nothing — but the ERROR is swallowed:
+# `set -e` never fires, the job goes green, and a broken listing is reported as a clean
+# prune. The only thing standing between the two outcomes is one `set -euo pipefail` at
+# the top of the step, and nothing asserted it was there.
+#
+# The call sites are DISCOVERED rather than named by line number, which goes stale the
+# first time anyone edits the step above them.
+
+#: Functions that signal failure by return code and must not have it eaten by a pipe.
+FAIL_CLOSED_FUNCTIONS = ("orphan_candidates",)
+
+
+def _shell_options(script: str, before: int) -> set[str]:
+    """The `set` options in effect in `script` by character offset `before`.
+
+    `set -euo pipefail`, `set -e`, `set -o pipefail` and `set -eo pipefail` are all
+    recognised: the letters of each bundled short option are taken individually, and an
+    `-o <name>` pair contributes that name.
+
+    `+` DISABLES, and that is the whole point of tracking state rather than collecting a
+    union (CORE #225). `set +o pipefail` — the natural thing to write around a
+    `grep -c … | …` that may legitimately return 1 — tokenizes to `["+o", "pipefail"]`,
+    which a union-only pass skips entirely while the earlier `set -euo pipefail` keeps
+    the guard green. A maintainer who forgets to re-enable it then has the exact
+    condition this guard exists to detect, with a passing build. `set +e` is the same
+    hole. Both are now removals.
+    """
+    options: set[str] = set()
+    for match in re.finditer(r"^\s*set\s+([^\n#]*)", script[:before], re.MULTILINE):
+        words = match.group(1).split()
+        index = 0
+        while index < len(words):
+            word = words[index]
+            sign = word[:1]
+            if sign not in "-+" or word.startswith("--"):
+                index += 1
+                continue
+            apply = options.add if sign == "-" else options.discard
+            if word == f"{sign}o":
+                if index + 1 < len(words):
+                    apply(words[index + 1])
+                    index += 2
+                    continue
+                # A bare `set -o` / `set +o` only LISTS the options; it changes nothing.
+                index += 1
+                continue
+            for position, letter in enumerate(word[1:], start=1):
+                if letter == "o":
+                    # `-eo pipefail`: the operand belongs to the `o`, and only a
+                    # trailing `o` can take it.
+                    if position == len(word) - 1 and index + 1 < len(words):
+                        apply(words[index + 1])
+                        index += 1
+                    continue
+                apply(letter)
+            index += 1
+    return options
+
+
+def fail_closed_pipeline_findings(script: str) -> list[str]:
+    """Every fail-closed function piped without `-e` and `-o pipefail` in effect.
+
+    Empty means clean. A pure function of the script text so the mutation tests below
+    can feed it a deliberately broken script; the repository test feeds it the real step.
+    """
+    findings: list[str] = []
+    for name in FAIL_CLOSED_FUNCTIONS:
+        definition = re.search(rf"^\s*{re.escape(name)}\(\)\s*\{{", script, re.MULTILINE)
+        if definition is None:
+            findings.append(f"{name}() is no longer defined in this step")
+            continue
+        # The same closing-brace convention `fetch_function()` above relies on: the
+        # YAML scalar is already dedented, so the function ends at a `}` in column 0.
+        end = script.index("\n}\n", definition.start())
+        body = script[definition.start() : end]
+        if not re.search(r"^\s*return\s+[1-9]", body, re.MULTILINE):
+            findings.append(
+                f"{name}() no longer signals failure with a non-zero `return`; "
+                "either it stopped failing closed, or this guard is looking at the "
+                "wrong thing"
+            )
+        # Call sites on the left of a pipe, outside the definition.
+        outside = script[: definition.start()] + " " * (end - definition.start()) + script[end:]
+        piped = list(re.finditer(rf"^[ \t]*{re.escape(name)}\b[^\n|]*\|", outside, re.MULTILINE))
+        if not piped:
+            continue
+        for call in piped:
+            options = _shell_options(script, call.start())
+            missing = sorted({"e", "pipefail"} - options)
+            if missing:
+                line = script[: call.start()].count("\n") + 1
+                findings.append(
+                    f"line {line}: `{call.group(0).strip()}` pipes {name}(), whose "
+                    f"non-zero return is then discarded because the pipeline's status is "
+                    f"`sort`'s. Missing `set` option(s): {', '.join(missing)}"
+                )
+    return findings
+
+
+class TestTheFailClosedReturnIsNotEatenByThePipe:
+    """CORE #225, deliverable 2."""
+
+    def test_the_guard_has_something_to_find(self) -> None:
+        """Discovery, not assumption: the shapes this guard protects still exist."""
+        script = cleanup_step_script()
+        assert re.search(r"^\s*orphan_candidates\(\)\s*\{", script, re.MULTILINE)
+        returns = re.findall(r"^\s*return\s+[1-9]", script, re.MULTILINE)
+        assert len(returns) >= 2, f"expected the two fail-closed returns, found {len(returns)}"
+        piped = re.findall(r"^[ \t]*orphan_candidates\b[^\n|]*\|", script, re.MULTILINE)
+        assert len(piped) == 2, f"expected two piped call sites, found {len(piped)}: {piped}"
+
+    def test_the_step_sets_e_and_pipefail_before_the_piped_call_sites(self) -> None:
+        assert fail_closed_pipeline_findings(cleanup_step_script()) == []
+
+    # ── mutations: the guard must be able to fail ────────────────────────────
+    def _mutate(self, old: str, new: str) -> str:
+        script = cleanup_step_script()
+        assert script.count(old) == 1, f"anchor {old!r} matched {script.count(old)} times"
+        return script.replace(old, new)
+
+    def test_dropping_pipefail_is_caught(self) -> None:
+        findings = fail_closed_pipeline_findings(self._mutate("set -euo pipefail", "set -eu"))
+        assert findings, "stripping pipefail left the guard green"
+        assert all("pipefail" in f for f in findings), findings
+
+    def test_dropping_errexit_is_caught(self) -> None:
+        findings = fail_closed_pipeline_findings(
+            self._mutate("set -euo pipefail", "set -uo pipefail")
+        )
+        assert findings, "stripping -e left the guard green"
+        assert all("e" in f.split("option(s): ")[-1] for f in findings), findings
+
+    def test_dropping_the_whole_set_line_is_caught(self) -> None:
+        findings = fail_closed_pipeline_findings(self._mutate("set -euo pipefail", ":"))
+        assert len(findings) == 2, findings
+
+    def test_disabling_pipefail_again_later_is_caught(self) -> None:
+        """`+` disables. A union-only parse calls this green (CORE #225 review, F7).
+
+        `set +o pipefail` is the natural thing to write around a command that may
+        legitimately return non-zero inside a pipeline; forgetting to re-enable it
+        restores exactly the defect this class exists to detect.
+        """
+        findings = fail_closed_pipeline_findings(
+            self._mutate("set -euo pipefail", "set -euo pipefail\nset +o pipefail")
+        )
+        assert findings, "a later `set +o pipefail` left the guard green"
+        assert all("pipefail" in f for f in findings), findings
+
+    def test_disabling_errexit_again_later_is_caught(self) -> None:
+        findings = fail_closed_pipeline_findings(
+            self._mutate("set -euo pipefail", "set -euo pipefail\nset +e")
+        )
+        assert findings, "a later `set +e` left the guard green"
+
+    def test_re_enabling_after_a_disable_is_accepted(self) -> None:
+        """The negative control for the two above: state, not a one-way latch."""
+        assert (
+            fail_closed_pipeline_findings(
+                self._mutate(
+                    "set -euo pipefail",
+                    "set -euo pipefail\nset +o pipefail\nset -o pipefail",
+                )
+            )
+            == []
+        )
+
+    def test_removing_the_fail_closed_return_is_caught(self) -> None:
+        """The guard protects a `return 1`; if that goes, the guard must notice."""
+        script = cleanup_step_script()
+        mutated = re.sub(r"^(\s*)return 1$", r"\1return 0", script, flags=re.MULTILINE)
+        assert mutated != script
+        findings = fail_closed_pipeline_findings(mutated)
+        assert any("non-zero `return`" in f for f in findings), findings
+
+    def test_a_clean_fixture_produces_no_findings(self) -> None:
+        """The negative control, so the mutations above cannot pass for the wrong reason."""
+        assert fail_closed_pipeline_findings(cleanup_step_script()) == []

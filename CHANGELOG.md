@@ -50,6 +50,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gateway BGP POST actions. The security module declares no Azure permissions, because
   it has no Azure collector.
 
+- **The module reachability guard no longer counts an import that conveys nothing
+  (#235).** `tests/unit/test_unreferenced_module_guard.py` (CORE T-714) called
+  `aws_cost` live because `aws_discovery` carried
+  `from ...aws_cost import AWSNetworkCost  # noqa: F401` — an unused import of a schema
+  class `aws_cost` does not define but re-exports from `cna.core.topology_schema`. The
+  module was reached for no part of itself, and the collector inside it had no caller at
+  all. An edge now has to survive two filters: the importing module must use the name it
+  binds, and the edge is attributed to whichever module actually *defines* that name,
+  following re-exports to their source — so a pass-through earns no reachability, which
+  is the `__init__.py` re-export trap stated as a rule instead of a warning in the
+  docstring. Both filters stay permissive where they cannot be sure: `import a.b.c`, a
+  star-import, a re-export cycle and an unresolvable name all confer reachability as
+  before, and a dropped edge never decides anything on its own — a module stays reached
+  if anything else reaches it. No module in the tree changed status, and
+  `ALLOWED_UNREACHABLE` is unchanged at six. The guard is still module-granular: a dead
+  function inside a live module remains `test_discovery_is_read_only.py`'s business.
+
 ### Added
 
 - **A guard that would have caught ARCH-02, and fails if discovery ever gains a mutating
@@ -103,6 +120,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `client.meta.client._make_api_call(...)` is invisible; boto3's resource API is not
   modelled, because its mutators are single words that collide with ordinary Python; and
   a service the repository never names cannot contribute its operations.
+
+### Fixed
+
+- **Two AWS discovery paths that were declared but could never run (#235).** Both are
+  the shape #192 closed — a capability with no caller — and both were found while
+  closing it.
+
+  `AWSCostCollector` (BUILD-01 "C4", `cna/modules/network/discovery/aws_cost.py`) was
+  constructed only in its own test, while `ce:GetCostAndUsage` stayed in
+  `cna/modules/network/module.yaml` and the AWS appliance kept granting it behind
+  `-IncludeCostCollection`. The collector was written, tested and documented; what was
+  missing was the wiring, and `AWSTopology.network_costs` had been waiting for it with
+  a comment saying cost is account-level. It now runs from
+  `AWSDiscovery._discover_account` — once per account, not per region, because Cost
+  Explorer is a global account-scoped service — behind
+  `DiscoveryOptions.collect_cost`, default off, gated separately from
+  `collect_surpass_depth` because it is the one depth collector needing an IAM action
+  outside EC2/CloudWatch/Logs. The lookback windows
+  (`DiscoveryOptions.cost_window_days`, `None` = the collector's own 30/60/90) and the
+  Cost Explorer endpoint region (`cost_explorer_endpoint_region`, declared for the same
+  partition reason as `region_lookup_endpoint`) are options, not literals at the call
+  site. A Cost Explorer fault degrades with a warning and never loses the account.
+
+  `ec2:SearchTransitGatewayRoutes` was granted for a call that could not fire.
+  `_collect_surpass_depth` builds its route-table map from
+  `TransitGateway.route_table_ids`, and `_collect_tgws` never populated it, so the map
+  was always empty, `TransitGatewayRouteAnalyzer` was never constructed, and BUILD-01
+  "C3" was silently absent rather than failing. `TGWAttachment.association_route_table_id`
+  — declared at the same time and also never populated — is now read from the
+  `Association` block `DescribeTransitGatewayAttachments` already returns, and
+  `route_table_ids` is derived from it. No new permission: reading the association costs
+  nothing the role does not already have, and the route tables reached this way are
+  exactly the ones in use, where `DescribeTransitGatewayRouteTables` would have asked a
+  customer to grant another action.
 
 ### Security
 

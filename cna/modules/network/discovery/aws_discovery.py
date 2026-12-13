@@ -34,6 +34,7 @@ from cna.core.topology_schema import (
     VPC,
     AttachmentType,
     AWSAccount,
+    AWSNetworkCost,
     AWSNetworkFirewall,
     AWSRegionTopology,
     AWSTopology,
@@ -90,6 +91,26 @@ _TGW_ATTACHMENT_TYPES: dict[str, AttachmentType] = {
 }
 
 
+def _associated_route_table_ids(attachments: list[TGWAttachment]) -> list[str]:
+    """The distinct TGW route tables the attachments are associated with.
+
+    `TransitGateway.route_table_ids` and `TGWAttachment.association_route_table_id`
+    were both declared when BUILD-01 C3 was written and neither was ever
+    populated, so `_collect_surpass_depth` built an empty route-table map and
+    the TGW route analysis could never run — `ec2:SearchTransitGatewayRoutes`
+    was granted for a call that could not fire (CORE #235).
+
+    Order is first-seen rather than sorted, so the list reads in attachment
+    order and two runs over the same account produce the same topology.
+    """
+    seen: list[str] = []
+    for attachment in attachments:
+        rt_id = attachment.association_route_table_id
+        if rt_id and rt_id not in seen:
+            seen.append(rt_id)
+    return seen
+
+
 @dataclass
 class DiscoveryOptions:
     org_role_arn: str  # arn:aws:iam::MGMT:role/CNA-ReadOnly
@@ -120,6 +141,23 @@ class DiscoveryOptions:
     # None uses aws_metrics.DEFAULT_METRICS. Typed as a plain list to avoid an
     # import cycle with the metrics module.
     metric_specs: list | None = None
+    # BUILD-01 C4, Cost Explorer network spend. Gated separately from
+    # `collect_surpass_depth` because it is the only depth collector that needs
+    # an IAM action outside EC2/CloudWatch/Logs (`ce:GetCostAndUsage`), and the
+    # appliances grant that action behind a switch of its own. Account-level,
+    # not per region: Cost Explorer is a global, account-scoped service, so the
+    # call sits in `_discover_account`, not `_discover_region`.
+    collect_cost: bool = False
+    # Cost Explorer lookback windows, in days. None uses
+    # `aws_cost.DEFAULT_WINDOW_DAYS`; declared here rather than inlined so a
+    # caller can narrow the windows without editing the collector.
+    cost_window_days: tuple[int, ...] | None = None
+    # The region whose Cost Explorer endpoint answers. Cost Explorer is global
+    # but its endpoint is regional, and an assumed-role session carries no
+    # region of its own. Declared for the same reason as
+    # `region_lookup_endpoint`: us-east-1 does not exist in aws-us-gov or
+    # aws-cn, so a literal at the call site would be wrong there.
+    cost_explorer_endpoint_region: str = "us-east-1"
 
 
 class AWSDiscovery:
@@ -289,7 +327,6 @@ class AWSDiscovery:
         is wrapped so a single collector fault degrades that capability with a
         logged warning rather than losing the region. All are read-only.
         """
-        from cna.modules.network.discovery.aws_cost import AWSNetworkCost  # noqa: F401 (type ref)
         from cna.modules.network.discovery.aws_metrics import AWSMetricsCollector, _Target
         from cna.modules.network.discovery.aws_network_depth import (
             FlowLogAnalyzer,
@@ -606,6 +643,7 @@ class AWSDiscovery:
                         owner_account_id=t["OwnerId"],
                         amazon_side_asn=opts.get("AmazonSideAsn"),
                         attachments=attachments,
+                        route_table_ids=_associated_route_table_ids(attachments),
                         dns_support=opts.get("DnsSupport") == "enable",
                         vpn_ecmp_support=opts.get("VpnEcmpSupport") == "enable",
                         default_route_table_association=opts.get("DefaultRouteTableAssociation")
@@ -641,6 +679,15 @@ class AWSDiscovery:
                         resource_type=resource_type,
                         resource_owner_account_id=a["ResourceOwnerId"],
                         state=a["State"],
+                        # DescribeTransitGatewayAttachments already returns the
+                        # route table each attachment is associated with. Read
+                        # it here rather than calling
+                        # DescribeTransitGatewayRouteTables: the route tables
+                        # reached this way are exactly those in use, and the
+                        # assessment role needs no extra action for them.
+                        association_route_table_id=(a.get("Association") or {}).get(
+                            "TransitGatewayRouteTableId"
+                        ),
                     )
                 )
         return attachments
@@ -842,6 +889,25 @@ class AWSDiscovery:
 
     # ----------------------------------------------------------------- run
 
+    def _collect_account_cost(self, session, account_id: str) -> list[AWSNetworkCost]:
+        """BUILD-01 C4 — network-attributable Cost Explorer spend for one account.
+
+        Account-level, not per region: Cost Explorer is a global, account-scoped
+        service, so this runs once per account from `_discover_account` rather
+        than from `_discover_region`. Like the other depth collectors it
+        degrades with a warning instead of losing the account.
+        """
+        from cna.modules.network.discovery.aws_cost import AWSCostCollector
+
+        try:
+            ce = session.client("ce", region_name=self.opts.cost_explorer_endpoint_region)
+            return AWSCostCollector(
+                ce, account_id, window_days=self.opts.cost_window_days
+            ).collect()
+        except Exception as e:  # a cost fault must not lose the account
+            logger.warning("[%s] cost collection degraded: %s", account_id, e)
+            return []
+
     def _discover_account(
         self,
         account,
@@ -887,6 +953,9 @@ class AWSDiscovery:
                 },
             )
             return
+
+        if self.opts.collect_cost:
+            topology.network_costs.extend(self._collect_account_cost(acct_session, account_id))
 
         regions = self._get_enabled_regions(acct_session)
         logger.info("[%s] Account %s: %d regions", engagement_id, account_id, len(regions))

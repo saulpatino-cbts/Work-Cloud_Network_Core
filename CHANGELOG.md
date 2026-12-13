@@ -106,6 +106,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **A CLIENT now sees the engagement and its published deliverables only (#196).**
+  Decision 2 on #196 was ratified but never implemented. `engagement:readInternal` exists
+  to separate work in progress from published output and CLIENT does not hold it, but the
+  engagement overview and the dashboard list are gated at `engagement:read` — which CLIENT
+  does hold — and neither filtered its content. Verified against `origin/main` @ `4cb78dba`
+  by reading the server-component data flow: a CLIENT saw per-severity finding counts and
+  bars for CRITICAL/HIGH/MEDIUM/LOW/INFORMATIONAL, the `N from discovery` / `N from AI
+  analysis` split, a "Total findings" stat card, the document count, the last discovery
+  date, every unpublished deliverable title wearing a **"Draft" pill**, and a findings and
+  documents count on every dashboard card. The issue also reported staff email addresses on
+  the page; that one is **wrong** — `members` was fetched and never rendered. New
+  `apps/cna-web/lib/engagement-overview-view.ts` is a pure module (no Prisma, no React, no
+  session) that decides what a role may see. Withheld data is **absent from the view model,
+  not flagged**: `findings` is `null`, deliverables are filtered to `publishedAt !== null`,
+  stat cards and quick links are filtered out. The pages render only from the view model, so
+  a withheld value cannot reach a serialised client prop — the property a render test cannot
+  establish, which is why `lib/engagement-overview-view.test.ts` drives the builders directly
+  across all four roles plus a null role. Each card, link and sidebar item **declares the
+  `Capability` the page behind it is gated on** and the module resolves it through `roleCan`,
+  so a link cannot drift away from its page's gate; the sidebar's nav capability is typed as
+  an `Extract<>` of exactly the two capabilities in use, making a third a compile error.
+  Unreachable sidebar items and quick links are hidden rather than answering 404, and the
+  Delete and New-engagement controls are no longer offered to roles that are refused on
+  click. **No server-side check was relaxed**: every page keeps its `requireEngagement`
+  gate, `deleteEngagement` and `createEngagement` keep theirs, and `/engagements/new`
+  *gained* a page-level gate on top of the action's. The overview's
+  `members: { include: { user: true } }` is gone: nothing read it, but it selected every
+  `User` column including `passwordHash` (the break-glass local admin PBKDF2 hash) and
+  `isLocalAdmin`, loading credential material into server memory on every request to a page
+  a CLIENT may open. Findings, documents and discovery rows are no longer read at all for a
+  viewer without `engagement:readInternal`, and unpublished deliverables are excluded in SQL
+  for them. A second suite, `lib/engagement-overview-query.guard.test.ts`, drives the real
+  overview page with Prisma and the gate mocked and asserts on the *query arguments*, because
+  the builder tests cannot see the SQL layer and the two can drift apart silently: it pins
+  that a CLIENT causes exactly one engagement query, that its `deliverables.where` is
+  `{ publishedAt: { not: null } }`, that findings, documents and the discovery job are not
+  queried at all, and — bluntly, for every role — that no Prisma argument the page builds
+  mentions `user`, `members` or anything `password`-shaped, so the removed `include` cannot
+  come back unnoticed. The dashboard query is an explicit `select` rather than an `include`
+  for the same reason. **No contract item changes and no appliance action is required.**
+
 - **The command-line credential guard now covers this repository's own tooling, and the
   signature-pruning pipeline is pinned fail-closed (#225).** Core #225 asked whether the
   core wanted the AWS appliance's `scripts/ci/test_no_secrets_on_command_lines.py`. It

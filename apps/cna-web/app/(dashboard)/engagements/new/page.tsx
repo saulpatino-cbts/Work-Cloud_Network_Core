@@ -1,11 +1,21 @@
 import { createEngagement } from "@/app/(dashboard)/dashboard/actions";
 import { SubmitButton } from "@/components/ui/submit-button";
+import { auth } from "@/lib/auth";
+import { roleCan } from "@/lib/authz";
+import { notFound } from "next/navigation";
 import Link from "next/link";
 
 const inputClasses =
   "mt-1 block w-full rounded-lg glass-sm px-3 py-2 text-sm text-navy-800 dark:text-navy-100 placeholder:text-navy-300 dark:placeholder:text-navy-400 focus:outline-none focus:ring-2 focus:ring-teal-400/50";
 
-export default function NewEngagementPage() {
+export default async function NewEngagementPage() {
+  // CORE #196: this page was an ungated form. `createEngagement` has always
+  // refused a role without `engagement:create` and still does — unchanged —
+  // but a CLIENT could reach the form and only learn on submit. Gating the
+  // page is additive: the action keeps the authoritative check.
+  const session = await auth();
+  if (!roleCan(session?.user?.role ?? null, "engagement:create")) notFound();
+
   return (
     <div className="mx-auto max-w-lg">
       <div className="mb-6">

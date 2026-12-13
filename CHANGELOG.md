@@ -87,6 +87,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The withdrawn `1.0.0` heading is now `[1.0.0-rc1] - withdrawn` (#185).** The
+  `## [1.0.0] - 2026-05-28` section recorded a release that was never cut: no `v*` tag
+  exists, and `pyproject.toml` is still `0.8.0b0`, so the heading claimed a version the
+  repository never shipped. The heading alone changes. The version bump in
+  `pyproject.toml` and `package.json`, and the first `v*` tag, stay open on #185: the
+  issue conditions the tag on closing the Critical/High rows of the v1.0 findings
+  register, several of which are still open, and a tag triggers `310-release-version`.
+
 - **`370`'s four refusals now say what they mean, and a scheduled run that cleans
   nothing finally tells somebody (#241, following #240).** #240 turned a bad Docker Hub
   listing from a *green* job that pruned the wrong things into a *red* job that prunes
@@ -1706,7 +1714,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [1.0.0] - 2026-05-28
+## [1.0.0-rc1] - withdrawn
 
 ### Added
 - **AWS Provider Expansion (Phase G)**: Added AWS Network Firewall and WAF v2 collectors; rules `AWS-NET-012` and `AWS-NET-013` are now live.

@@ -68,7 +68,10 @@ def test_web_stages_share_a_digest_pinned_patched_node() -> None:
         references.add(match[1])
         names.add(match[5])
     # `prod-deps` is the lockfile-backed `npm ci --omit=dev` tree the migrator
-    # ships (TODO.md T-716); it shares the one pinned node digest like every
-    # other stage.
-    assert names == {"deps", "prod-deps", "builder", "migrator", "runner"}
+    # ships (TODO.md T-716); `drawio-webapp` fetches the self-hosted draw.io
+    # editor bundle (CORE #183). Both share the one pinned node digest like
+    # every other stage — which is the whole point of listing the names: a new
+    # stage has to be added here deliberately, and the digest and version
+    # assertions above have already been applied to it by then.
+    assert names == {"deps", "prod-deps", "builder", "migrator", "runner", "drawio-webapp"}
     assert len(references) == 1, references

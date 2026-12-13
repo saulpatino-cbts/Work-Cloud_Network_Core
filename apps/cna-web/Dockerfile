@@ -1,3 +1,24 @@
+# ── Stage 0: drawio-webapp ───────────────────────────────────────────────────
+# The diagram editor, self-hosted (CORE #183). The appliance must never hand a
+# customer's network topology to third-party code it cannot pin, and must keep
+# working with no public egress, so draw.io is a static asset bundle of this
+# image instead of an iframe of the public embed service.
+#
+# No new tier: these are files under public/, served by the web container that
+# already exists. The fetch is pinned by release tag AND sha256 in
+# scripts/drawio-webapp.pin.mjs and aborts on a digest mismatch, the same control
+# the API and CLI images already apply to the draw.io desktop .deb. Pruned from
+# ~147 MiB to ~46 MiB; the script fails if any file the editor actually
+# requests went missing.
+#
+# Deliberately NOT given PUBLISH_CACHE_BUST: the artifact is immutable at its
+# digest, so rebuilding the layer every run would re-download 54 MiB for a
+# byte-identical result.
+FROM node:26.13.1-alpine@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5 AS drawio-webapp
+WORKDIR /src
+COPY scripts/drawio-webapp.pin.mjs scripts/fetch-drawio-webapp.mjs ./scripts/
+RUN node scripts/fetch-drawio-webapp.mjs /drawio
+
 # ── Stage 1: deps ────────────────────────────────────────────────────────────
 FROM node:26.13.1-alpine@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5 AS deps
 WORKDIR /app
@@ -146,6 +167,10 @@ RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 # .next/standalone/server.js.  All assets must be placed relative to server.js.
 COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
 COPY --from=builder --chown=nextjs:nodejs /app/public          ./app/public
+# The self-hosted draw.io editor, from the pinned stage above rather than from
+# the build context: a developer who ran fetch-drawio-webapp.mjs locally must
+# not be able to ship an unpinned copy (.dockerignore also excludes it).
+COPY --from=drawio-webapp --chown=nextjs:nodejs /drawio ./app/public/drawio
 COPY --from=builder --chown=nextjs:nodejs /app/.next/static    ./app/.next/static
 
 # Prisma runtime only — @prisma/client + generated query engine.

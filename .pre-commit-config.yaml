@@ -74,11 +74,33 @@ repos:
         # through every entry point. `uv.lock` needs no such twin: the hashes in
         # it are filtered by detect-secrets' own lock-file heuristic.
         #
+        # `apps/cna-web/scripts/drawio-webapp.pin.mjs` is the integrity pin for
+        # the self-hosted draw.io editor bundle (CORE #183): the published
+        # SHA-256 digests of a public GitHub release artifact and of the
+        # Apache-2.0 licence text. Being published is the entire purpose of a
+        # digest — it is the opposite of a credential — but both trip the
+        # hex-entropy detector, which is the same class as `uv.lock`'s wheel
+        # hashes and `.deployment-catalog/`'s image digests above, excluded on
+        # the same grounds.
+        #
+        # An inline `pragma: allowlist secret` was tried first and does nothing
+        # here: this repository's `.secrets.baseline` does not enable
+        # `detect_secrets.filters.allowlist.is_line_allowlisted`, so the pragma
+        # is inert everywhere in the tree (the markers in
+        # `tests/unit/test_credential_crypto.py` are decorative — those strings
+        # trip no enabled plugin). Re-enabling that filter would turn an inline
+        # comment into a scan bypass across the whole repository, which is a
+        # far wider change than this one file deserves, and a row in
+        # `.secrets.baseline` is explicitly not how a green build is bought
+        # here. The exclusion is therefore pinned to the one exact path, not a
+        # directory: the file is 90 lines of version strings, URLs and prune
+        # lists, and nothing else may hide behind it.
+        #
         # This regex is also the ONE declaration of what is out of scope for
         # secret scanning in this repository:
         # `scripts/ci/scan_git_history_secrets.py` parses it out of this file
         # rather than restating it, and fails loudly if this hook is removed.
-        exclude: ^(\.claude|\.agents|\.codex|\.kiro|\.deployment-catalog)/|^uv\.lock$|^apps/cna-web/tsconfig\.tsbuildinfo$|^\.secrets\.history-baseline\.json$
+        exclude: ^(\.claude|\.agents|\.codex|\.kiro|\.deployment-catalog)/|^uv\.lock$|^apps/cna-web/tsconfig\.tsbuildinfo$|^apps/cna-web/scripts/drawio-webapp\.pin\.mjs$|^\.secrets\.history-baseline\.json$
 
   # --- Python linting ---
   - repo: https://github.com/astral-sh/ruff-pre-commit

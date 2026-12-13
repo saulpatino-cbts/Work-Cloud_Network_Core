@@ -57,3 +57,8 @@ apps/cna-web/lib/site-packages/
 apps/cna-web/scripts/*.exe
 scripts/*.exe
 PACS/
+
+# The self-hosted draw.io editor bundle (CORE #183): ~46 MiB of pinned
+# third-party assets fetched by apps/cna-web/scripts/fetch-drawio-webapp.mjs,
+# built into the image by the Dockerfile's drawio-webapp stage. Never committed.
+apps/cna-web/public/drawio/

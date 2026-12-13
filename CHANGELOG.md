@@ -11,6 +11,72 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The diagram editor is self-hosted; no customer topology can reach a draw.io-operated
+  host any more (#183).** The editor was an iframe of the public draw.io embed service.
+  The topology never travelled over HTTP to that service — it was passed by
+  `postMessage` — but the code holding a complete customer network topology in the
+  operator's browser was third-party JavaScript that cannot be pinned, cannot carry
+  Subresource Integrity (SRI does not apply to iframe documents), is served with its own
+  Content-Security-Policy rather than ours, and had unrestricted network access from its
+  own origin; `libraries=1` also fetched shape libraries from that infrastructure on every
+  use. Separately from the privacy question, the feature needed public egress at all, so
+  an appliance in a private subnet or behind an egress filter got a spinner that never
+  resolved. draw.io is now a static asset bundle of the web image, served at `/drawio` by
+  the tier that already serves `public/` — **no new backend, no new container and no
+  appliance infrastructure**, which was the owner's condition (2026-12-13) for preferring
+  self-hosting. `apps/cna-web/scripts/fetch-drawio-webapp.mjs` downloads release
+  **v32.8.3** and its Apache-2.0 licence text, verifies both against sha256 digests pinned
+  in `scripts/drawio-webapp.pin.mjs`, and prunes the webapp from ~147 MiB to **45.3 MiB**
+  (~18.6 MiB compressed) by dropping the Java servlet layer — dropping `WEB-INF` is the
+  point, a static bundle has no backend — the unminified development sources, the sibling
+  viewer and integrate applications, and ~60 localisations. A `drawio-webapp` stage in
+  `apps/cna-web/Dockerfile` runs it, and the runner copies from that stage rather than
+  from the build context, so a locally fetched copy cannot ship unpinned. The bundle is
+  gitignored and dockerignored; nothing third-party is committed.
+  **Verified rather than assumed:** the pruned bundle was served from a local static
+  server and loaded in headless Chromium with all external DNS blocked
+  (`--host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"`) under a full netlog
+  capture. The editor booted, answered `init`, accepted a topology containing an
+  `image=img/lib/azure2/...` Azure icon, rendered it from the bundle, and produced a
+  client-side SVG export. Every request went to the bundle, there were no 404s, and the
+  netlog held no `diagrams.net`, `draw.io`, Google Fonts or icon-service entry. Three
+  upstream properties make that hold rather than being luck, and each is why a version
+  bump must repeat the run: `js/PreConfig.js` and `js/PostConfig.js` are loaded only on a
+  host that is *not* draw.io-operated and null the export server and icon-search services;
+  the error-logging endpoint is set only when the page's hostname ends in `diagrams.net`
+  or `draw.io`; and `lockdown=1` plus `stealth=1` null the remaining remote icon caches and
+  make the app report itself offline, disabling remote export, the realtime cache and the
+  peer-to-peer collaboration script. The embed URL now carries `offline=1&stealth=1&lockdown=1`
+  alongside the existing `embed=1&proto=json` handshake.
+  **Enforcement, not just removal.** `middleware.ts` drops `https://embed.diagrams.net`
+  from `frame-src` and sends `/drawio` a policy of its own in which *every* directive
+  resolves to this origin and no host source appears anywhere — so a future draw.io release
+  that grew an outbound call is blocked by the browser, not merely unexpected. draw.io 32.8.3
+  was observed booting, loading and exporting under exactly that policy with no violation,
+  and with neither `'unsafe-inline'` nor `'unsafe-eval'` in `script-src`. The handshake moved
+  into `lib/drawio-embed.ts` as a pure function with both guards intact and now load-bearing
+  for a new reason: with the editor same-origin, the origin check alone stops being a filter,
+  so the `event.source` check is what distinguishes the editor frame from every other
+  same-origin window. `lib/drawio-origin.guard.test.ts` fails the build if *any* shipped file
+  under `apps/cna-web` names a draw.io-operated origin — in code, in a comment or in a
+  string — with no exemption list, because an exemption list is how this kind of guard dies;
+  the cost is that prose says "the public draw.io service" instead of spelling the hostname.
+  `lib/drawio-embed.test.ts` exercises the whole host side of the editor path, including the
+  URL and every handshake branch, with no network at all. The MCP tool's `embedUrl` and the
+  diagram page's "Launch draw.io" link, both of which pointed at draw.io-operated hosts, now
+  point at the appliance's own bundle.
+  **Licence:** draw.io is Apache-2.0 (`https://github.com/jgraph/drawio/blob/dev/LICENSE`,
+  confirmed via the GitHub licence API, 2026-12-12); the licence text is fetched at its
+  pinned tag and shipped beside the bundle. The icon sets and stencil libraries carry one
+  extra restriction, stated in `img/LICENSE` inside the release: they may not be used in or
+  distributed with Atlassian products or anything in the Atlassian marketplace or plugin
+  ecosystem. CNA is not an Atlassian product, so it does not bite here, and the upstream
+  text says it does not cover end-user diagram output either. The project's README also
+  reserves the draw.io logos and trademarks, which this change uses only as the unmodified
+  product's own branding inside its own editor. **[REVIEW REQUIRED]** — redistribution of a
+  third-party bundle inside a commercial appliance is a legal question, not an engineering
+  one; the engineering reading above is offered for Legal to confirm, not relied on.
+
 - **The unreferenced-module guard now asks *who* reaches a module, not only whether
   anything does (#244).** `tests/unit/test_unreferenced_module_guard.py` computed
   reachability once, from a root set that included `tests/`, and said so in its own

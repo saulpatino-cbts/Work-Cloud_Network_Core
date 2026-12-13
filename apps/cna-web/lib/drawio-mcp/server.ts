@@ -1,3 +1,4 @@
+import { drawioEditorUrl } from "@/lib/drawio-embed";
 import { ALLOWED_LIBS, isAllowedStyle, type AllowedLib } from "./allow-list";
 import rawIndex from "./shape-index.json";
 
@@ -60,7 +61,11 @@ export interface CreateDiagramResult {
   xml: string;
   /** Suggested filename stem (no extension). */
   name: string;
-  /** Embed URL that loads the XML into the public viewer.diagrams.net iframe. */
+  /**
+   * Relative URL of the self-hosted editor the caller can open to view the
+   * XML. Relative, and served by this web tier, so neither the reference nor
+   * the diagram can reach a draw.io-operated host (CORE #183).
+   */
   embedUrl: string;
 }
 
@@ -74,11 +79,9 @@ export function createDiagram(xml: string, name = "diagram"): CreateDiagramResul
     throw new Error("create_diagram: payload does not look like draw.io XML");
   }
   const safeName = name.replace(/[^a-zA-Z0-9._-]/g, "-").slice(0, 80) || "diagram";
-  // viewer.diagrams.net accepts XML via the URL fragment for short payloads,
-  // but for large topologies we rely on the iframe postMessage protocol —
-  // the URL below opens an empty viewer that the React component then feeds.
-  const embedUrl =
-    "https://viewer.diagrams.net/?embed=1&proto=json&spin=1&libraries=1";
+  // The viewer opens empty and the React component feeds it the XML over the
+  // proto=json postMessage handshake; the payload never travels in a URL.
+  const embedUrl = drawioEditorUrl();
   return { xml, name: safeName, embedUrl };
 }
 

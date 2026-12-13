@@ -44,18 +44,36 @@ enum UserRole {
 
 // NextAuth.js required tables ─────────────────────────────────────────────────
 
+// DATA-009 / CORE T-708: this model deliberately omits the `refresh_token`,
+// `access_token` and `id_token` columns the NextAuth Prisma adapter would
+// otherwise create. Nothing in this application ever calls Entra ID on a
+// user's behalf — the Entra provider exists only to establish who the caller
+// is — so those three OAuth bearer tokens were written to the database at
+// sign-in, never read, and left at rest in plaintext for as long as the row
+// lived. Storing a credential that is never used is pure liability, so the
+// columns are dropped rather than encrypted: there is no key to manage and no
+// decryption path to get wrong.
+//
+// `lib/auth.ts` wraps `PrismaAdapter` and strips those three keys before the
+// adapter writes the row, because Prisma rejects an unknown argument.
+// `prisma/schema.guard.test.ts` fails the build if any of them reappears here.
+//
+// If this application ever does need to call Graph as the user, the token must
+// be encrypted with `lib/crypto.ts` (the AppSetting BYO-key scheme), not
+// restored in plaintext.
+//
+// The remaining fields are not credentials: `expires_at`, `token_type` and
+// `scope` describe a grant that is no longer retained, and `session_state` is
+// an opaque OIDC session identifier.
 model Account {
   id                String  @id @default(cuid())
   userId            String
   type              String
   provider          String
   providerAccountId String
-  refresh_token     String? @db.Text
-  access_token      String? @db.Text
   expires_at        Int?
   token_type        String?
   scope             String?
-  id_token          String? @db.Text
   session_state     String?
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -88,6 +106,64 @@ model AppSetting {
   updatedBy String?
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+}
+
+// ─── Audit trail ─────────────────────────────────────────────────────────────
+
+// DATA-009 / CORE T-708: who did what, to which row, and when.
+//
+// Written only through `lib/audit.ts`, by the admin and destructive server
+// actions — engagement teardown, cloud-credential changes, AI engine switches
+// and BYO AI key changes. Before this table the appliance could not answer
+// "who deleted this engagement": the row and every credential, finding and
+// deliverable under it went away with no trace but a container log line.
+//
+// APPEND-ONLY BY CONSTRUCTION, as far as the schema can express it. There is
+// no `updatedAt`, nothing in the application updates or deletes a row, and
+// `scripts/validate_module_deps.py`-style call-site guards in
+// `lib/audit.guard.test.ts` fail the build if anything but `lib/audit.ts`
+// touches `prisma.auditEvent`. Postgres-level append-only enforcement (a
+// revoked UPDATE/DELETE grant for the application role) belongs to the
+// appliances, which own the database role; it is not expressible here.
+//
+// NO FOREIGN KEYS, deliberately. `actorId` holds a `User.id` and
+// `engagementId` an `Engagement.id`, but neither is a relation: the single
+// most important thing this table records is an engagement being deleted, and
+// an `onDelete: Cascade` — or even a RESTRICT that blocked the delete — would
+// destroy or prevent the evidence. The ids are therefore denormalised, and
+// `actorEmail` / `targetLabel` are captured at write time so the row still
+// reads sensibly after the subject is gone.
+//
+// NEVER A SECRET. `metadata` holds non-secret detail only; `lib/audit.ts`
+// drops secret-named keys at runtime and `lib/audit.guard.test.ts` scans every
+// call site. See that module's header for the full contract.
+model AuditEvent {
+  id        String   @id @default(cuid())
+  createdAt DateTime @default(now())
+
+  // Who. Null only for an action taken before a session exists.
+  actorId    String?
+  actorEmail String?
+  actorRole  String?
+
+  /// Stable machine id from `AUDIT_ACTIONS` in lib/audit.ts, e.g. "engagement.delete".
+  action  String
+  /// "success" or "failure" — a refused attempt is as interesting as a completed one.
+  outcome String
+
+  // What it was done to.
+  engagementId String?
+  targetType   String?
+  targetId     String?
+  targetLabel  String?
+
+  /// Non-secret detail. Scalars only; secret-named keys are dropped on write.
+  metadata Json?
+
+  @@index([createdAt])
+  @@index([engagementId, createdAt])
+  @@index([actorId, createdAt])
+  @@index([action, createdAt])
 }
 
 // ─── Engagements ──────────────────────────────────────────────────────────────

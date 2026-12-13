@@ -11,11 +11,14 @@ import { type Capability, effectiveEngagementRole, roleCan, rolesWith } from "@/
 // action cannot accidentally ship with a weaker check than its neighbours.
 
 export type EngagementAuthz =
-  | { ok: true; userId: string; role: UserRole }
+  // DATA-009: `email` rides along so an action can name the actor in the audit
+  // trail without a second session lookup. It is captured into the row at
+  // write time because the `User` row may later be gone.
+  | { ok: true; userId: string; email: string | null; role: UserRole }
   | { ok: false; reason: "unauthenticated" | "forbidden" };
 
 /** The signed-in user, or null. The platform role, not an engagement role. */
-export type SessionUser = { id: string; platformRole: UserRole | null };
+export type SessionUser = { id: string; email: string | null; platformRole: UserRole | null };
 
 /**
  * Resolve the signed-in user once.
@@ -28,7 +31,11 @@ export type SessionUser = { id: string; platformRole: UserRole | null };
 export async function requireSession(): Promise<SessionUser | null> {
   const session = await auth();
   if (!session?.user?.id) return null;
-  return { id: session.user.id, platformRole: session.user.role ?? null };
+  return {
+    id: session.user.id,
+    email: session.user.email ?? null,
+    platformRole: session.user.role ?? null,
+  };
 }
 
 /**
@@ -59,7 +66,7 @@ export async function authorizeEngagement(
   if (!roleCan(role, capability)) return { ok: false, reason: "forbidden" };
 
   // `roleCan` already refused a null role, so this narrowing is total.
-  return { ok: true, userId: caller.id, role: role as UserRole };
+  return { ok: true, userId: caller.id, email: caller.email, role: role as UserRole };
 }
 
 /**
@@ -77,7 +84,7 @@ export async function authorizeAnyEngagement(capability: Capability): Promise<En
   if (!caller) return { ok: false, reason: "unauthenticated" };
 
   if (caller.platformRole === "ADMIN") {
-    return { ok: true, userId: caller.id, role: "ADMIN" };
+    return { ok: true, userId: caller.id, email: caller.email, role: "ADMIN" };
   }
 
   const member = await prisma.engagementMember.findFirst({
@@ -86,7 +93,7 @@ export async function authorizeAnyEngagement(capability: Capability): Promise<En
   });
   if (!member) return { ok: false, reason: "forbidden" };
 
-  return { ok: true, userId: caller.id, role: member.role };
+  return { ok: true, userId: caller.id, email: caller.email, role: member.role };
 }
 
 /**

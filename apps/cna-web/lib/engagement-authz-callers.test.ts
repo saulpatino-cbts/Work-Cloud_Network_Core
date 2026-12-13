@@ -96,6 +96,10 @@ vi.mock("@/lib/prisma", () => ({
       create: mocks.engagementCreate, delete: vi.fn(), updateMany: vi.fn(),
     },
     portalPublication: { create: vi.fn(), findMany: vi.fn() },
+    // DATA-009: the audit trail. Not a "mutating sink" for this suite's
+    // purposes — a denied role recording its own refusal is the intent — so
+    // it is a bare spy rather than one of the `mocks` the assertions check.
+    auditEvent: { create: vi.fn() },
     $transaction: mocks.transaction,
   },
 }));

@@ -1,6 +1,6 @@
 "use server";
 
-import { authorizeEngagement, denialMessage } from "@/lib/engagement-authz";
+import { authorizeEngagement, denialMessage, recordRefusedGate } from "@/lib/engagement-authz";
 import { prisma } from "@/lib/prisma";
 import { revalidatePath } from "next/cache";
 import { after } from "next/server";
@@ -300,7 +300,18 @@ export async function publishClientPortal(
   if (!isPortalPublishingAvailable()) return { error: PORTAL_UNAVAILABLE_MESSAGE };
 
   const gate = await authorizeEngagement(engagementId, "deliverable:publish");
-  if (!gate.ok) return { error: denialMessage(gate) };
+  if (!gate.ok) {
+    // Board CORE #261: issuing a 30-day bearer link is an authority worth
+    // recording a reach for. No `targetId`: the token id is minted below, and
+    // minting one for a refused attempt would put a row in the trail naming a
+    // credential that was never issued.
+    await recordRefusedGate(gate, {
+      action: "portal.access.issue",
+      engagementId,
+      targetType: "PortalAccessToken",
+    });
+    return { error: denialMessage(gate) };
+  }
 
   const apiUrl = process.env.CNA_API_INTERNAL_URL;
   if (!apiUrl) return { error: "Discovery API is not configured." };
@@ -457,7 +468,14 @@ export async function revokePortalAccess(
 ): Promise<{ error?: string; revokedCount?: number }> {
   // The same authority that issues a link withdraws it.
   const gate = await authorizeEngagement(engagementId, "deliverable:publish");
-  if (!gate.ok) return { error: denialMessage(gate) };
+  if (!gate.ok) {
+    await recordRefusedGate(gate, {
+      action: "portal.access.revoke",
+      engagementId,
+      targetType: "PortalAccessToken",
+    });
+    return { error: denialMessage(gate) };
+  }
 
   const now = new Date();
   let revokedCount: number;

@@ -1,7 +1,12 @@
 "use server";
 
 import { recordAuditEvent } from "@/lib/audit";
-import { authorizeAnyEngagement, authorizeEngagement, denialMessage } from "@/lib/engagement-authz";
+import {
+  authorizeAnyEngagement,
+  authorizeEngagement,
+  denialMessage,
+  recordRefusedGate,
+} from "@/lib/engagement-authz";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { prisma } from "@/lib/prisma";
 import { encrypt } from "@/lib/crypto";
@@ -30,7 +35,18 @@ export async function addCloudCredential(
   }
 
   const gate = await authorizeEngagement(engagementId, "credential:manage");
-  if (!gate.ok) return { error: denialMessage(gate) };
+  if (!gate.ok) {
+    // Board CORE #261: the refusal is recorded before the action gives up.
+    // `label` is NOT passed — it is submitted free text from a caller who just
+    // failed the check — and neither is any part of the service-principal
+    // secret the same form carried.
+    await recordRefusedGate(gate, {
+      action: "credential.save",
+      engagementId,
+      targetType: "CloudCredential",
+    });
+    return { error: denialMessage(gate) };
+  }
 
   const subscriptionIds = subscriptionIdsRaw
     ? subscriptionIdsRaw.split(",").map((s) => s.trim()).filter(Boolean)
@@ -93,7 +109,14 @@ export async function addBulkCredentials(params: {
   }
 
   const gate = await authorizeEngagement(engagementId, "credential:manage");
-  if (!gate.ok) return { error: denialMessage(gate) };
+  if (!gate.ok) {
+    await recordRefusedGate(gate, {
+      action: "credential.save",
+      engagementId,
+      targetType: "CloudCredential",
+    });
+    return { error: denialMessage(gate) };
+  }
 
   const spSecretEnc = encrypt(spClientSecret);
 
@@ -152,7 +175,22 @@ export async function deleteCloudCredential(
     if (!credentialId || !engagementId) return { error: "Missing parameters." };
 
     const gate = await authorizeEngagement(engagementId, "credential:manage");
-    if (!gate.ok) return { error: denialMessage(gate) };
+    if (!gate.ok) {
+      // Inside this action's try/catch, which returns a generic failure on any
+      // throw. `recordRefusedGate` cannot reject, so the caller still gets the
+      // authorization message rather than "Failed to delete credential".
+      await recordRefusedGate(gate, {
+        action: "credential.delete",
+        engagementId,
+        targetType: "CloudCredential",
+        // `credentialId` is submitted and unverified at this point: the row it
+        // names may belong to another engagement, or to nothing. It is an id
+        // column, bounded and control-stripped, and it is the only thing that
+        // says WHICH credential was reached for.
+        targetId: credentialId,
+      });
+      return { error: denialMessage(gate) };
+    }
 
     // SEC-002 / C5: authorise on the *target row's* engagement, not the
     // caller-supplied engagementId alone. Confirm the credential actually
@@ -276,7 +314,14 @@ export async function addAwsCredential(
   if (!engagementId) return { error: "Label and read-only Role ARN are required." };
 
   const gate = await authorizeEngagement(engagementId, "credential:manage");
-  if (!gate.ok) return { error: denialMessage(gate) };
+  if (!gate.ok) {
+    await recordRefusedGate(gate, {
+      action: "credential.save",
+      engagementId,
+      targetType: "CloudCredential",
+    });
+    return { error: denialMessage(gate) };
+  }
 
   if (!label || !awsRoleArn) {
     return { error: "Label and read-only Role ARN are required." };

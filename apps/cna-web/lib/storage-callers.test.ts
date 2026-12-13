@@ -10,7 +10,7 @@ const mocks = vi.hoisted(() => ({
   // CORE #260: publishing now records the portal access token it minted, and
   // revoking withdraws every live one for the engagement.
   createPortalToken: vi.fn(), revokePortalTokens: vi.fn(),
-  recordAuditEvent: vi.fn(),
+  recordAuditEvent: vi.fn(), recordRefusedAttempt: vi.fn(),
 }));
 vi.mock("@/lib/auth", () => ({ auth: mocks.auth }));
 vi.mock("@/lib/prisma", () => ({ prisma: {
@@ -34,7 +34,11 @@ vi.mock("@/lib/prisma", () => ({ prisma: {
     create: mocks.createPortalToken, updateMany: mocks.revokePortalTokens,
   },
 } }));
-vi.mock("@/lib/audit", () => ({ recordAuditEvent: mocks.recordAuditEvent }));
+vi.mock("@/lib/audit", () => ({
+  recordAuditEvent: mocks.recordAuditEvent,
+  // Board CORE #261: the engagement gate records a refusal through this.
+  recordRefusedAttempt: mocks.recordRefusedAttempt,
+}));
 vi.mock("@/lib/blob", () => ({
   deleteBlob: mocks.deleteBlob, deleteContainer: mocks.deleteContainer,
   generateSasUrl: mocks.sign, uploadEngagementFile: mocks.upload,

@@ -2,7 +2,7 @@
 
 import { revalidatePath } from "next/cache";
 
-import { recordAuditEvent } from "@/lib/audit";
+import { type AuditAction, recordAuditEvent, recordRefusedAttempt } from "@/lib/audit";
 import {
   ByoKeyRejectedError,
   clearByoApiKey,
@@ -14,19 +14,59 @@ import { auth } from "@/lib/auth";
 
 export type ByoKeyActionState = { error?: string; success?: string } | null;
 
-async function requireAdmin(action: string) {
+/**
+ * The `AppSetting` id a refused attempt names, per action.
+ *
+ * Board CORE #261: a refusal row is written for a caller who failed the
+ * authorization check, so nothing it carries may come from the submitted form.
+ * The BYO-key actions build their success-path `targetId` from the submitted
+ * `provider`, and that submission has not been validated at the point the
+ * refusal is recorded — so the refusal names the setting FAMILY, chosen here,
+ * and never the string the caller sent. The action id already says whether the
+ * attempt was a save or a clear.
+ */
+const REFUSAL_TARGET_IDS = {
+  "ai.engine.change": "ai.engine.active",
+  "ai.byo-key.save": "ai.byo",
+  "ai.byo-key.clear": "ai.byo",
+} as const satisfies Partial<Record<AuditAction, string>>;
+
+type AdminAuditAction = keyof typeof REFUSAL_TARGET_IDS;
+
+/**
+ * Platform-ADMIN gate for the admin AI-engine actions.
+ *
+ * The audit write happens BEFORE the throw, deliberately, matching what
+ * `deleteEngagement` has always done (board CORE #261). Moving it after the
+ * throw — or dropping `auditAction` so a call site gates without recording —
+ * is the defect this exists to close; `audit-wiring.test.ts` watches for it.
+ *
+ * `recordRefusedAttempt` cannot reject, so the `throw` below is reached
+ * whatever the audit write does. An unauthenticated caller is refused without
+ * a row: there is no actor to attribute one to.
+ */
+async function requireAdmin(action: string, auditAction: AdminAuditAction) {
   const session = await auth();
   if (!session?.user) {
     throw new Error("Authentication required.");
   }
   if (session.user.role !== "ADMIN") {
+    await recordRefusedAttempt({
+      action: auditAction,
+      actorId: session.user.id,
+      actorEmail: session.user.email ?? null,
+      actorRole: session.user.role ?? null,
+      targetType: "AppSetting",
+      targetId: REFUSAL_TARGET_IDS[auditAction],
+      reason: "forbidden",
+    });
     throw new Error(`Only admins can ${action}.`);
   }
   return session;
 }
 
 export async function setAiEngineAction(formData: FormData): Promise<void> {
-  const session = await requireAdmin("switch the active AI engine");
+  const session = await requireAdmin("switch the active AI engine", "ai.engine.change");
 
   const engine = normalizeAiEngine(formData.get("engine")?.toString());
   if (!engine) {
@@ -50,7 +90,7 @@ export async function setByoApiKeyAction(
   _prev: ByoKeyActionState,
   formData: FormData,
 ): Promise<ByoKeyActionState> {
-  const session = await requireAdmin("manage AI provider keys");
+  const session = await requireAdmin("manage AI provider keys", "ai.byo-key.save");
 
   const provider = formData.get("provider")?.toString() ?? "";
   if (!isByoProvider(provider)) return { error: "Invalid provider." };
@@ -96,7 +136,7 @@ export async function clearByoApiKeyAction(
   _prev: ByoKeyActionState,
   formData: FormData,
 ): Promise<ByoKeyActionState> {
-  const session = await requireAdmin("manage AI provider keys");
+  const session = await requireAdmin("manage AI provider keys", "ai.byo-key.clear");
 
   const provider = formData.get("provider")?.toString() ?? "";
   if (!isByoProvider(provider)) return { error: "Invalid provider." };

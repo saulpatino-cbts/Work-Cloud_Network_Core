@@ -10,7 +10,9 @@ import {
   MAX_METADATA_VALUE_LENGTH,
   NON_SCALAR_PLACEHOLDER,
   TRUNCATION_MARKER,
+  REFUSAL_AUDIT_ROWS_PER_WINDOW,
   recordAuditEvent,
+  recordRefusedAttempt,
   sanitizeAuditMetadata,
 } from "./audit";
 
@@ -178,5 +180,111 @@ describe("sanitizeAuditMetadata", () => {
 
   it("returns undefined for absent metadata rather than an empty object", () => {
     expect(sanitizeAuditMetadata(undefined)).toBeUndefined();
+  });
+});
+
+// ── refused attempts (board CORE #261, part 2) ───────────────────────────────
+//
+// The real `lib/rate-limit` runs here, not a mock: the bound is the point of
+// these tests, and a mocked limiter would prove only that the call was made.
+// Each test therefore uses its own actor id so one test cannot spend another's
+// budget.
+
+describe("recordRefusedAttempt", () => {
+  it("writes a failure row naming the actor, the action and the target", async () => {
+    await expect(
+      recordRefusedAttempt({
+        action: "ai.byo-key.save",
+        actorId: "refuse-basic",
+        actorEmail: "client@example.invalid",
+        actorRole: "CLIENT",
+        targetType: "AppSetting",
+        targetId: "ai.byo",
+        reason: "forbidden",
+      }),
+    ).resolves.toBe(true);
+
+    expect(writtenRow()).toMatchObject({
+      action: "ai.byo-key.save",
+      outcome: "failure",
+      actorId: "refuse-basic",
+      actorEmail: "client@example.invalid",
+      actorRole: "CLIENT",
+      targetType: "AppSetting",
+      targetId: "ai.byo",
+      metadata: { reason: "forbidden" },
+    });
+  });
+
+  // The actor failed the authorization check, so nothing they typed is
+  // trusted into the row. The type has no `targetLabel` and no `metadata`;
+  // this asserts the row the module actually writes matches that.
+  it("writes no label and no caller-chosen metadata", async () => {
+    await recordRefusedAttempt({
+      action: "credential.save",
+      actorId: "refuse-shape",
+      engagementId: "eng-1",
+      targetType: "CloudCredential",
+      reason: "forbidden",
+    });
+    const row = writtenRow();
+    expect(row.targetLabel).toBeNull();
+    expect(row.metadata).toEqual({ reason: "forbidden" });
+  });
+
+  it("writes nothing for an unauthenticated caller, who has no actor", async () => {
+    await expect(
+      recordRefusedAttempt({ action: "ai.engine.change", actorId: null, reason: "forbidden" }),
+    ).resolves.toBe(false);
+    expect(mocks.create).not.toHaveBeenCalled();
+  });
+
+  // An unauthorised caller can hit these endpoints in a loop. One row per
+  // refused request would be a write primitive; the bound is explicit.
+  it("bounds how many rows one actor may write for one action", async () => {
+    const attempt = () =>
+      recordRefusedAttempt({
+        action: "portal.access.revoke",
+        actorId: "refuse-flood",
+        reason: "forbidden",
+      });
+
+    for (let i = 0; i < REFUSAL_AUDIT_ROWS_PER_WINDOW; i += 1) {
+      await expect(attempt()).resolves.toBe(true);
+    }
+    await expect(attempt()).resolves.toBe(false);
+    await expect(attempt()).resolves.toBe(false);
+    expect(mocks.create).toHaveBeenCalledTimes(REFUSAL_AUDIT_ROWS_PER_WINDOW);
+  });
+
+  // The budget is per action, so flooding one refusal cannot blind another.
+  it("budgets each action separately", async () => {
+    for (let i = 0; i < REFUSAL_AUDIT_ROWS_PER_WINDOW + 2; i += 1) {
+      await recordRefusedAttempt({
+        action: "credential.delete",
+        actorId: "refuse-partitioned",
+        reason: "forbidden",
+      });
+    }
+    await expect(
+      recordRefusedAttempt({
+        action: "ai.engine.change",
+        actorId: "refuse-partitioned",
+        reason: "forbidden",
+      }),
+    ).resolves.toBe(true);
+  });
+
+  // The contract that keeps a refusal a refusal: the caller's `throw` or
+  // `return` must run whatever the trail does.
+  it("never rejects when the write fails", async () => {
+    mocks.create.mockRejectedValue(new Error("database is gone"));
+    await expect(
+      recordRefusedAttempt({
+        action: "ai.engine.change",
+        actorId: "refuse-dbdown",
+        reason: "forbidden",
+      }),
+    ).resolves.toBe(false);
   });
 });

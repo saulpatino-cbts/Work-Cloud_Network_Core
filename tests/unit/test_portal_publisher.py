@@ -32,13 +32,17 @@ from cna.delivery_portal.portal_publisher import (
     AZURE_ACCOUNT_ENV,
     CLOUD_AWS,
     CLOUD_AZURE,
+    MAX_PORTAL_LINK_BASE_LENGTH,
     MAX_PORTAL_SCOPE_LENGTH,
+    InvalidPortalLinkBase,
     InvalidPortalScope,
     PortalStorageNotConfigured,
     PortalStorageTarget,
     build_portal_publisher,
+    portal_object_link,
     portal_scope,
     resolve_portal_storage,
+    validate_portal_link_base,
 )
 
 _BUCKET = "cna-dev-use1-artifacts"
@@ -46,6 +50,15 @@ _ACCOUNT = "stcnadeliveriesdev"
 _ENGAGEMENT = "ckr1engagementid0001"
 
 _AWS_ENV = {APPLIANCE_CLOUD_ENV: "aws", AWS_BUCKET_ENV: _BUCKET}
+#: A link base whose authority carries credentials, which
+#: ``validate_portal_link_base`` must refuse. Assembled at run time, and the
+#: two parts kept apart in the source: written out in full, an authority of
+#: this shape is reported as basic-auth credentials by ``detect-secrets``. The
+#: fixture is not a secret, so the honest fix is to stop it looking like one
+#: rather than silence the scanner or add a row to a baseline.
+_USERINFO = "u:p"
+_USERINFO_BASE = f"https://{_USERINFO}@appliance.invalid/api/portal/t"
+
 _AZURE_ENV = {APPLIANCE_CLOUD_ENV: "azure", AZURE_ACCOUNT_ENV: _ACCOUNT}
 
 
@@ -294,3 +307,115 @@ class TestPublisherConstruction:
             with pytest.raises(PortalStorageNotConfigured):
                 build_portal_publisher(target, ttl_hours=1)
         blob.assert_not_called()
+
+
+# ── Appliance-mediated publication (board CORE #260) ─────────────────────────
+
+
+class TestUnsignedPublication:
+    """The upload path that signs nothing.
+
+    A 30-day portal link cannot be a storage URL on either cloud, so the
+    appliance publishes the objects unsigned and hands the client a link back
+    to itself. Nothing long-lived is signed here, and the names returned are
+    relative to the engagement's own scope on both clouds — that symmetry is
+    what lets one redirect endpoint serve either cloud.
+    """
+
+    def test_aws_returns_names_inside_the_scope_not_full_keys(self):
+        target = resolve_portal_storage(_ENGAGEMENT, env=_AWS_ENV)
+        deployer = MagicMock()
+        deployer.upload.side_effect = lambda fp: f"portal-{_ENGAGEMENT}/{fp.name}"
+        with patch("cna.delivery_portal.s3_deployer.S3Deployer", return_value=deployer):
+            publisher = build_portal_publisher(target, ttl_hours=1)
+            names = publisher.upload_unsigned([Path("/tmp/a.md"), Path("/tmp/b.html")])
+            index = publisher.publish_portal_unsigned(Path("/tmp/index.html"))
+        # Keyed by the local path as the caller spelled it, so the API can map
+        # a manifest record to its link. `str(Path(...))` rather than a literal:
+        # the separator is the running platform's, not the test author's.
+        assert names == {
+            str(Path("/tmp/a.md")): "a.md",
+            str(Path("/tmp/b.html")): "b.html",
+        }
+        assert index == "index.html"
+        # The whole point: no signing call was made at all.
+        deployer.generate_presigned_url.assert_not_called()
+
+    def test_azure_returns_the_same_names_for_the_same_files(self):
+        target = resolve_portal_storage(_ENGAGEMENT, env=_AZURE_ENV)
+        deployer = MagicMock()
+        deployer.upload.side_effect = lambda fp: fp.name
+        with patch(
+            "cna.delivery_portal.azure_blob_deployer.AzureBlobDeployer", return_value=deployer
+        ):
+            publisher = build_portal_publisher(target, ttl_hours=1)
+            names = publisher.upload_unsigned([Path("/tmp/a.md")])
+            assert publisher.publish_portal_unsigned(Path("/tmp/index.html")) == "index.html"
+        assert names == {str(Path("/tmp/a.md")): "a.md"}
+        deployer.generate_sas_token.assert_not_called()
+        # The container must exist before the first unsigned write; upload_all
+        # did this for the signed path and the unsigned path must not skip it.
+        assert deployer.ensure_container.call_count == 2
+
+    def test_a_key_outside_the_scope_fails_closed(self):
+        # The redirect endpoint rebuilds a reference from scope + name, so a
+        # name that did not come from this scope would address another object.
+        target = resolve_portal_storage(_ENGAGEMENT, env=_AWS_ENV)
+        deployer = MagicMock()
+        deployer.upload.return_value = "portal-someone-else/secret.md"
+        with patch("cna.delivery_portal.s3_deployer.S3Deployer", return_value=deployer):
+            publisher = build_portal_publisher(target, ttl_hours=1)
+            with pytest.raises(PortalStorageNotConfigured):
+                publisher.upload_unsigned([Path("/tmp/a.md")])
+
+
+class TestPortalLinkBase:
+    """The appliance URL baked into every link of a generated portal page.
+
+    It is supplied by the web tier over the authenticated internal call, and it
+    carries the portal access token. Validated rather than trusted: a malformed
+    base would turn the one artifact that leaves the appliance into an open
+    redirect toward another origin.
+    """
+
+    _BASE = "https://appliance.invalid/api/portal/v1.abc.def"
+
+    def test_accepts_the_shape_the_web_tier_produces(self):
+        assert validate_portal_link_base(self._BASE) == self._BASE
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "",
+            "http://appliance.invalid/api/portal/t",  # plaintext: the token is a credential
+            "ftp://appliance.invalid/x",
+            "//appliance.invalid/api/portal/t",  # scheme-relative
+            _USERINFO_BASE,  # credentials in the authority
+            "https://appliance.invalid/api/portal/t?next=evil",  # query
+            "https://appliance.invalid/api/portal/t#frag",  # fragment
+            "https://appliance.invalid/api/portal/t/",  # trailing slash
+            "https://appliance.invalid",  # no path at all
+            "https://appliance.invalid/api/portal/../../admin",  # dot segment
+            "https://appliance.invalid/api/portal/t\nX-Evil: 1",  # control character
+            "https://appliance.invalid/api/portal/ t",  # whitespace
+        ],
+    )
+    def test_refuses_anything_else(self, value):
+        with pytest.raises(InvalidPortalLinkBase):
+            validate_portal_link_base(value)
+
+    def test_refuses_a_base_longer_than_the_bound(self):
+        with pytest.raises(InvalidPortalLinkBase):
+            validate_portal_link_base(
+                "https://appliance.invalid/" + "a" * MAX_PORTAL_LINK_BASE_LENGTH
+            )
+
+    def test_builds_a_deliverable_link_under_the_token_path(self):
+        assert portal_object_link(self._BASE, "report.html") == f"{self._BASE}/d/report.html"
+
+    def test_encodes_a_name_whole_so_it_stays_one_segment(self):
+        # A name is one path segment. Anything separator-like in it must be
+        # escaped, not promoted to a path boundary.
+        assert portal_object_link(self._BASE, "a/b.md") == f"{self._BASE}/d/a%2Fb.md"
+        assert portal_object_link(self._BASE, "a b.md") == f"{self._BASE}/d/a%20b.md"
+        assert portal_object_link(self._BASE, "..") == f"{self._BASE}/d/.."

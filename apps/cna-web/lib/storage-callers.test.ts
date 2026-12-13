@@ -7,6 +7,10 @@ const mocks = vi.hoisted(() => ({
   createDocument: vi.fn(), updateEngagement: vi.fn(),
   deleteBlob: vi.fn(), deleteContainer: vi.fn(), sign: vi.fn(),
   fetch: vi.fn(),
+  // CORE #260: publishing now records the portal access token it minted, and
+  // revoking withdraws every live one for the engagement.
+  createPortalToken: vi.fn(), revokePortalTokens: vi.fn(),
+  recordAuditEvent: vi.fn(),
 }));
 vi.mock("@/lib/auth", () => ({ auth: mocks.auth }));
 vi.mock("@/lib/prisma", () => ({ prisma: {
@@ -26,11 +30,15 @@ vi.mock("@/lib/prisma", () => ({ prisma: {
     findUnique: vi.fn().mockResolvedValue({ name: "e", clientOrg: "o" }),
   },
   auditEvent: { create: vi.fn() },
+  portalAccessToken: {
+    create: mocks.createPortalToken, updateMany: mocks.revokePortalTokens,
+  },
 } }));
+vi.mock("@/lib/audit", () => ({ recordAuditEvent: mocks.recordAuditEvent }));
 vi.mock("@/lib/blob", () => ({
   deleteBlob: mocks.deleteBlob, deleteContainer: mocks.deleteContainer,
   generateSasUrl: mocks.sign, uploadEngagementFile: mocks.upload,
-  uploadDeliverable: vi.fn(),
+  uploadDeliverable: vi.fn(), generatePortalObjectUrl: vi.fn(),
 }));
 vi.mock("@/lib/storage", async () => await import("./storage"));
 vi.mock("@/lib/openai", () => ({ generateDeliverableContent: vi.fn(), analyzeEngagement: vi.fn() }));
@@ -48,10 +56,11 @@ import { GET } from "../app/api/deliverables/[id]/route";
 import { deleteEngagement } from "../app/(dashboard)/dashboard/actions";
 import { deleteDeliverable } from "../app/(dashboard)/engagements/[id]/deliverables/actions";
 import {
-  deleteDeliverableFromPortal, deleteDocument, publishClientPortal,
+  deleteDeliverableFromPortal, deleteDocument, publishClientPortal, revokePortalAccess,
 } from "../app/(dashboard)/engagements/[id]/client-deliverables/actions";
 import { uploadDocument } from "../app/(dashboard)/engagements/[id]/documents/actions";
 import { saveDiagramSource } from "../app/(dashboard)/engagements/[id]/diagram/actions";
+import { PORTAL_BASE_URL_UNAVAILABLE } from "./portal-token";
 
 function form() {
   const data = new FormData();
@@ -67,6 +76,12 @@ beforeEach(() => {
   vi.stubEnv("CNA_APPLIANCE_CLOUD", "aws");
   vi.stubEnv("CNA_STORAGE_BUCKET", "cna-test-artifacts");
   vi.stubEnv("AZURE_STORAGE_ACCOUNT_NAME", "cnateststorage");
+  // CORE #260: an appliance-mediated portal link is signed with a key derived
+  // from CREDENTIAL_ENCRYPTION_KEY and addressed at the appliance's own public
+  // origin, so publishing needs both configured. Not a credential: 32 zero
+  // bytes, base64, present only so the signing path runs under test.
+  vi.stubEnv("CREDENTIAL_ENCRYPTION_KEY", Buffer.alloc(32).toString("base64"));
+  vi.stubEnv("NEXTAUTH_URL", "https://appliance.invalid");
   mocks.auth.mockResolvedValue({ user: { id: "user-a", role: "ANALYST" } });
   mocks.member.mockResolvedValue({ role: "ADMIN" });
   mocks.deliverable.mockResolvedValue({
@@ -185,31 +200,146 @@ it("disables external portal publishing only when storage is unconfigured", asyn
   expect(mocks.fetch).not.toHaveBeenCalled();
 });
 
-it("publishes through the API on a configured AWS appliance", async () => {
-  vi.stubEnv("CNA_API_INTERNAL_URL", "https://api.invalid");
-  mocks.member.mockResolvedValueOnce(null);
-  expect(await publishClientPortal("eng-a")).toEqual({ error: "Access denied." });
-  expect(mocks.fetch).not.toHaveBeenCalled();
-  mocks.fetch.mockResolvedValue({
-    ok: true, json: async () => ({ portal_url: "https://portal.invalid", expires_at: "later", deliverable_count: 1 }),
+/**
+ * CORE #260: an appliance-mediated publication answers with the scope it wrote
+ * into and the name it gave the portal page. Without both, `publishClientPortal`
+ * writes no token row.
+ */
+function publishResponse(extra: Record<string, unknown> = {}) {
+  return {
+    ok: true,
+    json: async () => ({
+      portal_url: "https://appliance.invalid/api/portal/tok",
+      expires_at: "later", deliverable_count: 1,
+      storage_scope: "portal-eng-a", index_object: "index.html",
+      ...extra,
+    }),
+  };
+}
+
+/** The parsed JSON body of the single `/publish` call that was made. */
+function publishBody(): Record<string, unknown> {
+  expect(mocks.fetch).toHaveBeenCalledTimes(1);
+  const init = mocks.fetch.mock.calls[0][1] as { body: string };
+  return JSON.parse(init.body) as Record<string, unknown>;
+}
+
+describe.each(["aws", "azure"])("%s API portal publishing", (cloud) => {
+  beforeEach(() => {
+    vi.stubEnv("CNA_APPLIANCE_CLOUD", cloud);
+    vi.stubEnv("CNA_API_INTERNAL_URL", "https://api.invalid");
   });
-  await publishClientPortal("eng-a");
-  expect(mocks.fetch).toHaveBeenCalledWith("https://api.invalid/publish", expect.objectContaining({
-    method: "POST", body: JSON.stringify({ engagement_id: "eng-a", ttl_hours: 168 }),
-  }));
+
+  it("gates publishing on membership before any API call", async () => {
+    mocks.member.mockResolvedValueOnce(null);
+    expect(await publishClientPortal("eng-a")).toEqual({ error: "Access denied." });
+    expect(mocks.fetch).not.toHaveBeenCalled();
+    expect(mocks.createPortalToken).not.toHaveBeenCalled();
+  });
+
+  it("sends the engagement, the bounded TTL and an appliance link base", async () => {
+    mocks.fetch.mockResolvedValue(publishResponse());
+    await publishClientPortal("eng-a");
+    expect(mocks.fetch).toHaveBeenCalledWith(
+      "https://api.invalid/publish", expect.objectContaining({ method: "POST" }),
+    );
+    const body = publishBody();
+    expect(body.engagement_id).toBe("eng-a");
+    expect(body.ttl_hours).toBe(168);
+    // The link points at THIS appliance, over https, under the portal route —
+    // never at cloud storage. The token itself is not asserted here; its
+    // contents are `portal-token.test.ts`'s subject.
+    expect(body.portal_link_base).toMatch(
+      /^https:\/\/appliance\.invalid\/api\/portal\/v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/,
+    );
+  });
+
+  it("caps a caller's requested TTL at the 30-day token ceiling", async () => {
+    mocks.fetch.mockResolvedValue(publishResponse());
+    await publishClientPortal("eng-a", 24 * 365);
+    expect(publishBody().ttl_hours).toBe(30 * 24);
+  });
+
+  it("records the minted token only after the API confirms the publication", async () => {
+    mocks.fetch.mockResolvedValue(publishResponse());
+    await publishClientPortal("eng-a");
+    expect(mocks.createPortalToken).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        engagementId: "eng-a", scope: "portal-eng-a",
+        cloud, indexObject: "index.html",
+      }),
+    });
+    // The id written is the `jti` inside the link that was sent, so a
+    // presented token joins to this row and to nothing else.
+    const data = mocks.createPortalToken.mock.calls[0][0].data as { id: string };
+    const sent = publishBody().portal_link_base as string;
+    const payload = sent.split("/api/portal/")[1].split(".")[1];
+    expect(JSON.parse(Buffer.from(payload, "base64url").toString("utf8")).jti).toBe(data.id);
+  });
+
+  it("writes no token row when the API answers without an appliance portal", async () => {
+    // An older API image: it published, but with direct signed URLs. The link
+    // already handed out must authenticate to nothing.
+    mocks.fetch.mockResolvedValue(
+      publishResponse({ storage_scope: null, index_object: null }),
+    );
+    const result = await publishClientPortal("eng-a");
+    expect(result.error).toContain("did not return an appliance-mediated portal");
+    expect(mocks.createPortalToken).not.toHaveBeenCalled();
+  });
+
+  it("refuses to publish when the appliance has no https public origin", async () => {
+    vi.stubEnv("NEXTAUTH_URL", "http://localhost:3000");
+    expect(await publishClientPortal("eng-a")).toEqual({
+      error: PORTAL_BASE_URL_UNAVAILABLE,
+    });
+    expect(mocks.fetch).not.toHaveBeenCalled();
+  });
 });
 
-it("retains the configured Azure API publishing path and membership gate", async () => {
-  vi.stubEnv("CNA_APPLIANCE_CLOUD", "azure");
-  vi.stubEnv("CNA_API_INTERNAL_URL", "https://api.invalid");
-  mocks.member.mockResolvedValueOnce(null);
-  expect(await publishClientPortal("eng-a")).toEqual({ error: "Access denied." });
-  expect(mocks.fetch).not.toHaveBeenCalled();
-  mocks.fetch.mockResolvedValue({
-    ok: true, json: async () => ({ portal_url: "https://portal.invalid", expires_at: "later", deliverable_count: 1 }),
+/**
+ * Board CORE #260. Revocation is the capability the indirection design was
+ * chosen for: no SAS, pre-signed URL or CloudFront signed URL can be withdrawn
+ * before it expires, and a 30-day bearer link that outlives a client
+ * relationship is a materially different risk from a 7-day one.
+ */
+describe("withdrawing a client portal link", () => {
+  beforeEach(() => mocks.revokePortalTokens.mockResolvedValue({ count: 2 }));
+
+  it("withdraws every live link for the engagement, and only that engagement", async () => {
+    expect(await revokePortalAccess("eng-a")).toEqual({ revokedCount: 2 });
+    expect(mocks.revokePortalTokens).toHaveBeenCalledWith({
+      where: { engagementId: "eng-a", revokedAt: null, expiresAt: { gt: expect.any(Date) } },
+      data: { revokedAt: expect.any(Date), revokedById: "user-a" },
+    });
   });
-  await publishClientPortal("eng-a");
-  expect(mocks.fetch).toHaveBeenCalledWith("https://api.invalid/publish", expect.objectContaining({
-    method: "POST", body: JSON.stringify({ engagement_id: "eng-a", ttl_hours: 168 }),
-  }));
+
+  it("needs the same authority that issues a link", async () => {
+    mocks.member.mockResolvedValueOnce(null);
+    expect(await revokePortalAccess("eng-a")).toEqual({ error: "Access denied." });
+    expect(mocks.revokePortalTokens).not.toHaveBeenCalled();
+  });
+
+  it("records who withdrew it", async () => {
+    await revokePortalAccess("eng-a");
+    expect(mocks.recordAuditEvent).toHaveBeenCalledWith(expect.objectContaining({
+      action: "portal.access.revoke", actorId: "user-a", engagementId: "eng-a",
+      metadata: { revokedCount: 2 },
+    }));
+  });
+
+  it("reports a failure rather than claiming a link was withdrawn", async () => {
+    // `…Once`, not a persistent implementation: a failing implementation left
+    // in place outlives this test and the next call to it rejects with nobody
+    // waiting, which surfaces as an unhandled rejection charged to whichever
+    // test happens to be running.
+    mocks.revokePortalTokens.mockImplementationOnce(async () => {
+      throw new Error("db down");
+    });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const result = await revokePortalAccess("eng-a");
+    expect(result.error).toBeTruthy();
+    expect(result.revokedCount).toBeUndefined();
+    expect(mocks.recordAuditEvent).not.toHaveBeenCalled();
+  });
 });

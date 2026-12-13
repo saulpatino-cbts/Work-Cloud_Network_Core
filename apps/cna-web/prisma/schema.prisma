@@ -184,6 +184,7 @@ model Engagement {
   discoveryJobs      DiscoveryJob[]
   metricRecords      MetricRecord[]
   portalPublications PortalPublication[]
+  portalAccessTokens PortalAccessToken[]
 }
 
 enum EngagementStatus {
@@ -410,6 +411,56 @@ model PortalPublication {
   engagement Engagement @relation(fields: [engagementId], references: [id], onDelete: Cascade)
 
   @@index([engagementId])
+}
+
+/// One appliance-mediated client portal link (board CORE #260).
+///
+/// A delivery portal link may need to live 30 days, and neither cloud can
+/// serve a 30-day object URL: an Azure user delegation SAS caps at 7 days and
+/// an S3 pre-signed URL dies with the ECS task session (~6 hours). So the link
+/// handed to a client points at the appliance and carries a signed token; the
+/// appliance validates it and mints a short-lived SAS or pre-signed URL per
+/// request.
+///
+/// THIS ROW IS NOT THE TOKEN, and holds no part of its signature. The token is
+/// signed with a key derived from CREDENTIAL_ENCRYPTION_KEY, which lives only
+/// in the container environment. A reader of this table learns which links
+/// exist and when they expire; it cannot mint or forge one. `id` is the `jti`
+/// carried inside the token, and it is the join between a presented token and
+/// the revocation decision recorded here.
+///
+/// `revokedAt` is the whole reason this table exists rather than a stateless
+/// token: no SAS, pre-signed URL or CloudFront signed URL can be withdrawn
+/// before it expires, and a 30-day bearer link that survives the end of a
+/// client relationship is a materially different risk from a 7-day one.
+model PortalAccessToken {
+  id           String    @id @default(cuid())
+  engagementId String
+  /// The per-engagement storage scope the token may read, and nothing else:
+  /// the Azure container name, or the S3 key prefix. Always `portal-<id>`.
+  scope        String
+  /// Which cloud published it, recorded so an operator reading this table
+  /// does not have to infer it from the appliance's current configuration.
+  cloud        String
+  /// Object name within `scope` that serves the portal page itself. Chosen by
+  /// the publisher and recorded here rather than assumed, so the redirect
+  /// endpoint never re-derives a name the publisher already picked.
+  indexObject  String
+  issuedAt     DateTime  @default(now())
+  expiresAt    DateTime
+  /// Set when an operator withdrew the link. Checked on every exchange.
+  revokedAt    DateTime?
+  /// The `User.id` that revoked it. No foreign key: the trail must survive the
+  /// user row, exactly as `AuditEvent.actorId` does.
+  revokedById  String?
+  /// Best-effort usage signal for the engagement page. The authoritative
+  /// record of each exchange is the `portal.access.use` audit event.
+  lastUsedAt   DateTime?
+  useCount     Int       @default(0)
+
+  engagement Engagement @relation(fields: [engagementId], references: [id], onDelete: Cascade)
+
+  @@index([engagementId, issuedAt])
 }
 
 enum DeliverableType {

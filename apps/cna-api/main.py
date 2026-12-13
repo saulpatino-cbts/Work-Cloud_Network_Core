@@ -1468,13 +1468,29 @@ def intake(body: dict) -> dict:
 
 # ─── Client portal publishing (CNA-0.90 §3: the publish story) ───────────────
 
+#: Signing TTL handed to a deployer that will not sign anything, because the
+#: publication is appliance-mediated (board CORE #260). Declared rather than
+#: written at the call site, and deliberately the smallest legal value: if a
+#: future edit ever did sign with it, the result would expire immediately
+#: rather than quietly become a long-lived credential nobody meant to issue.
+_UNUSED_SIGNING_TTL_HOURS = 1
+
 
 class PublishRequest(BaseModel):
     engagement_id: str
-    # AccessManager and both deployers hard-cap at 7 days, so only the floor is
-    # stated here: zero or negative would ask the SDK to sign an already-expired
-    # link, which surfaces as a sanitised downstream error rather than a 422.
+    # Only the floor is stated here: zero or negative would ask the SDK to sign
+    # an already-expired link, which surfaces as a sanitised downstream error
+    # rather than a 422. The ceiling is AccessManager's and depends on which
+    # kind of link this publication issues — see `portal_link_base`.
     ttl_hours: int = Field(168, ge=1)
+    # Board CORE #260. When the caller supplies an appliance portal link base,
+    # this publication is APPLIANCE-MEDIATED: nothing is signed, the generated
+    # index links back to the appliance, and the returned portal URL is the
+    # base itself. The caller mints and owns the portal access token embedded
+    # in that base; this handler never parses, logs or stores it. When the
+    # field is absent the publication is DIRECT and behaves exactly as before,
+    # which is what `cna publish` and workflow 320 rely on.
+    portal_link_base: str | None = None
 
 
 def _slugify_filename(title: str, extension: str) -> str:
@@ -1562,9 +1578,11 @@ def publish(request: PublishRequest) -> dict:
     # Configuration only: no SDK, no credential, no network. A misconfigured
     # appliance is rejected before anything is queried or uploaded.
     from cna.delivery_portal.portal_publisher import (
+        InvalidPortalLinkBase,
         InvalidPortalScope,
         PortalStorageNotConfigured,
         resolve_portal_storage,
+        validate_portal_link_base,
     )
 
     try:
@@ -1577,6 +1595,18 @@ def publish(request: PublishRequest) -> dict:
         raise HTTPException(
             status_code=status_for(Outcome.INVALID_REQUEST), detail=str(exc)
         ) from None
+
+    # Board CORE #260. Validated before anything is uploaded, and never logged:
+    # the base carries the caller's portal access token, which is a bearer
+    # credential for the whole publication.
+    link_base: str | None = None
+    if request.portal_link_base is not None:
+        try:
+            link_base = validate_portal_link_base(request.portal_link_base)
+        except InvalidPortalLinkBase as exc:
+            raise HTTPException(
+                status_code=status_for(Outcome.INVALID_REQUEST), detail=str(exc)
+            ) from None
 
     deliverables = _load_published_deliverables(engagement_id)
     if not deliverables:
@@ -1591,9 +1621,13 @@ def publish(request: PublishRequest) -> dict:
     # Lazy: the delivery_portal stack needs a cloud storage SDK, which older
     # API images may not carry. build_portal_publisher imports only the one the
     # resolved target needs.
-    from cna.delivery_portal.access_manager import AccessManager
+    from cna.delivery_portal.access_manager import (
+        APPLIANCE_LINK_MAX_TTL_HOURS,
+        DIRECT_LINK_MAX_TTL_HOURS,
+        AccessManager,
+    )
     from cna.delivery_portal.portal_generator import PortalGenerator
-    from cna.delivery_portal.portal_publisher import build_portal_publisher
+    from cna.delivery_portal.portal_publisher import build_portal_publisher, portal_object_link
     from cna.delivery_portal.retention_engine import RetentionEngine, RetentionExpiredError
     from cna.report_engine.deliverable_manifest import DeliverableManifest, DeliverableRecord
 
@@ -1654,8 +1688,23 @@ def publish(request: PublishRequest) -> dict:
             # as a unit when DD-019 retention expires: a container on Azure,
             # the matching key prefix on AWS. apps/cna-web/lib/blob.ts deletes
             # the same scope on engagement teardown.
-            publisher = build_portal_publisher(storage_target, ttl_hours=request.ttl_hours)
-            signed_urls = publisher.upload_all(file_paths)
+            # CORE #260. An appliance-mediated publication signs nothing: the
+            # deployer's own signing TTL is irrelevant because no URL it could
+            # produce is ever handed out, so it is built with the smallest
+            # legal value rather than one the deployer would have to cap and
+            # warn about.
+            publisher = build_portal_publisher(
+                storage_target,
+                ttl_hours=_UNUSED_SIGNING_TTL_HOURS if link_base else request.ttl_hours,
+            )
+            if link_base:
+                object_names = publisher.upload_unsigned(file_paths)
+                entry_urls = {
+                    local_path: portal_object_link(link_base, name)
+                    for local_path, name in object_names.items()
+                }
+            else:
+                entry_urls = publisher.upload_all(file_paths)
             storage_location = storage_target.storage_location
 
             access_record = AccessManager.build_record(
@@ -1664,11 +1713,17 @@ def publish(request: PublishRequest) -> dict:
                 storage_location=storage_location,
                 deliverable_count=len(file_paths),
                 ttl_hours=request.ttl_hours,
+                # The ceiling follows the kind of link, not the cloud: an
+                # appliance link outlives any object credential because the
+                # object credential is minted per request.
+                max_ttl_hours=(
+                    APPLIANCE_LINK_MAX_TTL_HOURS if link_base else DIRECT_LINK_MAX_TTL_HOURS
+                ),
             )
 
             entries = PortalGenerator.build_entries(
                 manifest=manifest,
-                signed_urls=signed_urls,
+                signed_urls=entry_urls,
                 current_findings_checksum="",
             )
             portal_path = tmpdir / "index.html"
@@ -1679,7 +1734,14 @@ def publish(request: PublishRequest) -> dict:
                 expires_at=access_record.expires_at,
                 output_path=portal_path,
             )
-            portal_url = publisher.publish_portal(portal_path)
+            index_object: str | None = None
+            if link_base:
+                # The index is uploaded unsigned and reached through the
+                # appliance, so the base IS the portal URL.
+                index_object = publisher.publish_portal_unsigned(portal_path)
+                portal_url = link_base
+            else:
+                portal_url = publisher.publish_portal(portal_path)
 
         _record_publication(
             engagement_id,
@@ -1699,6 +1761,12 @@ def publish(request: PublishRequest) -> dict:
             "deliverable_count": len(file_paths),
             "issued_at": access_record.issued_at,
             "expires_at": access_record.expires_at,
+            # CORE #260: present only for an appliance-mediated publication.
+            # The caller records them against its portal access token so the
+            # redirect endpoint can rebuild the object reference without
+            # re-deriving a name this handler already chose.
+            "storage_scope": storage_target.scope if link_base else None,
+            "index_object": index_object,
         }
     except HTTPException:
         raise

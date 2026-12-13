@@ -30,7 +30,11 @@ import {
   ListObjectsV2Command, PutObjectCommand, S3Client,
 } from "@aws-sdk/client-s3";
 import { BlobServiceClient } from "@azure/storage-blob";
-import { deleteBlob, deleteContainer, generateSasUrl, uploadDeliverable, uploadEngagementFile } from "./blob";
+import {
+  deleteBlob, deleteContainer, generatePortalObjectUrl, generateSasUrl,
+  MAX_PORTAL_OBJECT_TTL_SECONDS, PORTAL_OBJECT_TTL_SECONDS,
+  uploadDeliverable, uploadEngagementFile,
+} from "./blob";
 
 beforeEach(() => {
   vi.resetAllMocks();
@@ -290,5 +294,69 @@ describe("Azure storage compatibility", () => {
     mocks.delegation.mockRejectedValue(new Error("Denied"));
     await expect(uploadDeliverable("eng-a", "file.md", "x")).rejects.toThrow("Denied");
     await expect(generateSasUrl("deliverables/eng-a/file", "eng-a")).rejects.toThrow("Denied");
+  });
+});
+
+/**
+ * Board CORE #260. `generatePortalObjectUrl` is reached by an UNAUTHENTICATED
+ * external caller holding a portal link, and the object name comes straight
+ * off the URL. Confinement to the token's own `portal-<engagement>` scope is
+ * therefore the whole security property, and the lifetime must stay in
+ * minutes — the 30-day thing is the token, never the object credential.
+ */
+describe("appliance-mediated portal objects", () => {
+  it("is short-lived by default and cannot be widened past its ceiling", async () => {
+    expect(PORTAL_OBJECT_TTL_SECONDS).toBeLessThanOrEqual(MAX_PORTAL_OBJECT_TTL_SECONDS);
+    expect(MAX_PORTAL_OBJECT_TTL_SECONDS).toBeLessThanOrEqual(3600);
+    await generatePortalObjectUrl("eng-a", "index.html");
+    expect(mocks.sign.mock.calls[0][2]).toEqual({ expiresIn: PORTAL_OBJECT_TTL_SECONDS });
+    await expect(
+      generatePortalObjectUrl("eng-a", "index.html", MAX_PORTAL_OBJECT_TTL_SECONDS + 1),
+    ).rejects.toThrow(/lifetime is out of range/);
+    await expect(generatePortalObjectUrl("eng-a", "index.html", 0)).rejects.toThrow();
+  });
+
+  it("builds the AWS key from the engagement's own scope and the name", async () => {
+    const url = await generatePortalObjectUrl("eng-a", "report.html");
+    expect(url).toBe("https://signed.invalid/download");
+    const command = mocks.sign.mock.calls[0][1];
+    expect(command).toBeInstanceOf(GetObjectCommand);
+    expect(command.input).toEqual({
+      Bucket: "cna-test-artifacts", Key: "portal-eng-a/report.html",
+    });
+  });
+
+  it("builds the Azure container and blob from the same scope", async () => {
+    vi.stubEnv("CNA_APPLIANCE_CLOUD", "azure");
+    const url = await generatePortalObjectUrl("eng-a", "report.html");
+    expect(BlobServiceClient).toHaveBeenCalled();
+    expect(mocks.sas.mock.calls[0][0]).toMatchObject({
+      containerName: "portal-eng-a", blobName: "report.html",
+    });
+    expect(url).toContain("/portal-eng-a/report.html?");
+  });
+
+  it.each([
+    ["a path separator", "../other/secret.html"],
+    ["a bare parent segment", ".."],
+    ["a leading slash", "/etc/passwd"],
+    ["a backslash", "..\\other"],
+    ["a percent escape", "%2e%2e%2fsecret"],
+    ["a NUL", "report\u0000.html"],
+    ["an empty name", ""],
+    ["a leading dot", ".hidden"],
+  ])("refuses %s as an object name, signing nothing", async (_label, name) => {
+    await expect(generatePortalObjectUrl("eng-a", name)).rejects.toThrow(
+      /Invalid portal object name/,
+    );
+    expect(mocks.sign).not.toHaveBeenCalled();
+    expect(mocks.sas).not.toHaveBeenCalled();
+  });
+
+  it("refuses an engagement id that is not a plain identifier", async () => {
+    await expect(generatePortalObjectUrl("../eng-b", "index.html")).rejects.toThrow(
+      /Invalid storage engagement ID/,
+    );
+    expect(mocks.sign).not.toHaveBeenCalled();
   });
 });

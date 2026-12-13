@@ -18,6 +18,11 @@ What is checked:
   builds a listed stage, with ``200`` building exactly the listed set;
 * every cached image build in ``200`` and ``300`` passes a ``PUBLISH_CACHE_BUST`` that differs per
   run, so the Actions BuildKit cache never replays an older upgrade result.
+
+Both build forms count everywhere a build is counted: a ``docker/build-push-action`` step and a
+shell ``docker build`` / ``docker buildx build``. 200's publishing builds moved to the shell form in
+CORE #262 so a retry wrapper could re-run them, and a guard that read only the action form would
+have stopped looking at the workflow that publishes.
 """
 
 import re
@@ -200,18 +205,53 @@ def built_stage(file: str, target: str) -> str:
     return names[-1] if names else ""
 
 
+def all_builds(workflow: dict) -> list[tuple[str, str, str, str, bool]]:
+    """(job id, step name, Dockerfile, target, passes the per-run cache bust) for every image build.
+
+    Both forms count. Before CORE #262 every build in ``200`` was a ``docker/build-push-action``
+    step, so reading only those was enough; the publishing builds are now shell commands wrapped in
+    ``scripts/ci/retry_image_build.sh`` (a JavaScript action cannot be wrapped in a retry loop), and
+    a guard that read only the action form would have gone quietly blind on the workflow that
+    publishes.
+    """
+    builds: list[tuple[str, str, str, str, bool]] = []
+    for job_id, step_name, with_ in image_builds(workflow):
+        builds.append(
+            (
+                job_id,
+                step_name,
+                with_.get("file", "Dockerfile").removeprefix("./"),
+                with_.get("target", "").strip(),
+                CACHE_BUST_VALUE in with_.get("build-args", "").split("\n"),
+            )
+        )
+    for job_id, step_name, command in shell_builds(workflow):
+        file_match = re.search(r"(?:-f|--file)[\s=]+(\S+)", command)
+        file = (file_match.group(1) if file_match else "Dockerfile").strip("\"'").removeprefix("./")
+        target_match = re.search(r"--target[\s=]+(\S+)", command)
+        builds.append(
+            (
+                job_id,
+                step_name,
+                file,
+                target_match.group(1).strip("\"'") if target_match else "",
+                CACHE_BUST_VALUE in command,
+            )
+        )
+    return builds
+
+
 def build_problems(workflow: dict, name: str, *, exact: bool) -> list[str]:
     """Builds of an unlisted stage or Dockerfile, and (``exact``) shipped stages the workflow never builds."""
     problems: list[str] = []
     built: set[tuple[str, str]] = set()
-    for job_id, step_name, with_ in image_builds(workflow):
-        file = with_.get("file", "Dockerfile").removeprefix("./")
+    for job_id, step_name, file, target, _ in all_builds(workflow):
         if file not in SHIPPED_STAGES:
             problems.append(
                 f"{name}: {job_id} / {step_name} builds an unlisted Dockerfile {file!r}"
             )
             continue
-        stage = built_stage(file, with_.get("target", "").strip())
+        stage = built_stage(file, target)
         built.add((file, stage))
         if stage not in SHIPPED_STAGES[file]:
             problems.append(
@@ -225,22 +265,38 @@ def build_problems(workflow: dict, name: str, *, exact: bool) -> list[str]:
     return problems
 
 
-def shell_builds(workflow: dict) -> list[tuple[str, str]]:
-    """(job id, command) for every `docker build` / `docker buildx build` in a `run:` script."""
+def shell_builds(workflow: dict) -> list[tuple[str, str, str]]:
+    """(job id, step name, command) for every `docker build` / `docker buildx build` in a `run:` script.
+
+    Matrix references are resolved exactly as ``image_builds`` resolves them, one command per matrix
+    entry: since CORE #262 the CLI and API publishing builds are one shell command whose Dockerfile
+    comes from `${{ matrix.file }}`, and an unresolved reference would read as an unlisted file.
+    """
     builds = []
     for job_id, job in (workflow.get("jobs") or {}).items():
+        include = ((job.get("strategy") or {}).get("matrix") or {}).get("include") or [{}]
         for step in job.get("steps") or []:
             script = re.sub(r"\\\n\s*", " ", str(step.get("run", "")))  # join continued lines
             for line in script.splitlines():
-                if re.search(r"\bdocker\s+(?:buildx\s+)?build\b", line):
-                    builds.append((job_id, line.strip()))
+                if not re.search(r"\bdocker\s+(?:buildx\s+)?build\b", line):
+                    continue
+                for entry in include:
+                    builds.append(
+                        (
+                            job_id,
+                            str(step.get("name", "")),
+                            MATRIX_REF.sub(
+                                lambda m, e=entry: str(e.get(m.group(1), m.group(0))), line.strip()
+                            ),
+                        )
+                    )
     return builds
 
 
 def shell_build_problems(workflow: dict, name: str) -> list[str]:
     """A shell build that does not pass the per-run cache bust, or builds a stage the guard does not check."""
     problems: list[str] = []
-    for job_id, command in shell_builds(workflow):
+    for job_id, _step_name, command in shell_builds(workflow):
         if CACHE_BUST_VALUE not in command:
             problems.append(
                 f"{name}: {job_id} runs `{command}` without --build-arg {CACHE_BUST_VALUE}"
@@ -291,13 +347,15 @@ def test_300s_shell_builds_pass_the_cache_bust_and_build_checked_stages() -> Non
     assert shell_build_problems(workflow, "300") == []
 
 
-@pytest.mark.parametrize(("path", "count"), [(WORKFLOW_200, 4), (WORKFLOW_300, 3)])
+@pytest.mark.parametrize(("path", "count"), [(WORKFLOW_200, 4), (WORKFLOW_300, 4)])
 def test_every_cached_image_build_passes_a_per_run_cache_bust(path: Path, count: int) -> None:
-    builds = image_builds(load(path))
-    # 200: the CLI and API matrix legs, the web runner and the migrator. 300: the api, web and migrator legs.
-    assert len(builds) == count, [(j, s) for j, s, _ in builds]
-    for job_id, step_name, with_ in builds:
-        assert CACHE_BUST_VALUE in with_.get("build-args", "").split("\n"), (
+    builds = all_builds(load(path))
+    # 200: the CLI and API matrix legs, the web runner and the migrator — all four shell commands
+    # under scripts/ci/retry_image_build.sh since CORE #262. 300: the CLI smoke build plus the api,
+    # web and migrator legs.
+    assert len(builds) == count, [(j, s) for j, s, *_ in builds]
+    for job_id, step_name, _file, _target, passes_cache_bust in builds:
+        assert passes_cache_bust, (
             f"{path.name}: {job_id} / {step_name} passes no per-run {CACHE_BUST_ARG}"
         )
 

@@ -165,29 +165,78 @@ jobs:
             type=raw,value=${{ matrix.raw_tag }}
             type=sha,prefix=${{ matrix.sha_prefix }}
 
+      # CORE #262. `docker/build-push-action` ran the build inside a JavaScript action, and a
+      # JavaScript action cannot be wrapped in a retry loop — there is no retry input either
+      # (checked against its README, 2026-12-13). The build therefore runs as a shell command so
+      # `scripts/ci/retry_image_build.sh` can re-run it; every flag the action used to pass is
+      # spelled out below and pinned by tests/unit/test_build_retry_wrapper.py.
+      #
+      # This is the step that exposes the publish to a mirror reset: the shipped `final` stage runs
+      # the distribution security upgrade on every build, behind PUBLISH_CACHE_BUST, and
+      # `Acquire::Retries=0` (CVE-2026-109518) means apt must not retry the download itself. The
+      # wrapper re-runs the whole build instead, from a clean state with no resume to hijack.
+      - name: Expose the Actions cache runtime to the build
+        uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5  # v4.1.0
+        # build-push-action injected ACTIONS_RESULTS_URL / ACTIONS_RUNTIME_TOKEN into BuildKit
+        # itself. A plain `run:` step does not see them, so `type=gha` would have no credentials.
+        # This re-exports every ACTIONS_* variable the runner holds, cache service v2 included.
+
       # Push by digest only (`push-by-digest=true`, no `tags:`): the image lands
       # on Docker Hub addressable solely as `cna@sha256:…` until `tag-images`
       # tags it. Provenance and SBOM attestations are attached to that digest.
       - name: Build and push ${{ matrix.name }} image by digest
         id: build
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
-        with:
-          context: .
-          file: ${{ matrix.file }}
-          build-args: |
-            CNA_BUILD_SHA=${{ github.sha }}
-            PUBLISH_CACHE_BUST=${{ github.run_id }}-${{ github.run_attempt }}
-          outputs: type=image,name=docker.io/${{ env.DOCKERHUB_NAMESPACE }}/cna,push-by-digest=true,name-canonical=true,push=true
-          labels: ${{ steps.meta.outputs.labels }}
-          # Pin SLSA v0.2: BuildKit >= 0.28 defaults to v1 (`runDetails.builder.id`),
-          # but the appliances verify `slsaprovenance02` and `predicate.builder.id`
-          # (CLAUDE.md contract item 5), and sign_image.sh attests that type. The
-          # action still appends `builder-id=<run URL>`. Moving to v1 is a
-          # core + both appliances change, not a workflow tweak.
-          provenance: version=v0.2
-          sbom: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+        env:
+          LABELS: ${{ steps.meta.outputs.labels }}
+          METADATA_FILE: ${{ runner.temp }}/build-metadata-${{ matrix.key }}.json
+          # The value the appliances verify as `predicate.builder.id` (CLAUDE.md contract item 5).
+          # build-push-action appended this to `--provenance` on its own; spelled out here so the
+          # published provenance is byte-identical to what it produced.
+          BUILDER_ID: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          LABEL_ARGS=()
+          while IFS= read -r label; do
+            [ -n "$label" ] && LABEL_ARGS+=(--label "$label")
+          done <<< "$LABELS"
+
+          # Pin SLSA v0.2: BuildKit >= 0.28 defaults to v1 (`runDetails.builder.id`), but the
+          # appliances verify `slsaprovenance02` and `predicate.builder.id` (CLAUDE.md contract
+          # item 5), and sign_image.sh attests that type. Moving to v1 is a core + both appliances
+          # change, not a workflow tweak.
+          #
+          # `ignore-error=true` on the cache export only: a cache backend that cannot be reached
+          # must not fail a publish that built and pushed correctly. Cache import already ignores
+          # its own errors.
+          scripts/ci/retry_image_build.sh "${{ matrix.name }} image" \
+            docker buildx build \
+              --file ${{ matrix.file }} \
+              --build-arg "CNA_BUILD_SHA=${{ github.sha }}" \
+              --build-arg "PUBLISH_CACHE_BUST=${{ github.run_id }}-${{ github.run_attempt }}" \
+              "${LABEL_ARGS[@]}" \
+              --output "type=image,name=docker.io/${DOCKERHUB_NAMESPACE}/cna,push-by-digest=true,name-canonical=true,push=true" \
+              --provenance "version=v0.2,builder-id=${BUILDER_ID}" \
+              --sbom true \
+              --cache-from type=gha \
+              --cache-to "type=gha,mode=max,ignore-error=true" \
+              --metadata-file "$METADATA_FILE" \
+              .
+
+          DIGEST=$(jq -r '."containerimage.digest" // empty' "$METADATA_FILE")
+          if ! [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::The build produced no usable digest (got '${DIGEST}')."
+            exit 1
+          fi
+          # The action used to guarantee the builder id; now this step does, so prove it before the
+          # digest is signed. A missing or wrong builder id passes here unnoticed and then fails
+          # every appliance's pre-deploy verification instead — an outage found during a deploy.
+          # Matched as a literal anywhere in the recorded provenance, so a change in BuildKit's
+          # metadata layout cannot turn the check green or red for the wrong reason.
+          if ! grep -qF -- "$BUILDER_ID" "$METADATA_FILE"; then
+            echo "::error::The build provenance does not carry builder-id '${BUILDER_ID}'; the appliances would refuse this image."
+            exit 1
+          fi
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
 
       # Vulnerability scanning is handled out-of-band by the 390-scan-images
       # workflow, not here: Docker Scout's backend features require a
@@ -377,22 +426,51 @@ jobs:
             npm audit --audit-level=critical --omit=dev
           }
 
+      # CORE #262, as in the CLI/API job: the builds run as shell commands so that
+      # scripts/ci/retry_image_build.sh can re-run one that failed on a transient mirror or
+      # registry error. See that job for the full rationale and for why the apt-level retry the
+      # issue originally asked for is not an option.
+      - name: Expose the Actions cache runtime to the builds
+        uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5  # v4.1.0
+
       - name: Build and push Web image by digest
         id: build_web
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
-        with:
-          context: apps/cna-web
-          file: apps/cna-web/Dockerfile
-          target: runner
-          build-args: |
-            CNA_BUILD_SHA=${{ github.sha }}
-            PUBLISH_CACHE_BUST=${{ github.run_id }}-${{ github.run_attempt }}
-          outputs: type=image,name=docker.io/${{ env.DOCKERHUB_NAMESPACE }}/cna,push-by-digest=true,name-canonical=true,push=true
-          labels: ${{ steps.meta_web.outputs.labels }}
-          provenance: version=v0.2
-          sbom: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+        env:
+          LABELS: ${{ steps.meta_web.outputs.labels }}
+          METADATA_FILE: ${{ runner.temp }}/build-metadata-web.json
+          BUILDER_ID: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          LABEL_ARGS=()
+          while IFS= read -r label; do
+            [ -n "$label" ] && LABEL_ARGS+=(--label "$label")
+          done <<< "$LABELS"
+
+          scripts/ci/retry_image_build.sh "Web image" \
+            docker buildx build \
+              --file apps/cna-web/Dockerfile \
+              --target runner \
+              --build-arg "CNA_BUILD_SHA=${{ github.sha }}" \
+              --build-arg "PUBLISH_CACHE_BUST=${{ github.run_id }}-${{ github.run_attempt }}" \
+              "${LABEL_ARGS[@]}" \
+              --output "type=image,name=docker.io/${DOCKERHUB_NAMESPACE}/cna,push-by-digest=true,name-canonical=true,push=true" \
+              --provenance "version=v0.2,builder-id=${BUILDER_ID}" \
+              --sbom true \
+              --cache-from type=gha \
+              --cache-to "type=gha,mode=max,ignore-error=true" \
+              --metadata-file "$METADATA_FILE" \
+              apps/cna-web
+
+          DIGEST=$(jq -r '."containerimage.digest" // empty' "$METADATA_FILE")
+          if ! [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::The Web build produced no usable digest (got '${DIGEST}')."
+            exit 1
+          fi
+          if ! grep -qF -- "$BUILDER_ID" "$METADATA_FILE"; then
+            echo "::error::The Web build provenance does not carry builder-id '${BUILDER_ID}'; the appliances would refuse this image."
+            exit 1
+          fi
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
 
       # Vulnerability scanning for the web image is handled by 390-scan-images
       # (see the CLI/API note above): Scout's backend needs a
@@ -400,19 +478,43 @@ jobs:
 
       - name: Build and push Migrator image by digest
         id: build_migrator
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
-        with:
-          context: apps/cna-web
-          file: apps/cna-web/Dockerfile
-          target: migrator
-          build-args: |
-            CNA_BUILD_SHA=${{ github.sha }}
-            PUBLISH_CACHE_BUST=${{ github.run_id }}-${{ github.run_attempt }}
-          outputs: type=image,name=docker.io/${{ env.DOCKERHUB_NAMESPACE }}/cna,push-by-digest=true,name-canonical=true,push=true
-          labels: ${{ steps.meta_migrator.outputs.labels }}
-          provenance: version=v0.2
-          sbom: true
-          cache-from: type=gha
+        env:
+          LABELS: ${{ steps.meta_migrator.outputs.labels }}
+          METADATA_FILE: ${{ runner.temp }}/build-metadata-migrator.json
+          BUILDER_ID: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          LABEL_ARGS=()
+          while IFS= read -r label; do
+            [ -n "$label" ] && LABEL_ARGS+=(--label "$label")
+          done <<< "$LABELS"
+
+          # No `--cache-to` here, as before: the migrator shares the web image's early stages, so
+          # the web build's export already holds them.
+          scripts/ci/retry_image_build.sh "Migrator image" \
+            docker buildx build \
+              --file apps/cna-web/Dockerfile \
+              --target migrator \
+              --build-arg "CNA_BUILD_SHA=${{ github.sha }}" \
+              --build-arg "PUBLISH_CACHE_BUST=${{ github.run_id }}-${{ github.run_attempt }}" \
+              "${LABEL_ARGS[@]}" \
+              --output "type=image,name=docker.io/${DOCKERHUB_NAMESPACE}/cna,push-by-digest=true,name-canonical=true,push=true" \
+              --provenance "version=v0.2,builder-id=${BUILDER_ID}" \
+              --sbom true \
+              --cache-from type=gha \
+              --metadata-file "$METADATA_FILE" \
+              apps/cna-web
+
+          DIGEST=$(jq -r '."containerimage.digest" // empty' "$METADATA_FILE")
+          if ! [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::The Migrator build produced no usable digest (got '${DIGEST}')."
+            exit 1
+          fi
+          if ! grep -qF -- "$BUILDER_ID" "$METADATA_FILE"; then
+            echo "::error::The Migrator build provenance does not carry builder-id '${BUILDER_ID}'; the appliances would refuse this image."
+            exit 1
+          fi
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
 
       # Migrator image CVE scanning is handled by 390-scan-images (see above).
 

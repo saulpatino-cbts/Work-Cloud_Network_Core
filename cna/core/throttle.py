@@ -49,9 +49,12 @@ _HTTP_SERVICE_UNAVAILABLE = 503
 # decorator dead code that looked like resilience.
 #
 # Retried errors are split in two, because every call site is wrapped by the
-# same decorator but not every call site is idempotent
-# (`create_network_insights_path` / `start_network_insights_analysis` in
-# aws_network_depth.py create billable resources):
+# same decorator but not every call site is idempotent. Discovery creates
+# nothing — `tests/unit/test_discovery_is_read_only.py` enforces that — but a
+# read can still be billable and non-repeatable: `logs.start_query` in
+# `aws_network_depth.FlowLogAnalyzer._summarize_cw` bills per GB scanned and
+# keeps only the last query id, so a blind retry leaves a query running
+# unobserved:
 #
 #   REJECTED  — the service refused the request before performing it, so a
 #               retry cannot duplicate work. Only throttling (429 and the
@@ -288,7 +291,7 @@ def with_retry(max_retries: int = MAX_RETRIES, *, idempotent: bool = True):
 
     Usage:
         with_retry()(ec2.describe_vpcs)(**kwargs)
-        with_retry(idempotent=False)(ec2.create_network_insights_path)(**kwargs)
+        with_retry(idempotent=False)(logs.start_query)(**kwargs)
     """
     if max_retries < 0:
         raise ValueError(f"max_retries must be >= 0, got {max_retries}")

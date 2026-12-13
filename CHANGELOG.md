@@ -9,6 +9,101 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- **The AWS Reachability Analyzer collector is gone; discovery is read-only again, and
+  now provably so (#192, CORE ARCH-02).** `ReachabilityAnalyzer` in
+  `cna/modules/network/discovery/aws_network_depth.py` (BUILD-01 "C6") created a
+  `network-insights-path` and an analysis in the customer's own account, tagged both,
+  and deleted them again — the only code in the product that wrote to the account it
+  was assessing, with a `finally` teardown whose failure was merely logged, so a lost
+  delete left a billable resource behind. It had no caller: the only constructions in
+  the tree were in its own tests, and `AWSDiscovery._collect_surpass_depth` deliberately
+  skipped it. Removed with its five EC2 write actions, the `AWSReachabilityPath` schema
+  record and the `AWSRegionTopology.reachability_paths` field it filled, the beehive
+  graph branch that turned those records into `kind="reachable"` edges labelled
+  "Live-verified", and its tests. Nothing produced that record, so no edge could ever
+  carry the claim; checkpoints written earlier still deserialise, because pydantic
+  ignores the dropped field. `cna/core/throttle.py`'s billable-call-site note and
+  `test_billable_aws_call_sites_declare_themselves_non_idempotent` now cover
+  `logs:StartQuery` alone.
+
+### Changed
+
+- **Both module permission lists are rebuilt from the calls the code actually makes
+  (#192).** `cna/modules/network/module.yaml` and `cna/modules/security/module.yaml`
+  were stale in both directions. The network list named `ec2:DescribeVpnConnections`,
+  `ec2:DescribeCustomerGateways`, `networkmanager:GetNetworkTopology`,
+  `cloudwatch:GetMetricData` and `directconnect:DescribeVirtualInterfaces`, none of
+  which the code calls, while omitting `sts:AssumeRole`, `sts:GetCallerIdentity`,
+  `organizations:ListAccounts`, `ec2:DescribeRegions`, `ec2:DescribeInternetGateways`,
+  `network-firewall:ListFirewalls`, `network-firewall:DescribeLoggingConfiguration` and
+  `wafv2:ListResourcesForWebACL`, which it does. The security list named nine actions —
+  security groups, NACLs, Network Firewall, WAF, Shield — that belong to the *network*
+  module's collectors, and omitted `guardduty:ListDetectors` and
+  `config:DescribeComplianceByConfigRule`, which `aws_security.py` calls. The lists are
+  now generated from the resolved boto3 call sites under each module and from botocore's
+  own service models, so the IAM spelling is authoritative rather than guessed
+  (`wafv2:ListWebACLs`, not `ListWebAcls`). The Azure list is pinned to
+  `cna/modules/network/discovery/azure_permissions.py`, which already resolves Azure's
+  RBAC facts at runtime: the built-in Reader role (`*/read`) plus the three optional
+  gateway BGP POST actions. The security module declares no Azure permissions, because
+  it has no Azure collector.
+
+### Added
+
+- **A guard that would have caught ARCH-02, and fails if discovery ever gains a mutating
+  call again (#192).** `tests/unit/test_discovery_is_read_only.py` walks every `.py`
+  under `cna/modules/` and *discovers* the call sites rather than listing them — a listed
+  inventory is exactly what went stale here.
+
+  Its primary check needs no knowledge of which variable holds which client: it builds,
+  from botocore, every operation of every AWS service this repository uses whose name
+  does **not** begin with a read verb, and fails on any attribute of that name, so a
+  write cannot hide behind a receiver the resolver fails to type. The read allow-list is
+  deliberate: a denylist of mutating verbs cannot be complete, and the gaps are not
+  obscure — `securityhub:BatchUpdateFindings`, `guardduty:ArchiveFindings` and
+  `organizations:CloseAccount` each start with a verb nobody thinks to add. 1019
+  operation names are currently forbidden, with no false positive in the tree. The check
+  sees through `get_paginator("...")`, `with_retry()(client.op)` and a literal
+  `getattr(client, "create_vpc")`.
+
+  A second check resolves each receiver back to its `.client("<service>")` string —
+  through helper parameters, constructor arguments stored on `self`, and inline
+  `session.client(...)` — and fails if a manifest drifts from the code in either
+  direction. A third refuses to let that one be satisfied by making the code *less*
+  analyzable: any attribute that is a known operation name but whose receiver could not
+  be traced fails, naming the file and line, so an untraceable client cannot quietly
+  shrink the derived list. A fourth vets the IAM prefix of every service in use, because
+  the prefix is usually but not always the `boto3.client()` string (`elbv2` is
+  `elasticloadbalancing`), and a wrong guess would put a non-existent action into a
+  customer's role.
+
+  For Azure, any `begin_*` call that is not one of the three gateway BGP lookups fails.
+  That rule needs no receiver typing either, and it is aimed squarely at Azure's
+  equivalent of the collector just removed: Network Watcher's `begin_check_connectivity`
+  sends live probes and `begin_get_troubleshooting` writes results to a storage account,
+  despite the `get`. The allow-list comes from `azure_permissions.py` rather than being
+  restated, and a test asserts it is exactly the set of `begin_*` methods the code calls.
+
+  Nine negative self-tests prove the guards can fail: fed the removed collector's write
+  path, the guard names `ec2:CreateNetworkInsightsPath` and
+  `ec2:DeleteNetworkInsightsPath`; fed ordinary Python (`list.append`, `dict.update`,
+  `set.add`), it stays silent; the manifest comparison is exercised against a doctored
+  set rather than asserted to differ. Checked end to end as well: with the collector
+  restored from the parent commit, the guard names all four write call sites by file and
+  line and the manifest check names the five undeclared actions.
+
+  **What it does not prove**, stated in the module docstring so a green tick is not read
+  as more than it is: nothing runs against a live AWS account or Azure tenant, so it says
+  what the code calls, not what a role grants; it covers `cna/modules/` only, so
+  `cna/delivery_portal` (CNA's own S3 bucket) and `cna/ai_engine` (Bedrock in CNA's own
+  account) are out of scope and a collector placed outside the module layer escapes; it
+  reads names, so a method fetched through a variable or called through
+  `client.meta.client._make_api_call(...)` is invisible; boto3's resource API is not
+  modelled, because its mutators are single words that collide with ordinary Python; and
+  a service the repository never names cannot contribute its operations.
+
 ### Security
 
 - **CI secret scanning now reads git history and the two key shapes this platform actually handles (#230).** `pre-commit run detect-secrets --all-files` scans the **working tree only**, so a credential committed and deleted again was caught by nothing; the gitleaks job that nominally covered that gap was removed in #161 for reporting "0 commits scanned", "no leaks found" and exit 0 over a repository it had never read. `scripts/ci/scan_git_history_secrets.py` replaces it with no container, no bind mount and no uid: it materialises every file version reachable from `HEAD` and runs `detect_secrets.scan_file` over it, so history gets exactly the semantics the working-tree gate has. It cannot report a clean result it has not earned — it compares what it read against `git rev-list`, and it plants a fabricated key in its own temp tree and fails if it cannot find it, which is the one thing the gitleaks job got wrong. It takes its plugin set from `.secrets.baseline` and its path scope from the `.pre-commit-config.yaml` `exclude:` regex, so the two gates cannot drift apart. The new `detect-secrets-history` job in `300-test-codebase` runs it with `fetch-depth: 0` and gates; nothing about it is `continue-on-error`.
@@ -18,6 +113,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The history scan's 76 findings are recorded in `.secrets.history-baseline.json`, which holds a SHA-1 hash and a blob id per row and never a value. Every row was traced to its blob and read before it was accepted, and the file carries that classification in an `audit` block so the next reader does not repeat the work: expression and shell *references* (`${NEXTAUTH_SECRET}`, `secrets: inherit`), Key Vault secret *names*, example-file placeholders, synthetic test fixtures, pinned Action commit SHAs mistaken for entropy, and plain false positives. **No live credential is allowlisted.**
 
   An adversarial review of the first cut found three things worth recording. The `should_exclude_line` filter for the npm integrity rows has no filename scoping in detect-secrets, so it is anchored to a complete lockfile row rather than left as a substring that would have dropped any source line containing it. The allowlist is excluded **twice** — in the hook's `exclude:` and in `.secrets.baseline`'s own `should_exclude_file` — because the hook's `exclude:` only filters the file list pre-commit builds, and a bare `detect-secrets scan --baseline .secrets.baseline` reported 158 findings against it. And the scanner's coverage assertion now checks what its own docstring promised: a count short of the file versions it selected fails, not only a count of zero. The canary plants one line per armed plugin class rather than one in total, so `Base64HighEntropyString` failing to arm can no longer hide behind the Anthropic plugin loading.
+- **A CLIENT now sees the engagement and its published deliverables only (#196).**
+  Decision 2 on #196 was ratified but never implemented. `engagement:readInternal` exists
+  to separate work in progress from published output and CLIENT does not hold it, but the
+  engagement overview and the dashboard list are gated at `engagement:read` — which CLIENT
+  does hold — and neither filtered its content. Verified against `origin/main` @ `4cb78dba`
+  by reading the server-component data flow: a CLIENT saw per-severity finding counts and
+  bars for CRITICAL/HIGH/MEDIUM/LOW/INFORMATIONAL, the `N from discovery` / `N from AI
+  analysis` split, a "Total findings" stat card, the document count, the last discovery
+  date, every unpublished deliverable title wearing a **"Draft" pill**, and a findings and
+  documents count on every dashboard card. The issue also reported staff email addresses on
+  the page; that one is **wrong** — `members` was fetched and never rendered. New
+  `apps/cna-web/lib/engagement-overview-view.ts` is a pure module (no Prisma, no React, no
+  session) that decides what a role may see. Withheld data is **absent from the view model,
+  not flagged**: `findings` is `null`, deliverables are filtered to `publishedAt !== null`,
+  stat cards and quick links are filtered out. The pages render only from the view model, so
+  a withheld value cannot reach a serialised client prop — the property a render test cannot
+  establish, which is why `lib/engagement-overview-view.test.ts` drives the builders directly
+  across all four roles plus a null role. Each card, link and sidebar item **declares the
+  `Capability` the page behind it is gated on** and the module resolves it through `roleCan`,
+  so a link cannot drift away from its page's gate; the sidebar's nav capability is typed as
+  an `Extract<>` of exactly the two capabilities in use, making a third a compile error.
+  Unreachable sidebar items and quick links are hidden rather than answering 404, and the
+  Delete and New-engagement controls are no longer offered to roles that are refused on
+  click. **No server-side check was relaxed**: every page keeps its `requireEngagement`
+  gate, `deleteEngagement` and `createEngagement` keep theirs, and `/engagements/new`
+  *gained* a page-level gate on top of the action's. The overview's
+  `members: { include: { user: true } }` is gone: nothing read it, but it selected every
+  `User` column including `passwordHash` (the break-glass local admin PBKDF2 hash) and
+  `isLocalAdmin`, loading credential material into server memory on every request to a page
+  a CLIENT may open. Findings, documents and discovery rows are no longer read at all for a
+  viewer without `engagement:readInternal`, and unpublished deliverables are excluded in SQL
+  for them. A second suite, `lib/engagement-overview-query.guard.test.ts`, drives the real
+  overview page with Prisma and the gate mocked and asserts on the *query arguments*, because
+  the builder tests cannot see the SQL layer and the two can drift apart silently: it pins
+  that a CLIENT causes exactly one engagement query, that its `deliverables.where` is
+  `{ publishedAt: { not: null } }`, that findings, documents and the discovery job are not
+  queried at all, and — bluntly, for every role — that no Prisma argument the page builds
+  mentions `user`, `members` or anything `password`-shaped, so the removed `include` cannot
+  come back unnoticed. The dashboard query is an explicit `select` rather than an `include`
+  for the same reason. **No contract item changes and no appliance action is required.**
 
 - **The command-line credential guard now covers this repository's own tooling, and the
   signature-pruning pipeline is pinned fail-closed (#225).** Core #225 asked whether the

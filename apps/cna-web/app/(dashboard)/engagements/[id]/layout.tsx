@@ -1,5 +1,6 @@
 import { prisma } from "@/lib/prisma";
 import { requireEngagement } from "@/lib/engagement-authz";
+import { roleCan } from "@/lib/authz";
 import { notFound } from "next/navigation";
 import Link from "next/link";
 import { StatusBadge } from "@/components/ui/status-badge";
@@ -14,7 +15,14 @@ interface LayoutProps {
 export default async function EngagementLayout({ children, params }: LayoutProps) {
   const { id } = await params;
 
-  await requireEngagement(id, "engagement:read");
+  const role = await requireEngagement(id, "engagement:read");
+
+  // CORE #196: presentation only. `deleteEngagement` still makes the real
+  // decision server-side (see app/(dashboard)/dashboard/actions.ts) and that
+  // check is unchanged; this stops the header offering a destructive control
+  // that CLIENT, ANALYST and REVIEWER are all refused on click.
+  const canDelete = roleCan(role, "engagement:delete");
+  const canReadInternal = roleCan(role, "engagement:readInternal");
 
   const engagement = await prisma.engagement.findUnique({
     where: { id },
@@ -47,16 +55,18 @@ export default async function EngagementLayout({ children, params }: LayoutProps
             {engagement.clientOrg}
           </p>
         </div>
-        <DeleteEngagementButton
-          engagementId={id}
-          engagementName={engagement.name}
-          variant="header"
-        />
+        {canDelete && (
+          <DeleteEngagementButton
+            engagementId={id}
+            engagementName={engagement.name}
+            variant="header"
+          />
+        )}
       </div>
 
       {/* ── Sidebar + content ── */}
       <div className="flex flex-1 items-start gap-4">
-        <EngagementSidebar engagementId={id} />
+        <EngagementSidebar engagementId={id} canReadInternal={canReadInternal} />
         <main className="min-w-0 flex-1">{children}</main>
       </div>
     </div>

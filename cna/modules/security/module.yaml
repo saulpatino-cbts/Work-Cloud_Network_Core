@@ -7,24 +7,27 @@ description: >
   NSGs, Azure and AWS Firewall, WAF, DDoS protection, and threat detection.
 depends_on: [network]
 required_permissions:
+  # Every action the code can call, derived from the call sites, not maintained
+  # by hand. This is a union, not a least-privilege grant: it includes the
+  # opt-in depth collectors, which the appliances put behind their own switches
+  # (see New-CnaAwsAssessmentRole.ps1 for the base/optional split a customer
+  # role actually uses).
+  # `tests/unit/test_discovery_is_read_only.py` rebuilds this list from the
+  # boto3 call sites under this module (resolving each receiver back to its
+  # `.client("<service>")` string) and from botocore's own service models,
+  # and fails on drift in either direction. Every action is read-only:
+  # discovery never creates, tags or deletes anything in the assessed
+  # account. Edit the code, then run the test; do not edit this list alone.
   aws:
-    - ec2:DescribeSecurityGroups
-    - ec2:DescribeNetworkAcls
-    - network-firewall:DescribeFirewall
-    - network-firewall:DescribeFirewallPolicy
-    - network-firewall:DescribeRuleGroup
-    - wafv2:GetWebACL
-    - wafv2:ListWebACLs
-    - shield:DescribeProtection
-    - guardduty:GetDetector
+    - config:DescribeComplianceByConfigRule
+    - guardduty:GetFindings
+    - guardduty:ListDetectors
     - guardduty:ListFindings
-  azure:
-    - Microsoft.Network/networkSecurityGroups/read
-    - Microsoft.Network/networkSecurityGroups/securityRules/read
-    - Microsoft.Network/azureFirewalls/read
-    - Microsoft.Network/firewallPolicies/read
-    - Microsoft.Security/assessments/read
-    - Microsoft.Security/securitySolutions/read
+    - securityhub:GetFindings
+  # The security module has no Azure collector: its only discovery
+  # source is aws_security.py. The Azure network and security posture
+  # reads belong to the network module's azure_discovery.py.
+  azure: []
 ai_recommendations_enabled: true
 framework_mappings:
   - name: CIS AWS Foundations Benchmark

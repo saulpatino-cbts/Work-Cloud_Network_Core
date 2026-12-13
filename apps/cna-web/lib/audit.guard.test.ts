@@ -47,6 +47,17 @@ const TEST_FILE = /\.(test|spec)\.[tj]sx?$/;
 const AUDIT_MODULE = join("lib", "audit.ts");
 
 /**
+ * Every call form that puts a row in the table.
+ *
+ * Board CORE #261 added two: `recordRefusedAttempt`, for an attempt the
+ * authorization check turned down, and `recordRefusedGate`, the engagement-gate
+ * wrapper around it. Both are scanned exactly as `recordAuditEvent` is — a
+ * refusal row is written on behalf of a caller who just failed the check, so it
+ * is the LAST call form that should be exempt from the secret scan.
+ */
+const AUDIT_CALLS = ["recordAuditEvent(", "recordRefusedAttempt(", "recordRefusedGate("] as const;
+
+/**
  * Identifiers that hold a plaintext secret somewhere in `apps/cna-web`. If one
  * of these appears in the argument text of a `recordAuditEvent(` call, the
  * call is copying a secret into a database row.
@@ -140,13 +151,15 @@ describe("audit trail guard", () => {
     expect(offenders).toEqual([]);
   });
 
-  it("passes no secret-bearing identifier into recordAuditEvent", () => {
+  it("passes no secret-bearing identifier into any audit call", () => {
     const offenders: string[] = [];
     for (const file of FILES) {
-      for (const args of argumentsOf(stripLiterals(file.source), "recordAuditEvent(")) {
-        for (const identifier of SECRET_IDENTIFIERS) {
-          if (new RegExp(`\\b${identifier}\\b`).test(args)) {
-            offenders.push(`${file.relative}: ${identifier}`);
+      for (const call of AUDIT_CALLS) {
+        for (const args of argumentsOf(stripLiterals(file.source), call)) {
+          for (const identifier of SECRET_IDENTIFIERS) {
+            if (new RegExp(`\\b${identifier}\\b`).test(args)) {
+              offenders.push(`${file.relative}: ${call}${identifier}`);
+            }
           }
         }
       }
@@ -159,9 +172,11 @@ describe("audit trail guard", () => {
     const used = new Set<string>();
     for (const file of FILES) {
       if (file.key === AUDIT_MODULE) continue;
-      for (const args of argumentsOf(file.source, "recordAuditEvent(")) {
-        const match = /action:\s*"([^"]+)"/.exec(args);
-        if (match) used.add(match[1]);
+      for (const call of AUDIT_CALLS) {
+        for (const args of argumentsOf(file.source, call)) {
+          const match = /action:\s*"([^"]+)"/.exec(args);
+          if (match) used.add(match[1]);
+        }
       }
     }
     expect([...used].sort()).toEqual([...AUDIT_ACTIONS].sort());

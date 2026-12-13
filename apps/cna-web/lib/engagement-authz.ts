@@ -1,6 +1,7 @@
 import type { UserRole } from "@prisma/client";
 import { notFound } from "next/navigation";
 
+import { type AuditAction, recordRefusedAttempt } from "@/lib/audit";
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { type Capability, effectiveEngagementRole, roleCan, rolesWith } from "@/lib/authz";
@@ -15,7 +16,12 @@ export type EngagementAuthz =
   // trail without a second session lookup. It is captured into the row at
   // write time because the `User` row may later be gone.
   | { ok: true; userId: string; email: string | null; role: UserRole }
-  | { ok: false; reason: "unauthenticated" | "forbidden" };
+  // Board CORE #261: the actor rides along on a REFUSAL too, so the call site
+  // can record who was turned away without a second session lookup. Only the
+  // `forbidden` arm carries it: `unauthenticated` has no actor by definition,
+  // and splitting the arms is what stops a call site writing an actor-less row.
+  | { ok: false; reason: "forbidden"; userId: string; email: string | null; role: UserRole | null }
+  | { ok: false; reason: "unauthenticated" };
 
 /** The signed-in user, or null. The platform role, not an engagement role. */
 export type SessionUser = { id: string; email: string | null; platformRole: UserRole | null };
@@ -60,10 +66,11 @@ export async function authorizeEngagement(
   const member = await prisma.engagementMember.findUnique({
     where: { engagementId_userId: { engagementId, userId: caller.id } },
   });
-  if (!member) return { ok: false, reason: "forbidden" };
+  const denied = { ok: false, reason: "forbidden", userId: caller.id, email: caller.email } as const;
+  if (!member) return { ...denied, role: caller.platformRole };
 
   const role = effectiveEngagementRole(caller.platformRole, member.role);
-  if (!roleCan(role, capability)) return { ok: false, reason: "forbidden" };
+  if (!roleCan(role, capability)) return { ...denied, role: role ?? caller.platformRole };
 
   // `roleCan` already refused a null role, so this narrowing is total.
   return { ok: true, userId: caller.id, email: caller.email, role: role as UserRole };
@@ -91,7 +98,12 @@ export async function authorizeAnyEngagement(capability: Capability): Promise<En
     where: { userId: caller.id, role: { in: [...rolesWith(capability)] } },
     select: { role: true },
   });
-  if (!member) return { ok: false, reason: "forbidden" };
+  if (!member) {
+    return {
+      ok: false, reason: "forbidden",
+      userId: caller.id, email: caller.email, role: caller.platformRole,
+    };
+  }
 
   return { ok: true, userId: caller.id, email: caller.email, role: member.role };
 }
@@ -116,10 +128,51 @@ export async function requireEngagement(
   return gate.role;
 }
 
+/** What a refused attempt names, beyond the actor the gate already knows. */
+export interface RefusedGateTarget {
+  /** The action the caller reached for. */
+  readonly action: AuditAction;
+  /** The engagement the attempt was scoped to. */
+  readonly engagementId?: string | null;
+  /** A coarse target kind, e.g. `"CloudCredential"`. */
+  readonly targetType?: string | null;
+  /** The target id — a row id or a constant, never a submitted value. */
+  readonly targetId?: string | null;
+}
+
+/**
+ * Record a refusal that `authorizeEngagement` or `authorizeAnyEngagement`
+ * produced, for an action the audit trail instruments.
+ *
+ * Board CORE #261. Call it immediately after `if (!gate.ok)`, BEFORE the
+ * action returns its denial — the row is the point of the exercise, and an
+ * action that returns first never writes one. It cannot reject, so the
+ * refusal the caller returns is unaffected by what the trail does.
+ *
+ * An `unauthenticated` gate writes nothing: there is no actor. See the note on
+ * `recordRefusedAttempt` in `lib/audit.ts`.
+ */
+export async function recordRefusedGate(
+  gate: Extract<EngagementAuthz, { ok: false }>,
+  target: RefusedGateTarget,
+): Promise<void> {
+  if (gate.reason !== "forbidden") return;
+  await recordRefusedAttempt({
+    action: target.action,
+    actorId: gate.userId,
+    actorEmail: gate.email,
+    actorRole: gate.role,
+    engagementId: target.engagementId ?? null,
+    targetType: target.targetType ?? null,
+    targetId: target.targetId ?? null,
+    reason: "forbidden",
+  });
+}
+
 /**
  * The message an action returns for a refusal, matching the strings these
  * actions have always used so the UI copy does not change.
  */
-export function denialMessage(result: { reason: "unauthenticated" | "forbidden" }): string {
+export function denialMessage(result: { readonly reason: "unauthenticated" | "forbidden" }): string {
   return result.reason === "unauthenticated" ? "Not authenticated." : "Access denied.";
 }

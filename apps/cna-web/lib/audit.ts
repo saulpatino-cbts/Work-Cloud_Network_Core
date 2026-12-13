@@ -61,6 +61,7 @@
  */
 
 import { prisma } from "@/lib/prisma";
+import { checkRateLimit } from "@/lib/rate-limit";
 
 /**
  * Every action the trail knows how to record.
@@ -214,6 +215,129 @@ export function sanitizeAuditMetadata(
     out[key] = SECRET_KEY_PATTERN.test(key) ? DROPPED_PLACEHOLDER : boundValue(value);
   }
   return out;
+}
+
+/**
+ * Why a refusal gets its own entry point (board CORE #261, part 2).
+ *
+ * `engagement.delete` has always recorded a refused teardown: the gate returns
+ * and the audit write happens BEFORE the action gives up. The admin AI-engine
+ * actions and the credential and portal actions did not — their authorization
+ * check threw, or returned, ahead of every audit call, so a non-admin's
+ * refused AI-engine switch or BYO-key change left no row at all. A refused
+ * privilege escalation is the single most valuable row this table can hold,
+ * and it was the one row that was never written.
+ *
+ * `recordRefusedAttempt` is the one shape a refusal row takes. It exists as a
+ * separate function rather than a convention because of what a refusal row is:
+ * written on behalf of a caller who, by definition, failed the authorization
+ * check. Three properties follow, and each is enforced here rather than left
+ * to nine call sites to remember.
+ *
+ *   1. NO ATTACKER-CONTROLLED FREE TEXT, AND NO ATTEMPTED VALUE.
+ *      {@link RefusedAttemptInput} has no `targetLabel` and no `metadata`.
+ *      There is no channel through which a caller-supplied string reaches the
+ *      row except `engagementId`, which is a bounded, control-stripped
+ *      identifier column and is the only thing naming what was attempted —
+ *      `engagement.delete` has recorded it on refusal since DATA-009. The
+ *      value the actor was trying to SET is never recorded: on the BYO-key
+ *      path that value may be a live Anthropic or OpenAI API key, and
+ *      `targetId` there is a constant this module's callers choose, never the
+ *      submitted provider string.
+ *   2. BOUNDED, NOT UNBOUNDED. See {@link REFUSAL_AUDIT_ROWS_PER_WINDOW}.
+ *   3. STILL REFUSES WHEN THE WRITE FAILS. Like `recordAuditEvent`, this never
+ *      rejects. The caller's `throw` or `return` runs either way.
+ *
+ * An UNAUTHENTICATED caller gets no row. There is no actor to attribute one
+ * to — the row would carry a timestamp and nothing else — and no bounded key
+ * to throttle on, which would make the table a free write primitive for anyone
+ * who can reach the port. This matches `deleteEngagement`, which has always
+ * redirected a signed-out caller to the sign-in page before any audit call.
+ * The valuable row is the authenticated one: a known user reaching for an
+ * authority they do not hold.
+ */
+
+/**
+ * Most refusal rows one actor may write for one action inside
+ * {@link REFUSAL_AUDIT_WINDOW_MS}. Explicit, not implicit: these endpoints can
+ * be hit in a loop, and one row per refused request would let any signed-in
+ * CLIENT grow the table at request rate. Beyond the bound the refusal still
+ * refuses and the row is simply dropped — the first few carry the signal, and
+ * a flood is a rate-limit observation, not an audit one.
+ */
+export const REFUSAL_AUDIT_ROWS_PER_WINDOW = 5;
+
+/** The window {@link REFUSAL_AUDIT_ROWS_PER_WINDOW} is counted over. */
+export const REFUSAL_AUDIT_WINDOW_MS = 60_000;
+
+/** Prefix for the rate-limit namespace, so refusal budgets never share a map with an action's own. */
+const REFUSAL_RATE_LIMIT_PREFIX = "audit.refusal:";
+
+/** Why the attempt was refused. A closed set: never a message, never a reason the caller chose. */
+export const AUDIT_REFUSAL_REASONS = ["forbidden"] as const;
+
+export type AuditRefusalReason = (typeof AUDIT_REFUSAL_REASONS)[number];
+
+/** A refused attempt. Deliberately narrower than {@link AuditEventInput}. */
+export interface RefusedAttemptInput {
+  /** The action the caller reached for. */
+  readonly action: AuditAction;
+  /** The acting `User.id`. Absent means unauthenticated: no row is written. */
+  readonly actorId: string | null | undefined;
+  /** The acting user's email, captured now so the row survives the user row. */
+  readonly actorEmail?: string | null;
+  /** The role the caller actually held — the one that was not enough. */
+  readonly actorRole?: string | null;
+  /** The engagement the attempt was scoped to, when it was scoped to one. */
+  readonly engagementId?: string | null;
+  /** A coarse kind, e.g. `"Engagement"`, `"CloudCredential"`, `"AppSetting"`. */
+  readonly targetType?: string | null;
+  /** The target id. Callers pass a constant or a row id, never a submitted value. */
+  readonly targetId?: string | null;
+  /** Why it was refused. */
+  readonly reason: AuditRefusalReason;
+}
+
+/**
+ * Append one `outcome: "failure"` row for an attempt the authorization check
+ * turned down. Call it BEFORE the throw or the return, never after.
+ *
+ * Resolves `true` when a row was written, `false` when it was not — because
+ * the caller was unauthenticated, because the actor is over the bound, or
+ * because the write failed. Never rejects.
+ */
+export async function recordRefusedAttempt(attempt: RefusedAttemptInput): Promise<boolean> {
+  // No actor, no row. See the note above this function.
+  if (!attempt.actorId) return false;
+
+  // `checkRateLimit` cannot reject today, but it is another module's promise
+  // and this one's whole contract is that it never turns a refusal into a
+  // throw. Treat a failure to decide as "do not write".
+  let allowed: boolean;
+  try {
+    allowed = await checkRateLimit(
+      attempt.actorId,
+      `${REFUSAL_RATE_LIMIT_PREFIX}${attempt.action}`,
+      REFUSAL_AUDIT_ROWS_PER_WINDOW,
+      REFUSAL_AUDIT_WINDOW_MS,
+    );
+  } catch {
+    return false;
+  }
+  if (!allowed) return false;
+
+  return recordAuditEvent({
+    action: attempt.action,
+    outcome: "failure",
+    actorId: attempt.actorId,
+    actorEmail: attempt.actorEmail ?? null,
+    actorRole: attempt.actorRole ?? null,
+    engagementId: attempt.engagementId ?? null,
+    targetType: attempt.targetType ?? null,
+    targetId: attempt.targetId ?? null,
+    // The only metadata, and it comes from the closed union above.
+    metadata: { reason: attempt.reason },
+  });
 }
 
 /**

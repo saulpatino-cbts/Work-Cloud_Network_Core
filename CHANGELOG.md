@@ -379,6 +379,66 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Dependabot alert list is now empty across every ecosystem (CORE T-204).
 
 ### Fixed
+- **`370` no longer prunes cosign signatures from a Docker Hub listing that is short but
+  internally consistent (#233).** The orphan pass took two tag listings and intersected
+  them, on the theory that a transient failure would differ between the two. Truncation
+  is not that kind of failure: both snapshots hit the same endpoint with the same query,
+  so a page set that ends early (`"next": null` before the results run out, or rows
+  dropped under load) ends early in both, every tag in it is well-formed, the
+  empty-listing and undigested-tag guards stay silent, and `comm -12` agrees on the wrong
+  answer. Every tag that fell off the listing then looked deleted and its signature and
+  attestation were pruned while the image was still live and deployed — unrecoverable
+  without re-running the signing workflow under the same OIDC identity, and it breaks
+  both the appliances' pre-deploy verification and this repository's own
+  `390-scan-images`, which re-verifies every digest in
+  `.deployment-catalog/latest-build.json` (CLAUDE.md contract items 2 and 5). Two
+  independent completeness proofs now stand in front of the pass, both fail-closed.
+  First, `fetch_all_tags()` corroborates the walk against the listing's own `count` —
+  the field Docker Hub's `page` schema documents as the "total number of results
+  available across all pages", already present in the response the step parses — and
+  refuses when fewer tags were walked than the listing reports, or when no numeric
+  `count` was served at all. Walking *more* than `count` stays allowed: a publish
+  landing mid-walk is the benign direction. This is weaker corroboration than it looks,
+  and the code says so: `count` comes from the same backend as the page data, so
+  truncation originating below the pagination layer could shorten both. Second, and the
+  real safety property, `orphan_candidates()` requires every digest in
+  `.deployment-catalog/latest-build.json`'s `digests{}` to appear in the live set the
+  listing resolved, *before* the catalog is allowed to add to that set. The tags carrying
+  those digests are in `PROTECTED_DEPLOYED` and `PROTECTED_RAW`, so this step never
+  removes one; a listing that does not carry them is incomplete by definition, and
+  nothing else it says about what is orphaned can be believed either. That check uses a
+  source of truth this repository owns rather than asking the registry to audit itself.
+  The issue's suggested fix was not adopted: it proposed a `tag_count` field on
+  `GET /v2/repositories/{namespace}/{repository}/`, which is not a documented field of
+  that response (the documented counts are `star_count`, `pull_count` and
+  `collaborator_count`) on an endpoint Docker has superseded with the namespace-scoped
+  form. A fail-closed security control does not rest on an undocumented field of a
+  legacy path, and a guard test now fails if `tag_count` appears in the step.
+  Neither check is a completeness *proof*, and the code now says where each one ends
+  rather than overselling it: `count` comes from the same backend as the page data, and
+  the catalog names only the four images of the newest build, which a newest-first
+  listing always carries at the head — so a page set truncated at the *tail* passes both.
+  A third guard bounds what that can cost instead of pretending to detect it: the new
+  `MAX_ORPHAN_DELETIONS` ceiling (200) refuses the pass outright when the intersection
+  of the two candidate sets is implausibly large, because hundreds of signatures going
+  orphaned at once means the listing changed, not the repository. Four further holes
+  found in adversarial review are closed with it: a `count` served as `40.0` or `4e1`
+  passed jq's `type == "number"` and then made `[ -lt ]` return 2, which an `if`
+  condition does not propagate under `set -e`, so the walk fell through and printed its
+  own "corroborated" line — the shape is now checked, not just the JSON type; `walked`
+  counted accumulated rows, so one duplicated row could pay for one skipped tag and
+  leave `walked == count` with a real hole, and it now counts distinct names; a missing
+  manifest or an empty `digests{}` silently skipped the cross-check with a green build,
+  and both now refuse; and `fetch_all_tags` joined `FAIL_CLOSED_FUNCTIONS` so its two new
+  `exit 1` aborts cannot be eaten by a future piped call site.
+  `tests/unit/test_registry_cleanup_orphans.py` grows twenty cases, nine structural and
+  eleven behavioural, all twenty failing against the previous workflow; the fake `curl`
+  now serves the real `paginated_tags` shape and can serve a snapshot as several pages,
+  without which the "`count` is read from the first page and never re-read" property —
+  the one a regression would quietly undo — had no test at all.
+  PR #232 (#225) pinned the fail-closed pipeline — every new refusal inside
+  `orphan_candidates()` is another `return 1` on the same path, so that guard covers
+  them unchanged.
 - **`diagnosticSettings` is read through generic ARM, so `azure-mgmt-monitor` tracks the current major again (#229).** The bound sat at `>=6.0.2,<7` in both the `api` and `enrichment` extras because 7.0.0 "only targets the latest Api-Version available on Azure and removes APIs of other Api-Version" (CHANGELOG 7.0.0), which deleted the `diagnostic_settings` operation group that `_has_la_diagnostic` needs. "Wait for 8.x GA" was never an exit: `Microsoft.Insights/diagnosticSettings` has no stable ARM api-version at all, only `2021-05-01-preview`, so that package policy keeps dropping it — 8.0.0b3 removed the groups and 8.0.0b4 put them back. The call site moved instead: `_has_la_diagnostic` now issues the documented `GET …/providers/Microsoft.Insights/diagnosticSettings` through `ResourceManagementClient.send_request`, the generic ARM surface of a package that is already a core dependency, so the request still carries the configured credential, the sovereign-cloud endpoint and the retry and logging policies. The bound moves to `>=7.0.0,<8` in both extras, which takes a 2023 release, roughly 1 MB and a Python 3.15 `SyntaxWarning` out of the `cna-api` image. "Not checked" stays distinguishable from "absent", as #214 established: there is still no `except ImportError`, `raise_for_status()` stops a 403 parsing as an empty collection, and a client without `send_request` raises rather than returning `False`.
 - **Four declared dependency bounds named a major that does not provide the API the code
   calls, and `ty check cna/` is green and gating as a result (#214).** `pyproject.toml`

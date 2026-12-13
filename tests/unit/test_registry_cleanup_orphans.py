@@ -172,6 +172,126 @@ class TestTheWorkflowDeclaresTheOrphanPass:
         assert "2026-12-12" in block, "the date the convention was verified is not recorded"
 
 
+class TestTheListingMustBeProvedCompleteBeforeItIsBelieved:
+    """CORE #233 — two snapshots cannot detect truncation.
+
+    Both listings hit the same endpoint with the same query, so a page set that
+    ends early ends early in both and the `comm -12` intersection agrees on the
+    wrong answer. Every omitted tag then looks deleted and its cosign signature
+    is pruned while the image is still live — unrecoverable, and it breaks the
+    appliances' pre-deploy verification and this repository's own
+    `390-scan-images` (CLAUDE.md contract items 2 and 5).
+    """
+
+    def test_the_walk_is_corroborated_against_the_listings_own_count(self):
+        fetch = fetch_function()
+        assert ".count" in fetch, (
+            "fetch_all_tags() never reads the listing's `count`, so a page set that "
+            "ends early is indistinguishable from a complete one"
+        )
+        assert "Truncated tag listing" in fetch, (
+            "nothing in fetch_all_tags() refuses a walk shorter than the listing's "
+            "own reported total"
+        )
+        assert re.search(r'-lt\s+"\$reported_count"', fetch), (
+            "the comparison against the reported total is not the fail-closed `walked < count` one"
+        )
+
+    def test_a_listing_without_a_count_is_refused_rather_than_trusted(self):
+        fetch = fetch_function()
+        assert "no usable integer 'count'" in fetch, (
+            "a response carrying no usable `count` must abort; silently skipping the "
+            "corroboration restores the hole"
+        )
+
+    def test_the_count_corroboration_cites_the_documented_schema(self):
+        fetch = fetch_function()
+        assert "schemas/page" in fetch, (
+            "`count` must cite the Docker Hub schema that documents it; `tag_count` on "
+            "the legacy repository endpoint is NOT a documented field and must not be "
+            "used in its place"
+        )
+        assert "tag_count" not in cleanup_step_script(), (
+            "`tag_count` is undocumented on Docker Hub's repository response; a "
+            "fail-closed control must not rest on it"
+        )
+
+    def test_a_count_that_is_not_an_integer_is_rejected_before_the_comparison(self):
+        """CORE #233 review, F2. `[ 3 -lt 40.0 ]` returns 2, and an `if`
+        condition that merely fails does not trip `set -e` — the walk would
+        fall through and print its own "corroborated" line. jq preserves the
+        literal of a number it did not compute on, so `type == "number"` alone
+        admits `40.0` and `4e1`."""
+        fetch = fetch_function()
+        assert "*[!0-9]*" in fetch, (
+            "`count` is checked for JSON type but not for integer SHAPE; a float or "
+            "exponent literal makes the comparison error and the guard fail OPEN"
+        )
+
+    def test_the_walk_counts_distinct_tags_rather_than_rows(self):
+        """CORE #233 review, F3. Offset pagination over a mutating list can
+        re-serve one tag and skip another in the same walk, leaving
+        `walked == count` with a real hole."""
+        fetch = fetch_function()
+        assert re.search(r"\[\.\[\]\.name\]\s*\|\s*unique\s*\|\s*length", fetch), (
+            "`walked` counts accumulated rows, so a duplicate can pay for a skipped tag"
+        )
+
+    def test_a_ceiling_bounds_what_an_undetected_truncation_can_cost(self):
+        """Neither completeness check is a proof, so the damage is bounded too."""
+        document = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+        ceiling = int(document["env"]["MAX_ORPHAN_DELETIONS"])
+        assert ceiling >= 1
+        block = orphan_block()
+        assert "MAX_ORPHAN_DELETIONS" in block
+        cap = block.index("MAX_ORPHAN_DELETIONS ceiling")
+        first_delete = block.index("deleting orphaned referrer")
+        assert cap < first_delete, (
+            "the ceiling is checked after deletions have already started, which bounds nothing"
+        )
+
+    def test_the_absence_of_the_deployment_catalog_is_not_a_skipped_check(self):
+        """CORE #233 review, F4: a control that quietly does not run is worse
+        than one that is absent, because the build stays green."""
+        block = orphan_block()
+        assert "latest-build.json is missing" in block
+        assert "names no digests" in block
+
+    def test_every_published_digest_must_appear_in_the_listing(self):
+        block = orphan_block()
+        assert "does not carry every digest the deployment catalog names" in block, (
+            "the listing is never cross-checked against .deployment-catalog/"
+            "latest-build.json, the one source of truth this repository owns; a "
+            "truncated listing that drops a published digest is undetectable"
+        )
+
+    def test_the_cross_check_runs_before_the_catalog_joins_the_live_set(self):
+        block = orphan_block()
+        refusal = block.index("does not carry every digest the deployment catalog names")
+        append = block.index('>> "$live"')
+        assert refusal < append, (
+            "the catalog digests are added to the live set before they are checked "
+            "against the listing, which papers over the very hole the check proves"
+        )
+
+    def test_the_cross_check_fails_closed_through_the_existing_return(self):
+        # It lives inside orphan_candidates(), whose non-zero return the
+        # pipeline guard below proves is not swallowed by `| sort -u`.
+        block = orphan_block()
+        start = block.index("orphan_candidates() {")
+        end = block.index("\n}\n", start)
+        body = block[start:end]
+        assert "does not carry every digest the deployment catalog names" in body, (
+            "the cross-check sits outside orphan_candidates(), so its failure is not "
+            "covered by the fail-closed pipeline guard"
+        )
+        returns = re.findall(r"^\s*return\s+[1-9]", body, re.MULTILINE)
+        assert len(returns) >= 3, (
+            f"expected at least three fail-closed returns in orphan_candidates(), "
+            f"found {len(returns)}"
+        )
+
+
 # ── Behavioural ──────────────────────────────────────────────────────────────
 HARNESS = """
 set -euo pipefail
@@ -198,22 +318,68 @@ def _tag(name: str, digest: str, age_hours: float) -> dict:
     }
 
 
-def _fake_curl(bin_dir: Path, snapshots: list[list[dict]]) -> None:
+class Pages(list):
+    """A snapshot served as SEVERAL pages; each element is one page's tags.
+
+    `fetch_all_tags()` reads `count` from the FIRST page only and never again,
+    and that is load-bearing: a later page's count is a second reading of the
+    same number, so re-reading it would let a walk that stopped early look
+    corroborated. Nothing could test that while every fixture page carried
+    `"next": null`.
+    """
+
+
+#: As a `counts` entry: serve the page with no `count` field at all.
+OMIT = "omit"
+
+
+def _fake_curl(
+    bin_dir: Path,
+    snapshots: list[list[dict] | Pages],
+    counts: list[object] | None = None,
+) -> None:
     """A `curl` that serves one canned tag page per GET and logs each DELETE.
 
     `last_updated` is handed through as a `date -d` offset so a tag's age is
     relative to the moment the test runs rather than to a frozen timestamp.
+
+    Each page carries Docker Hub's documented `paginated_tags` shape — the
+    shared `page` schema (`count`, `next`, `previous`) plus `results`. `count`
+    defaults to the total number of results the snapshot serves, i.e. a
+    complete listing. `counts[i]` overrides it for snapshot `i`: a LARGER value
+    is the truncated page set this fixture exists to exercise (CORE #233), a
+    non-integer is the fail-open shape of F2, `OMIT` removes the field, and a
+    LIST gives one value per page of a `Pages` snapshot.
     """
     pages = bin_dir / "pages"
     pages.mkdir()
-    for index, snapshot in enumerate(snapshots, start=1):
-        results = [
-            {"name": t["name"], "digest": t["digest"], "last_updated": t["last_updated"]}
-            for t in snapshot
-        ]
-        (pages / f"page_{index}.json").write_text(
-            json.dumps({"next": None, "results": results}), encoding="utf-8", newline="\n"
-        )
+    counts = list(counts or [])
+    served = 0
+    for index, snapshot in enumerate(snapshots):
+        sheets = list(snapshot) if isinstance(snapshot, Pages) else [list(snapshot)]
+        total = sum(len(sheet) for sheet in sheets)
+        spec = counts[index] if index < len(counts) else None
+        per_page = list(spec) if isinstance(spec, list) else [spec] * len(sheets)
+        for sheet_index, sheet in enumerate(sheets):
+            served += 1
+            page: dict = {
+                # The fake serves one page per GET in order, so `next` only has
+                # to be truthy for the walk to continue.
+                "next": None if sheet_index == len(sheets) - 1 else "https://hub.docker.com/next",
+                "previous": None,
+                "results": [
+                    {"name": t["name"], "digest": t["digest"], "last_updated": t["last_updated"]}
+                    for t in sheet
+                ],
+            }
+            count = per_page[sheet_index] if sheet_index < len(per_page) else None
+            if count is None:
+                count = total
+            if count != OMIT:
+                page["count"] = count
+            (pages / f"page_{served}.json").write_text(
+                json.dumps(page), encoding="utf-8", newline="\n"
+            )
     script = bin_dir / "curl"
     script.write_text(
         f"""#!/usr/bin/env bash
@@ -244,12 +410,24 @@ printf '200\\n'
     script.chmod(0o755)
 
 
+#: `catalog=NO_CATALOG` writes no manifest at all; the default writes one the
+#: default listing satisfies, because `orphan_candidates()` now refuses to run
+#: without one (CORE #233 review, F4).
+NO_CATALOG = "no-catalog"
+
+
+def default_catalog() -> dict:
+    return {"digests": {"web": f"docker.io/ns/cna@sha256:{LIVE_HEX}"}}
+
+
 def run_orphan_pass(
     tmp_path: Path,
-    snapshots: list[list[dict]],
+    snapshots: list[list[dict] | Pages],
     *,
-    catalog: dict | None = None,
+    catalog: dict | str | None = None,
     dry_run: bool = False,
+    counts: list[object] | None = None,
+    max_orphan_deletions: int = 200,
 ) -> tuple[subprocess.CompletedProcess, list[str]]:
     assert_bash_available()
     if shutil.which("jq") is None:
@@ -259,7 +437,9 @@ def run_orphan_pass(
 
     workdir = tmp_path / "work"
     workdir.mkdir()
-    if catalog is not None:
+    if catalog is None:
+        catalog = default_catalog()
+    if catalog != NO_CATALOG:
         catalog_dir = workdir / ".deployment-catalog"
         catalog_dir.mkdir()
         (catalog_dir / "latest-build.json").write_text(
@@ -268,7 +448,7 @@ def run_orphan_pass(
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    _fake_curl(bin_dir, snapshots)
+    _fake_curl(bin_dir, snapshots, counts)
 
     script_path = tmp_path / "harness.sh"
     script_path.write_text(
@@ -287,6 +467,7 @@ def run_orphan_pass(
             "CALL_COUNT": (tmp_path / "calls.txt").as_posix(),
             "DRY_RUN": "true" if dry_run else "false",
             "ORPHAN_GRACE_HOURS": str(GRACE_HOURS),
+            "MAX_ORPHAN_DELETIONS": str(max_orphan_deletions),
         }
     )
     assert BASH is not None
@@ -359,7 +540,16 @@ class TestTheOrphanPassActuallyRefuses:
         assert deleted == [], result.stdout + result.stderr
         assert "younger than" in result.stdout + result.stderr
 
-    def test_it_keeps_a_signature_whose_subject_only_the_catalog_names(self, tmp_path):
+    def test_a_catalog_digest_the_listing_does_not_carry_aborts_the_pass(self, tmp_path):
+        """CORE #233. Was: "keeps a signature whose subject only the catalog names".
+
+        The signature still survives — that property is unchanged and still
+        asserted below — but the pass now stops instead of pruning around it.
+        Every tag carrying a catalog digest is in PROTECTED_DEPLOYED or
+        PROTECTED_RAW, so this step never removes one; a listing that does not
+        carry the digest is therefore an incomplete listing, and nothing else
+        it says about what is orphaned can be believed either.
+        """
         snapshot = [
             live_image_tag(),
             _tag(derived(SUBJECT_HEX, "sig"), "sha256:" + "11" * 32, OLD),
@@ -369,12 +559,29 @@ class TestTheOrphanPassActuallyRefuses:
             "digests": {"web": f"docker.io/ns/cna@sha256:{SUBJECT_HEX}"},
         }
         result, deleted = run_orphan_pass(tmp_path, [snapshot, snapshot], catalog=catalog)
-        assert result.returncode == 0, result.stdout + result.stderr
         assert deleted == [], (
             "a digest the appliances still pull lost its signature:\n"
             + result.stdout
             + result.stderr
         )
+        assert result.returncode != 0, (
+            "the listing was missing a digest this repository published, and the pass "
+            "carried on pruning anyway:\n" + result.stdout + result.stderr
+        )
+        assert "does not carry every digest the deployment catalog names" in (
+            result.stdout + result.stderr
+        )
+
+    def test_a_catalog_whose_digests_the_listing_carries_does_not_block_the_pass(self, tmp_path):
+        """The negative control for the check above: it must not fire on a good listing."""
+        snapshot = [
+            live_image_tag(),  # carries sha256:<LIVE_HEX>, which the catalog names
+            _tag(derived(SUBJECT_HEX, "sig"), "sha256:" + "11" * 32, OLD),
+        ]
+        catalog = {"digests": {"web": f"docker.io/ns/cna@sha256:{LIVE_HEX}"}}
+        result, deleted = run_orphan_pass(tmp_path, [snapshot, snapshot], catalog=catalog)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert deleted == [derived(SUBJECT_HEX, "sig")], result.stdout + result.stderr
 
     def test_a_subject_that_reappears_between_the_two_listings_is_spared(self, tmp_path):
         orphan = _tag(derived(SUBJECT_HEX, "sig"), "sha256:" + "11" * 32, OLD)
@@ -429,6 +636,193 @@ class TestTheOrphanPassActuallyRefuses:
         assert deleted == []
         assert "no signature can be judged orphaned" in result.stdout + result.stderr
 
+    # ── CORE #233: a short but internally consistent listing ────────────────
+    def test_a_truncated_but_well_formed_listing_aborts_the_pass(self, tmp_path):
+        """The hole #233 names: HTTP 200, `"next": null`, every tag well-formed.
+
+        Nothing in the empty-listing or undigested-tag guards fires, and the two
+        snapshots truncate identically, so `comm -12` agrees on the wrong answer.
+        The only signal the response offers is its own `count`.
+        """
+        snapshot = [
+            live_image_tag(),
+            _tag(derived(SUBJECT_HEX, "sig"), "sha256:" + "11" * 32, OLD),
+            _tag(derived(SUBJECT_HEX, "att"), "sha256:" + "22" * 32, OLD),
+        ]
+        # The repository really holds 40 tags; the page set served 3 of them.
+        result, deleted = run_orphan_pass(tmp_path, [snapshot, snapshot], counts=[40, 40])
+        assert deleted == [], (
+            "signatures were pruned from a listing that admitted it was short; the "
+            f"subject images are still live and deployed:\n{result.stdout}{result.stderr}"
+        )
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert "Truncated tag listing" in result.stdout + result.stderr
+
+    def test_only_the_second_listing_being_truncated_also_aborts(self, tmp_path):
+        """Both listings are walked before anything is deleted, so either one suffices."""
+        snapshot = [
+            live_image_tag(),
+            _tag(derived(SUBJECT_HEX, "sig"), "sha256:" + "11" * 32, OLD),
+        ]
+        result, deleted = run_orphan_pass(tmp_path, [snapshot, snapshot], counts=[2, 40])
+        assert deleted == [], result.stdout + result.stderr
+        assert result.returncode != 0, result.stdout + result.stderr
+
+    def test_a_listing_with_no_count_at_all_aborts(self, tmp_path):
+        """An uncorroborable listing is not a corroborated one."""
+        snapshot = [
+            live_image_tag(),
+            _tag(derived(SUBJECT_HEX, "sig"), "sha256:" + "11" * 32, OLD),
+        ]
+        result, deleted = run_orphan_pass(tmp_path, [snapshot, snapshot], counts=[OMIT, OMIT])
+        assert deleted == [], result.stdout + result.stderr
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert "no usable integer 'count'" in result.stdout + result.stderr
+
+    def test_walking_more_tags_than_count_reports_is_allowed(self, tmp_path):
+        """A publish landing mid-walk adds a tag; that direction is benign.
+
+        Failing closed on it would break the pass every time 200-build-images
+        ran alongside the weekly schedule.
+        """
+        snapshot = [
+            live_image_tag(),
+            _tag(derived(SUBJECT_HEX, "sig"), "sha256:" + "11" * 32, OLD),
+        ]
+        result, deleted = run_orphan_pass(tmp_path, [snapshot, snapshot], counts=[1, 1])
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert deleted == [derived(SUBJECT_HEX, "sig")], result.stdout + result.stderr
+
+    def test_count_is_read_from_the_first_page_and_never_re_read(self, tmp_path):
+        """CORE #233 review: the most valuable missing case.
+
+        Page 1 reports the truth (4 tags exist). Page 2 reports only what it
+        served. A walk that re-read `count` from the last page would compare 3
+        against 2, call itself corroborated and prune. Reading the first page's
+        count is what makes the short walk visible.
+        """
+        snapshot = Pages(
+            [
+                [live_image_tag(), _tag(derived(SUBJECT_HEX, "sig"), "sha256:" + "11" * 32, OLD)],
+                [_tag(derived(SUBJECT_HEX, "att"), "sha256:" + "22" * 32, OLD)],
+            ]
+        )
+        result, deleted = run_orphan_pass(tmp_path, [snapshot, snapshot], counts=[[4, 2], [4, 2]])
+        assert deleted == [], result.stdout + result.stderr
+        assert result.returncode != 0, (
+            "the last page's count masked a walk that stopped early:\n"
+            + result.stdout
+            + result.stderr
+        )
+        assert "Truncated tag listing" in result.stdout + result.stderr
+
+    def test_a_complete_multi_page_walk_is_accepted(self, tmp_path):
+        """The negative control for the case above: pagination itself still works."""
+        snapshot = Pages(
+            [
+                [live_image_tag(), _tag(derived(SUBJECT_HEX, "sig"), "sha256:" + "11" * 32, OLD)],
+                [_tag(derived(SUBJECT_HEX, "att"), "sha256:" + "22" * 32, OLD)],
+            ]
+        )
+        result, deleted = run_orphan_pass(tmp_path, [snapshot, snapshot])
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert sorted(deleted) == sorted(
+            [derived(SUBJECT_HEX, "sig"), derived(SUBJECT_HEX, "att")]
+        ), result.stdout + result.stderr
+
+    def test_a_duplicated_row_cannot_pay_for_a_skipped_tag(self, tmp_path):
+        """CORE #233 review, F3. Both pages re-serve the same image tag, so the
+        accumulated array has 3 rows against a reported count of 3 — but only 2
+        distinct tags were ever seen."""
+        repeated = live_image_tag()
+        snapshot = Pages(
+            [
+                [repeated, _tag(derived(SUBJECT_HEX, "sig"), "sha256:" + "11" * 32, OLD)],
+                [repeated],
+            ]
+        )
+        result, deleted = run_orphan_pass(tmp_path, [snapshot, snapshot], counts=[[3, 3], [3, 3]])
+        assert deleted == [], result.stdout + result.stderr
+        assert result.returncode != 0, (
+            "a duplicate row inflated the walk past a tag that was never read:\n"
+            + result.stdout
+            + result.stderr
+        )
+
+    def test_a_non_integer_count_does_not_fall_through_as_corroborated(self, tmp_path):
+        """CORE #233 review, F2 — the fail-OPEN shape, proven by execution."""
+        snapshot = [
+            live_image_tag(),
+            _tag(derived(SUBJECT_HEX, "sig"), "sha256:" + "11" * 32, OLD),
+        ]
+        result, deleted = run_orphan_pass(tmp_path, [snapshot, snapshot], counts=[40.0, 40.0])
+        assert deleted == [], (
+            "`[ 2 -lt 40.0 ]` errored, the `if` was simply false, and the pass pruned "
+            f"on a listing it never corroborated:\n{result.stdout}{result.stderr}"
+        )
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert "Tag listing corroborated" not in result.stdout, (
+            "a success line was printed for a listing that was never corroborated"
+        )
+        assert "no usable integer 'count'" in result.stdout + result.stderr
+
+    def test_a_missing_deployment_catalog_aborts_rather_than_skipping_the_check(self, tmp_path):
+        """CORE #233 review, F4."""
+        snapshot = [
+            live_image_tag(),
+            _tag(derived(SUBJECT_HEX, "sig"), "sha256:" + "11" * 32, OLD),
+        ]
+        result, deleted = run_orphan_pass(tmp_path, [snapshot, snapshot], catalog=NO_CATALOG)
+        assert deleted == [], result.stdout + result.stderr
+        assert result.returncode != 0, (
+            "with no manifest the completeness check silently did not run:\n"
+            + result.stdout
+            + result.stderr
+        )
+        assert "is missing" in result.stdout + result.stderr
+
+    def test_a_catalog_with_no_digests_aborts_rather_than_skipping_the_check(self, tmp_path):
+        """A schema change in 200-build-images must not disable this quietly."""
+        snapshot = [
+            live_image_tag(),
+            _tag(derived(SUBJECT_HEX, "sig"), "sha256:" + "11" * 32, OLD),
+        ]
+        result, deleted = run_orphan_pass(
+            tmp_path, [snapshot, snapshot], catalog={"sha_tag": "sha-abcdef0"}
+        )
+        assert deleted == [], result.stdout + result.stderr
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert "names no digests" in result.stdout + result.stderr
+
+    def test_more_orphans_than_the_ceiling_allows_deletes_nothing(self, tmp_path):
+        """The backstop for the truncation shapes neither completeness check sees.
+
+        A tail-truncated listing keeps the catalog digests (they are newest, so
+        they are on page one) and can carry a matching short `count`. What it
+        cannot hide is the size of the result: hundreds of signatures going
+        orphaned at once means the listing changed, not the repository.
+        """
+        orphans = [
+            _tag(derived(f"{index:064x}", "sig"), "sha256:" + "11" * 32, OLD) for index in range(5)
+        ]
+        snapshot = [live_image_tag(), *orphans]
+        result, deleted = run_orphan_pass(tmp_path, [snapshot, snapshot], max_orphan_deletions=4)
+        assert deleted == [], (
+            "the ceiling did not stop a mass deletion:\n" + result.stdout + result.stderr
+        )
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert "MAX_ORPHAN_DELETIONS ceiling" in result.stdout + result.stderr
+
+    def test_exactly_the_ceiling_is_still_deleted(self, tmp_path):
+        """The negative control: the ceiling is a ceiling, not an off-by-one tripwire."""
+        orphans = [
+            _tag(derived(f"{index:064x}", "sig"), "sha256:" + "11" * 32, OLD) for index in range(5)
+        ]
+        snapshot = [live_image_tag(), *orphans]
+        result, deleted = run_orphan_pass(tmp_path, [snapshot, snapshot], max_orphan_deletions=5)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert len(deleted) == 5, result.stdout + result.stderr
+
     def test_dry_run_deletes_nothing(self, tmp_path):
         snapshot = [
             live_image_tag(),
@@ -462,7 +856,10 @@ class TestTheOrphanPassActuallyRefuses:
 # first time anyone edits the step above them.
 
 #: Functions that signal failure by return code and must not have it eaten by a pipe.
-FAIL_CLOSED_FUNCTIONS = ("orphan_candidates",)
+#: `fetch_all_tags` joined them with CORE #233: it gained two `exit 1` aborts, which
+#: are correct only while every call site is a plain command. Piped, `exit` would end
+#: the subshell alone — the same hazard this guard was built for.
+FAIL_CLOSED_FUNCTIONS = ("orphan_candidates", "fetch_all_tags")
 
 
 def _shell_options(script: str, before: int) -> set[str]:
@@ -528,9 +925,9 @@ def fail_closed_pipeline_findings(script: str) -> list[str]:
         # YAML scalar is already dedented, so the function ends at a `}` in column 0.
         end = script.index("\n}\n", definition.start())
         body = script[definition.start() : end]
-        if not re.search(r"^\s*return\s+[1-9]", body, re.MULTILINE):
+        if not re.search(r"^\s*(?:return|exit)\s+[1-9]", body, re.MULTILINE):
             findings.append(
-                f"{name}() no longer signals failure with a non-zero `return`; "
+                f"{name}() no longer signals failure with a non-zero `return` or `exit`; "
                 "either it stopped failing closed, or this guard is looking at the "
                 "wrong thing"
             )

@@ -1492,3 +1492,232 @@ class TestSurpassDepthOrchestration:
         # topology survived despite the metrics fault
         assert [v.id for v in topo.vpcs] == ["vpc-1"]
         assert topo.discovery_blocked is False
+
+
+# ── CORE #235: the two inert AWS discovery paths ───────────────────────────
+
+
+class TestTransitGatewayRouteTableIds:
+    """`ec2:SearchTransitGatewayRoutes` must be able to fire (CORE #235).
+
+    `TransitGateway.route_table_ids` and `TGWAttachment.association_route_table_id`
+    were both declared when BUILD-01 C3 was written and neither was populated,
+    so `_collect_surpass_depth` always built an empty route-table map, the
+    analyzer was never constructed, and the action was granted for a call that
+    could not happen. These tests fail if either stops being populated.
+    """
+
+    @staticmethod
+    def _ec2_with(attachments: list[dict]) -> MagicMock:
+        ec2 = MagicMock()
+        tgw_pag = MagicMock()
+        tgw_pag.paginate.return_value = [
+            {
+                "TransitGateways": [
+                    {
+                        "TransitGatewayId": "tgw-001",
+                        "OwnerId": "111111111111",
+                        "Tags": [],
+                        "Options": {},
+                    }
+                ]
+            }
+        ]
+        att_pag = MagicMock()
+        att_pag.paginate.return_value = [{"TransitGatewayAttachments": attachments}]
+        ec2.get_paginator.side_effect = lambda name: (
+            tgw_pag if name == "describe_transit_gateways" else att_pag
+        )
+        return ec2
+
+    @staticmethod
+    def _attachment(attachment_id: str, route_table_id: str | None) -> dict:
+        body = {
+            "TransitGatewayAttachmentId": attachment_id,
+            "ResourceId": "vpc-001",
+            "ResourceType": "vpc",
+            "ResourceOwnerId": "111111111111",
+            "State": "available",
+        }
+        if route_table_id is not None:
+            body["Association"] = {
+                "TransitGatewayRouteTableId": route_table_id,
+                "State": "associated",
+            }
+        return body
+
+    def test_attachment_records_its_association_route_table(self, discovery):
+        ec2 = self._ec2_with([self._attachment("tgw-attach-001", "tgw-rtb-001")])
+
+        attachments = discovery._collect_tgw_attachments(ec2, "tgw-001")
+
+        assert attachments[0].association_route_table_id == "tgw-rtb-001"
+
+    def test_tgw_route_table_ids_come_from_its_attachments(self, discovery):
+        ec2 = self._ec2_with(
+            [
+                self._attachment("tgw-attach-001", "tgw-rtb-001"),
+                # Two attachments on one route table: it is listed once.
+                self._attachment("tgw-attach-002", "tgw-rtb-001"),
+                self._attachment("tgw-attach-003", "tgw-rtb-002"),
+            ]
+        )
+
+        tgws = discovery._collect_tgws(ec2, "111111111111", "us-east-1")
+
+        assert tgws[0].route_table_ids == ["tgw-rtb-001", "tgw-rtb-002"]
+
+    def test_an_unassociated_attachment_contributes_nothing(self, discovery):
+        """A pending attachment has no Association key; that is observed state."""
+        ec2 = self._ec2_with([self._attachment("tgw-attach-001", None)])
+
+        tgws = discovery._collect_tgws(ec2, "111111111111", "us-east-1")
+
+        assert tgws[0].attachments[0].association_route_table_id is None
+        assert tgws[0].route_table_ids == []
+
+    def test_the_route_analyzer_is_given_the_map_it_needs(self, store):
+        """End to end: populated route tables reach TransitGatewayRouteAnalyzer.
+
+        The previous behaviour is the one this pins — `rt_map` empty, so the
+        `if rt_map:` branch never ran and `search_transit_gateway_routes` was
+        never called.
+        """
+        from cna.core.topology_schema import TGWAttachment, TransitGateway
+
+        opts = DiscoveryOptions(
+            org_role_arn="arn:aws:iam::123456789012:role/CNA-ReadOnly",
+            regions=["us-east-1"],
+            collect_surpass_depth=True,
+        )
+        d = AWSDiscovery(store=store, options=opts)
+        d._mgmt_session = MagicMock()
+
+        tgw = TransitGateway(
+            id="tgw-001",
+            owner_account_id="111111111111",
+            attachments=[
+                TGWAttachment(
+                    id="tgw-attach-001",
+                    resource_id="vpc-001",
+                    resource_type=AttachmentType.VPC,
+                    resource_owner_account_id="111111111111",
+                    state="available",
+                    association_route_table_id="tgw-rtb-001",
+                )
+            ],
+            route_table_ids=["tgw-rtb-001"],
+        )
+        topo = AWSRegionTopology(account_id="111111111111", region="us-east-1")
+        topo.transit_gateways = [tgw]
+
+        ec2 = MagicMock()
+        ec2.search_transit_gateway_routes.return_value = {
+            "Routes": [
+                {
+                    "DestinationCidrBlock": "10.0.0.0/16",
+                    "State": "blackhole",
+                    "Type": "static",
+                }
+            ]
+        }
+        d._collect_surpass_depth(MagicMock(), ec2, topo, "111111111111", "us-east-1")
+
+        ec2.search_transit_gateway_routes.assert_called_once()
+        assert [a.route_table_id for a in topo.tgw_route_analyses] == ["tgw-rtb-001"]
+        assert topo.tgw_route_analyses[0].blackhole_count == 1
+
+
+class TestCostCollectionWiring:
+    """`AWSCostCollector` must be constructed on the discovery path (CORE #235).
+
+    Before this it was constructed only in its own test, while
+    `ce:GetCostAndUsage` stayed in `module.yaml` — a permission a customer's
+    security reviewer is asked to grant for a caller that did not exist.
+    """
+
+    def test_cost_collection_is_off_by_default(self, discovery):
+        assert discovery.opts.collect_cost is False
+
+    def test_off_means_no_cost_explorer_client(self, discovery, store):
+        account = AWSAccount(account_id="111111111111", is_management_account=True)
+        topology = AWSTopology(engagement_id="e-1")
+        session = MagicMock()
+        discovery._mgmt_session = session
+        with patch.object(discovery, "_get_enabled_regions", return_value=[]):
+            discovery._discover_account(account, "CNA-ReadOnly", topology, "e-1")
+
+        assert topology.network_costs == []
+        assert "ce" not in [c.args[0] for c in session.client.call_args_list if c.args]
+
+    def test_on_collects_account_level_cost(self, store):
+        opts = DiscoveryOptions(
+            org_role_arn="arn:aws:iam::123456789012:role/CNA-ReadOnly",
+            collect_cost=True,
+            cost_window_days=(30,),
+        )
+        d = AWSDiscovery(store=store, options=opts)
+        session = MagicMock()
+        d._mgmt_session = session
+        session.client.return_value.get_cost_and_usage.return_value = {
+            "ResultsByTime": [
+                {
+                    "Groups": [
+                        {
+                            "Keys": ["USE1-NatGateway-Hours"],
+                            "Metrics": {"UnblendedCost": {"Amount": "12.5", "Unit": "USD"}},
+                        }
+                    ]
+                }
+            ]
+        }
+        account = AWSAccount(account_id="111111111111", is_management_account=True)
+        topology = AWSTopology(engagement_id="e-1")
+
+        with patch.object(d, "_get_enabled_regions", return_value=[]):
+            d._discover_account(account, "CNA-ReadOnly", topology, "e-1")
+
+        assert [c.window_days for c in topology.network_costs] == [30]
+        assert topology.network_costs[0].total_cost == 12.5
+        # Cost Explorer is global but its endpoint is regional, and the region
+        # is a declared option rather than a literal at the call site.
+        session.client.assert_any_call("ce", region_name=opts.cost_explorer_endpoint_region)
+
+    def test_window_days_default_to_the_collectors_own(self, store):
+        from cna.modules.network.discovery.aws_cost import DEFAULT_WINDOW_DAYS
+
+        opts = DiscoveryOptions(
+            org_role_arn="arn:aws:iam::123456789012:role/CNA-ReadOnly",
+            collect_cost=True,
+        )
+        d = AWSDiscovery(store=store, options=opts)
+        session = MagicMock()
+        session.client.return_value.get_cost_and_usage.return_value = {"ResultsByTime": []}
+        d._mgmt_session = session
+
+        costs = d._collect_account_cost(session, "111111111111")
+
+        assert [c.window_days for c in costs] == list(DEFAULT_WINDOW_DAYS)
+
+    def test_a_cost_fault_degrades_without_losing_the_account(self, store):
+        opts = DiscoveryOptions(
+            org_role_arn="arn:aws:iam::123456789012:role/CNA-ReadOnly",
+            collect_cost=True,
+        )
+        d = AWSDiscovery(store=store, options=opts)
+        session = MagicMock()
+        session.client.side_effect = RuntimeError("Cost Explorer not enabled")
+        d._mgmt_session = session
+        account = AWSAccount(account_id="111111111111", is_management_account=True)
+        topology = AWSTopology(engagement_id="e-1")
+
+        with patch.object(d, "_get_enabled_regions", return_value=["us-east-1"]):
+            with patch.object(
+                d,
+                "_discover_region",
+                return_value=AWSRegionTopology(account_id="111111111111", region="us-east-1"),
+            ):
+                d._discover_account(account, "CNA-ReadOnly", topology, "e-1")
+
+        assert topology.network_costs == []
+        assert len(topology.regions) == 1

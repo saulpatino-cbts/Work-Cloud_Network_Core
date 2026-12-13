@@ -46,6 +46,16 @@ env:
   # tags it, so "signature whose subject carries no tag" is the normal state of
   # a publish in flight; the window is what makes that race fail closed.
   ORPHAN_GRACE_HOURS: 24
+  # Blast-radius bound on the signature pass (CORE #233). Neither completeness
+  # check in this step is a proof — a backend that truncates below the
+  # pagination layer shortens its own `count` too, and the deployment catalog
+  # only anchors the head of a newest-first listing — so this bounds what an
+  # undetected truncation can cost instead of claiming to detect it. A normal
+  # weekly run reclaims the signatures of the tags that run's retention loop
+  # just deleted, which is tens; anything in the hundreds means the listing,
+  # not the repository, changed. Fail loudly and let a human look. Raising it
+  # is a deliberate act, which is the intended friction.
+  MAX_ORPHAN_DELETIONS: 200
 
 jobs:
   cleanup:
@@ -95,6 +105,8 @@ jobs:
           # which is set further down; nothing calls this before then. Any
           # unexpected response aborts the job rather than returning a short
           # list — a truncated listing would make live images look orphaned.
+          # A page set that is short but internally well-formed aborts too; see
+          # the `count` corroboration at the end of the walk (CORE #233).
           # CORE #220 — the Bearer JWT reaches curl through `-H @-`, never
           # through `argv`. curl's own documentation for the option: "This
           # option can take an argument in @filename style, which then adds a
@@ -108,6 +120,8 @@ jobs:
           # fails the build if any of this drifts back onto a command line.
           fetch_all_tags() {
             local out="$1" url page page_status page_body tmp_page tmp_merged
+            local reported_count walked
+            reported_count=""
             tmp_page=$(mktemp)
             tmp_merged=$(mktemp)
             echo "[]" > "$out"
@@ -124,6 +138,35 @@ jobs:
                 exit 1
               fi
 
+              # CORE #233 — corroborate the walk against the listing's own
+              # total. The response is Docker Hub's `paginated_tags` schema,
+              # which is the shared `page` schema plus `results`; `page`
+              # declares `count` as the "total number of results available
+              # across all pages"
+              # (https://docs.docker.com/reference/api/hub/latest/schemas/page/
+              # and .../schemas/paginated_tags/, read 2026-12-12). Taken from
+              # the FIRST page only: a later page's count is a second reading
+              # of the same number and would mask a walk that stopped early.
+              if [ -z "$reported_count" ]; then
+                reported_count=$(jq -r 'if (.count | type) == "number" then .count else "" end' \
+                  <<<"$page_body")
+                # jq preserves the literal of a number it did not compute on, so
+                # `40.0` and `4e1` both pass `type == "number"` and then reach
+                # `[ -lt ]` as a non-integer. `[` returns 2 for that, an `if`
+                # condition that merely fails does NOT trip `set -e`, and the
+                # walk would fall through to the "corroborated" line below. A
+                # guard written to distrust the schema must not then trust it:
+                # the shape is checked here, not just the JSON type.
+                case "$reported_count" in
+                  ''|*[!0-9]*) reported_count="" ;;
+                esac
+                if [ -z "$reported_count" ]; then
+                  echo "::error::The tag listing carried no usable integer 'count', so the walk cannot be corroborated and a truncated page would be indistinguishable from a complete one. Refusing to continue."
+                  echo "URL: $url"
+                  exit 1
+                fi
+              fi
+
               jq -c '[.results[] | {name: .name, last_updated: .last_updated, digest: (.digest // "")}]' \
                 <<<"$page_body" > "$tmp_page"
               jq -s '.[0] + .[1]' "$out" "$tmp_page" > "$tmp_merged"
@@ -131,6 +174,45 @@ jobs:
               url=$(jq -r '.next // empty' <<<"$page_body")
             done
             rm -f "$tmp_page"
+
+            # A page set that ends early — `"next": null` before the results
+            # run out, or a page that drops rows under load — is an HTTP 200
+            # whose every tag looks well-formed, so no other guard in this step
+            # can see it. Taking two such listings does not help either: both
+            # hit the same endpoint, so they truncate identically and agree on
+            # the wrong answer. Walking FEWER tags than the listing itself
+            # claims exist is the one signal the response gives us.
+            #
+            # Only "short" is an error. Walking MORE than `count` is the benign
+            # direction: 200-build-images can publish between the first page
+            # and the last, and the ordering is by last_updated, so a new tag
+            # legitimately appears in a page walked after the count was read.
+            #
+            # Caveat (recorded, not hidden): `count` is served by the same
+            # backend as the page data, so if truncation originates below the
+            # pagination layer the count can be short too, and this check
+            # passes. The deployment-catalog cross-check in orphan_candidates()
+            # does not ask the registry to audit itself, but it is NOT a
+            # general completeness proof either: the listing is ordered
+            # newest-first and the catalog names only the four images of the
+            # most recent build, so those digests sit at the head of page one
+            # and a page set truncated at the TAIL still carries all of them.
+            # Neither check closes that case. MAX_ORPHAN_DELETIONS below bounds
+            # what it can cost instead of pretending to detect it.
+            # DISTINCT names, not rows. Pagination is an offset walk over a
+            # list ordered by last_updated, so a publish mid-walk shifts the
+            # window and re-serves a tag on the next page. An add and a delete
+            # in the same walk would then duplicate one row and skip one tag,
+            # leaving `walked == count` with a real hole in the live set — the
+            # same class of defect as #233, arriving by row inflation. Counting
+            # distinct names keeps "walking more is benign" true without
+            # letting a duplicate pay for a skip.
+            walked=$(jq '[.[].name] | unique | length' "$out")
+            if [ "$walked" -lt "$reported_count" ]; then
+              echo "::error::Truncated tag listing: walked $walked tags but the listing reports $reported_count. Tags that went unread would look deleted, and their cosign signatures would be pruned while the image is still live. Refusing to continue."
+              exit 1
+            fi
+            echo "Tag listing corroborated: walked $walked of $reported_count reported."
           }
 
           # Tags that must never be deleted regardless of age.
@@ -282,6 +364,15 @@ jobs:
           #   * .deployment-catalog/latest-build.json's digests{} does not name it,
           #   * it is older than ORPHAN_GRACE_HOURS, and
           #   * two independent listings of the repository agree on all of that.
+          # Before any of that is believed, each listing must also look
+          # COMPLETE: it walks at least as many distinct tags as its own
+          # `count` reports, and it carries every digest the deployment catalog
+          # names (CORE #233). Two snapshots cannot detect truncation on their
+          # own — both hit the same endpoint, so a systematically short page
+          # set is short in both and the intersection agrees on the wrong
+          # answer. Neither new check is a proof, and the gap each leaves is
+          # recorded where it is implemented; MAX_ORPHAN_DELETIONS is the
+          # backstop that bounds the cost of the cases they miss.
           # Anything unparseable, unreadable or merely uncertain keeps the
           # signature. Deleting a live image's signature would break every
           # appliance's pre-deploy verification, so this pass fails closed.
@@ -305,12 +396,67 @@ jobs:
               echo "::error::No live image digests resolved from the tag listing; refusing to prune any signature." >&2
               return 1
             fi
-            # ... plus every digest the deployment catalog names, which the
-            # appliances pull directly and which may outlive its own tag.
-            if [ -f .deployment-catalog/latest-build.json ]; then
-              jq -r '.digests // {} | to_entries[] | .value | split("@")[-1] | select(. != "")' \
-                .deployment-catalog/latest-build.json >> "$live"
+            # CORE #233 — the listing has to account for every digest this
+            # repository published, before it is trusted to say what is
+            # orphaned. `.deployment-catalog/latest-build.json` is a source of
+            # truth the core owns (CLAUDE.md contract item 2): the appliances
+            # deploy and roll back to exactly these digests, and the tags that
+            # carry them are in PROTECTED_DEPLOYED and PROTECTED_RAW, so this
+            # step never removes them. A complete listing therefore CANNOT be
+            # missing one. If one is absent, the listing is wrong by
+            # definition — truncated, stale or filtered — and every subject
+            # that fell off it looks orphaned. Refuse, exactly as the
+            # empty-listing path does.
+            #
+            # Its reach is limited, and the limit is the point of saying it
+            # here: the catalog names the four images of the LATEST build and
+            # the listing is ordered newest-first, so these digests live at the
+            # head of page one. This detects a listing broken at the head, a
+            # stale or filtered view, and a hand-deleted protected tag. It does
+            # NOT detect a page set truncated at the tail. MAX_ORPHAN_DELETIONS
+            # is what covers that.
+            #
+            # This is checked BEFORE the catalog is allowed to add to "$live",
+            # because adding first would paper over the very hole it proves.
+            # Unlike the `count` corroboration in fetch_all_tags(), it does not
+            # ask the registry to audit itself.
+            #
+            # A human deleting one of these tags by hand also trips this, and
+            # that is the intended outcome: a skipped cleanup costs storage, a
+            # wrong one costs deployability.
+            local catalog_digests catalog_digest missing
+            if [ ! -f .deployment-catalog/latest-build.json ]; then
+              echo "::error::.deployment-catalog/latest-build.json is missing, so the listing cannot be checked for completeness against anything this repository published; refusing to prune any signature." >&2
+              return 1
             fi
+            catalog_digests=$(jq -r '.digests // {} | to_entries[] | .value | split("@")[-1] | select(. != "")' \
+              .deployment-catalog/latest-build.json)
+            # An empty digests{} is not "nothing to check", it is the check
+            # silently not running. CLAUDE.md contract item 2 makes the key
+            # mandatory, so its absence means the manifest's schema moved and
+            # this control went with it — exactly the way a security check dies
+            # with a green build.
+            if [ -z "$catalog_digests" ]; then
+              echo "::error::.deployment-catalog/latest-build.json names no digests, so the completeness check cannot run; refusing to prune any signature." >&2
+              return 1
+            fi
+            missing=""
+            while IFS= read -r catalog_digest; do
+              [ -n "$catalog_digest" ] || continue
+              grep -qxF "$catalog_digest" "$live" \
+                || missing="${missing:+$missing, }$catalog_digest"
+            done <<<"$catalog_digests"
+            if [ -n "$missing" ]; then
+              echo "::error::The tag listing does not carry every digest the deployment catalog names, so it cannot be a complete view of the repository; refusing to prune any signature. Missing: ${missing}" >&2
+              return 1
+            fi
+            # Defensive residue, kept deliberately: after the check above every
+            # one of these is already in "$live", so this appends nothing. It
+            # used to be the whole protection for a catalog digest whose tag had
+            # aged out; that case is now a refusal two lines up, which is the
+            # stronger answer. Kept so that relaxing the check later cannot
+            # silently drop the protection it replaced.
+            printf '%s\n' "$catalog_digests" >> "$live"
             # An image tag whose digest the listing did not carry is a hole in
             # that set: its subject would look orphaned when it is not.
             local undigested
@@ -359,6 +505,16 @@ jobs:
           fetch_all_tags "$SNAPSHOT_B"
           orphan_candidates "$SNAPSHOT_B" | sort -u > "$CANDIDATES_B"
 
+          # The intersection is materialised rather than streamed so it can be
+          # counted before anything is deleted.
+          ORPHANS=$(mktemp)
+          comm -12 "$CANDIDATES_A" "$CANDIDATES_B" > "$ORPHANS"
+          ORPHAN_COUNT=$(grep -c . "$ORPHANS" || true)
+          if [ "$ORPHAN_COUNT" -gt "$MAX_ORPHAN_DELETIONS" ]; then
+            echo "::error::$ORPHAN_COUNT signatures look orphaned, over the MAX_ORPHAN_DELETIONS ceiling of $MAX_ORPHAN_DELETIONS. A number this large means the tag listing changed, not the repository; refusing to prune any signature. Inspect the run with dry_run=true before raising the ceiling."
+            exit 1
+          fi
+
           ORPHANS_DELETED=0
           while read -r tag; do
             [ -n "$tag" ] || continue
@@ -374,7 +530,7 @@ jobs:
                 <<<"Authorization: Bearer ${TOKEN}"
             fi
             ORPHANS_DELETED=$((ORPHANS_DELETED + 1))
-          done < <(comm -12 "$CANDIDATES_A" "$CANDIDATES_B")
+          done < "$ORPHANS"
 
           echo ""
           echo "Summary: kept $KEPT, $([ "$DRY_RUN" = "true" ] && echo "would delete" || echo "deleted") $DELETED (retention: last $KEEP per component + *-latest + currently-deployed)."

@@ -13,7 +13,10 @@ takes **one** source of truth and measures every other spelling against it:
   fails closed on an unexpected manifest key, and the only place the set is documented
   as the contract with the appliances (`CLAUDE.md` contract item 2);
 * the guardrail scripts — the `scripts/validate_*.py` glob, i.e. the filesystem;
-* the Dockerfiles — the `Dockerfile*` glob, likewise.
+* the Dockerfiles — the `Dockerfile*` glob, likewise;
+* the ruff version (CORE #254) — the ruff hook's `rev:` in `.pre-commit-config.yaml`,
+  the only place it is declared now that `300-test-codebase` runs ruff *through*
+  pre-commit instead of installing its own.
 
 What each guard is worth, stated plainly: these are static reads of workflow text, so
 they prove the files agree with one another. They do not prove a published image, a
@@ -25,7 +28,9 @@ from __future__ import annotations
 import importlib.util
 import json
 import re
+import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -38,6 +43,8 @@ TEST_WORKFLOW = WORKFLOWS / "300-test-codebase.yml"
 CLEANUP_WORKFLOW = WORKFLOWS / "370-registry-cleanup.yml"
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 COMMITTED_MANIFEST = REPO_ROOT / ".deployment-catalog" / "latest-build.json"
+PRE_COMMIT_CONFIG = REPO_ROOT / ".pre-commit-config.yaml"
+PYPROJECT = REPO_ROOT / "pyproject.toml"
 
 # The one source of truth for the role set. Loaded from the script rather than
 # restated, so this module cannot become the next unreconciled copy.
@@ -341,4 +348,144 @@ def test_dependabot_watches_the_directory_of_every_dockerfile() -> None:
             f"{path.relative_to(REPO_ROOT).as_posix()} sits in {directory}, which "
             "Dependabot's docker updater does not scan; its pinned base digest "
             "would go stale unnoticed"
+        )
+
+
+# ── U8: the ruff version, declared once in the hook's `rev:` (CORE #254) ──────
+RUFF_HOOK_REPO = "https://github.com/astral-sh/ruff-pre-commit"
+
+# A pinned or floored ruff, in any of the spellings a dependency or an install
+# command uses: `ruff>=0.17.6`, `"ruff==0.17.6"`, `ruff<0.18`. The `rev:` of the
+# hook repository is read separately, below, because it carries no package name.
+RUFF_VERSION_SPECIFIER = re.compile(r"""ruff["']?\s*(?:[=<>!~]=|[<>])\s*v?(\d+(?:\.\d+)+)""")
+
+# Where a ruff version may legitimately appear. `pyproject.toml` mirrors the
+# hook's `rev:` so a contributor's own `ruff check .` is the same binary; the
+# test below asserts the two agree. Anything else that pins ruff is the third
+# declaration this guard exists to prevent.
+RUFF_SPECIFIER_HOMES = frozenset({"pyproject.toml"})
+
+# Files the scan reads: the ones where installing or constraining a tool has an
+# effect. Vendored agent configuration is not project source (`CLAUDE.md`), and
+# `tests/` installs nothing — a pin there would not reach CI or a contributor.
+SCANNED_SUFFIXES = frozenset({".yml", ".yaml", ".toml", ".cfg", ".txt", ".sh", ".py"})
+SCAN_EXCLUDED_PREFIXES = (".claude/", ".agents/", ".codex/", ".kiro/", "tests/")
+
+
+def tracked_files() -> tuple[str, ...]:
+    """Every tracked path, from git — the filesystem as the source, as above."""
+    out = subprocess.run(
+        ["git", "ls-files", "-z"],
+        cwd=REPO_ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    return tuple(part for part in out.split("\0") if part)
+
+
+def scanned_files() -> tuple[str, ...]:
+    return tuple(
+        path
+        for path in tracked_files()
+        if (Path(path).suffix in SCANNED_SUFFIXES or Path(path).name.startswith("Dockerfile"))
+        and not path.startswith(SCAN_EXCLUDED_PREFIXES)
+    )
+
+
+def uncommented(text: str) -> str:
+    """Drop whole-line `#` comments, so prose *about* the old pins is not a pin."""
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+
+
+def ruff_hook_rev() -> str:
+    """The one declaration of the ruff version, without its leading `v`."""
+    config = yaml.safe_load(PRE_COMMIT_CONFIG.read_text(encoding="utf-8"))
+    revs = [repo["rev"] for repo in config["repos"] if repo["repo"] == RUFF_HOOK_REPO]
+    assert len(revs) == 1, f"expected exactly one {RUFF_HOOK_REPO} entry, found {len(revs)}"
+    assert revs[0].startswith("v"), f"the ruff hook rev {revs[0]!r} is not a `v`-prefixed release"
+    return revs[0][1:]
+
+
+def ruff_hook_ids() -> set[str]:
+    config = yaml.safe_load(PRE_COMMIT_CONFIG.read_text(encoding="utf-8"))
+    return {
+        hook["id"]
+        for repo in config["repos"]
+        if repo["repo"] == RUFF_HOOK_REPO
+        for hook in repo["hooks"]
+    }
+
+
+class TestTheRuffVersionIsDeclaredOnce:
+    """CORE #254. Three declarations, two of them floors, already disagreeing.
+
+    `300-test-codebase` ran `pip install "ruff>=0.15.10"` and then the gating
+    `ruff format --check .`, so it formatted against whatever ruff released that
+    morning while the hook ran exactly 0.15.10 and `pyproject.toml` floored at
+    0.17.6. A formatting change in any ruff release failed a build for code
+    nobody touched, detached from the commit that caused it, while the local
+    hook kept calling the tree clean.
+
+    The lint job now runs the hooks through pre-commit, so the hook's `rev:` is
+    the version and the gate is the same invocation a contributor runs. These
+    are static reads of file text: they prove the declarations agree, not that a
+    CI run installed what they say.
+    """
+
+    def test_the_scan_reads_something(self) -> None:
+        # A glob or an exclusion that silently matched nothing would make the
+        # third-declaration test below pass by reading no files at all.
+        files = scanned_files()
+        assert len(files) > 20, f"the ruff-pin scan selected only {len(files)} files"
+        assert "pyproject.toml" in files
+        assert ".github/workflows/300-test-codebase.yml" in files
+
+    def test_the_dev_group_pins_exactly_the_hook_rev(self) -> None:
+        declared = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
+        dev = declared["project"]["optional-dependencies"]["dev"]
+        pins = [entry for entry in dev if entry.replace(" ", "").startswith("ruff")]
+        assert pins == [f"ruff=={ruff_hook_rev()}"], (
+            f"pyproject.toml's dev group declares {pins}; it must pin exactly the "
+            f"ruff hook's rev (v{ruff_hook_rev()}), or a contributor's `ruff check .` "
+            "and the CI gate are different binaries again"
+        )
+
+    def test_no_other_file_declares_a_ruff_version(self) -> None:
+        found = {
+            path: sorted(set(RUFF_VERSION_SPECIFIER.findall(uncommented(body))))
+            for path in scanned_files()
+            if (body := (REPO_ROOT / path).read_text(encoding="utf-8", errors="replace"))
+            and RUFF_VERSION_SPECIFIER.search(uncommented(body))
+        }
+        unexpected = {
+            path: versions for path, versions in found.items() if path not in RUFF_SPECIFIER_HOMES
+        }
+        assert not unexpected, (
+            f"a second declaration of the ruff version appeared in {sorted(unexpected)}; "
+            "the version belongs in `.pre-commit-config.yaml`'s ruff `rev:` alone, "
+            "mirrored only by pyproject.toml's dev-group pin"
+        )
+        assert set(found) == RUFF_SPECIFIER_HOMES, (
+            "pyproject.toml no longer declares a ruff version; the dev-group pin is "
+            "what keeps a contributor's ruff equal to the hook's"
+        )
+        for versions in found.values():
+            assert versions == [ruff_hook_rev()], (
+                f"a ruff version {versions} disagrees with the hook's rev ({ruff_hook_rev()})"
+            )
+
+    def test_the_lint_job_runs_both_ruff_hooks_through_pre_commit(self) -> None:
+        body = "\n".join(job_scripts(TEST_WORKFLOW, "lint"))
+        for hook_id in ("ruff", "ruff-format"):
+            assert hook_id in ruff_hook_ids(), (
+                f"`.pre-commit-config.yaml` has no `{hook_id}` hook for CI to run"
+            )
+            assert re.search(rf"pre-commit run {re.escape(hook_id)}\b", body), (
+                f"300-test-codebase's lint job does not run `pre-commit run {hook_id}`; "
+                "running ruff any other way reintroduces a second version pin"
+            )
+        assert "ruff-format" in ruff_hook_ids(), (
+            "the `ruff-format` hook was removed; `ruff format` must keep gating "
+            "(CORE #254), and running it outside pre-commit re-splits the pin"
         )

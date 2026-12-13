@@ -5,7 +5,8 @@
 #   - pip cache via actions/cache (60-80% faster installs)
 #   - Coverage XML generated in the Python 3.15 job
 #   - Secret scanning is detect-secrets only, and it gates (board CORE #161)
-#   - ruff jobs split: check + format are separate steps with annotations
+#   - ruff lint and format run through pre-commit, so the hook's `rev:` is the
+#     only place the ruff version is pinned (board CORE #254)
 #   - module-dependency-check now also runs on PRs (was push-only)
 #   - Job timeout-minutes set on every job (prevent runaway billing)
 #   - uv.lock consistency gate + pip-audit of the locked resolution (T-702)
@@ -135,6 +136,30 @@ jobs:
   # ------------------------------------------------------------------
   # 2. Lint & format
   # ------------------------------------------------------------------
+  # Both steps run ruff *through pre-commit* rather than `pip install ruff==…`,
+  # for the same reason the detect-secrets job above runs its hook that way:
+  # the hook's `rev:` in `.pre-commit-config.yaml` is then the single place the
+  # ruff version is pinned, and the hook a contributor runs and the gate that
+  # fails the build cannot report different results, because they are the same
+  # invocation of the same binary.
+  #
+  # Before board CORE #254 this job installed `ruff>=0.15.10` — a floor, so it
+  # ran whatever ruff had released that morning, while the hook ran exactly
+  # 0.15.10 and `pyproject.toml`'s dev group floored at 0.17.6. Three
+  # declarations, already disagreeing, with `ruff format --check .` gating:
+  # a formatting change in any ruff release failed a build for code nobody
+  # touched, detached from the commit that caused it, while the local hook kept
+  # calling the tree clean. The same drift mode that let an appliance's
+  # `COSIGN_VERSION` sit a release behind in a job's `env:` while every guard
+  # stayed green.
+  #
+  # What is given up: `--output-format=github`, so findings no longer appear as
+  # inline annotations on the diff. They are still printed in full in the job
+  # log. An annotation format is not worth a second version pin.
+  #
+  # `tests/unit/test_shared_list_reconciliation.py` fails if a second ruff
+  # version declaration appears anywhere, or if the dev group's pin and the
+  # hook's `rev:` ever disagree.
   lint:
     name: Lint & Format
     runs-on: ubuntu-latest
@@ -148,12 +173,18 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ~/.cache/pip
-          key: lint-${{ hashFiles('pyproject.toml') }}
-      - run: pip install "ruff>=0.15.10"
+          key: lint-${{ hashFiles('.pre-commit-config.yaml') }}
+      - run: pip install pre-commit
+      # The hook passes `--fix --exit-non-zero-on-fix`, so a finding ruff can
+      # repair still fails the job; the repair is thrown away with the runner.
       - name: ruff check (lint)
-        run: ruff check . --output-format=github
+        run: pre-commit run ruff --all-files --show-diff-on-failure
+      # The `ruff-format` hook reformats in place rather than passing
+      # `--check`, which is what makes it useful locally. pre-commit fails any
+      # hook that modified a file, so in CI it gates exactly as
+      # `ruff format --check .` did, and prints the diff it would have applied.
       - name: ruff format check
-        run: ruff format --check .
+        run: pre-commit run ruff-format --all-files --show-diff-on-failure
 
   # ------------------------------------------------------------------
   # 2b. Web tier — lint, type-check, unit tests (TODO.md T-419)

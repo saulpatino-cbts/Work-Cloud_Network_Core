@@ -246,8 +246,13 @@ or leave linked board issues open naming them — never leave one side implied.
 - **Working a backlog item** (a board issue): spec → a specialist implements → a
   *different* agent verifies adversarially → findings folded → checks → docs →
   draft PR; humans merge. Definition of done in this repository, on the final
-  tree — the gates `300-test-codebase` runs: `ruff check .` and
-  `ruff format --check .`; `ty check` (gating since board CORE #214 — it must
+  tree — the gates `300-test-codebase` runs: `pre-commit run ruff --all-files`
+  and `pre-commit run ruff-format --all-files` (board CORE #254 — 300 runs ruff
+  *through* pre-commit, so the hook's `rev:` in `.pre-commit-config.yaml` is the
+  one place the ruff version is declared and `pyproject.toml`'s dev group pins
+  exactly that; `ruff check .` / `ruff format --check .` from the dev
+  environment is the same binary and still fine to run);
+  `ty check` (gating since board CORE #214 — it must
   stay at "All checks passed!", and it runs in the `test` job because every
   finding it has produced was a dependency-surface mismatch that only appears
   with the azure-* SDKs installed); `pytest tests/unit/ --cov=cna --cov=apps

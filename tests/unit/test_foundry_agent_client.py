@@ -63,19 +63,39 @@ def test_parse_empty_list_raises():
 
 def test_agent_configured_requires_both(monkeypatch):
     monkeypatch.delenv("FOUNDRY_PROJECT_ENDPOINT", raising=False)
+    monkeypatch.delenv("FOUNDRY_RECOMMENDATION_AGENT_NAME", raising=False)
     monkeypatch.delenv("FOUNDRY_RECOMMENDATION_AGENT_ID", raising=False)
     assert agent_configured() is False
     monkeypatch.setenv("FOUNDRY_PROJECT_ENDPOINT", "https://proj.example")
-    assert agent_configured() is False  # agent id still missing
-    monkeypatch.setenv("FOUNDRY_RECOMMENDATION_AGENT_ID", "asst_123")
+    assert agent_configured() is False  # agent name still missing
+    monkeypatch.setenv("FOUNDRY_RECOMMENDATION_AGENT_NAME", "cna-recommendations")
     assert agent_configured() is True
     # "none" sentinel is treated as unset
-    monkeypatch.setenv("FOUNDRY_RECOMMENDATION_AGENT_ID", "none")
+    monkeypatch.setenv("FOUNDRY_RECOMMENDATION_AGENT_NAME", "none")
     assert agent_configured() is False
 
 
+def test_legacy_agent_id_var_is_still_read(monkeypatch):
+    """The pre-CORE-#228 spelling keeps an un-updated appliance working.
+
+    Both appliances inject `FOUNDRY_RECOMMENDATION_AGENT_ID` today. Dropping it
+    outright would turn a core release into a silent enrichment outage on every
+    appliance that had not yet been redeployed, because every failure path here
+    degrades quietly to MCP.
+    """
+    monkeypatch.setenv("FOUNDRY_PROJECT_ENDPOINT", "https://proj.example")
+    monkeypatch.delenv("FOUNDRY_RECOMMENDATION_AGENT_NAME", raising=False)
+    monkeypatch.setenv("FOUNDRY_RECOMMENDATION_AGENT_ID", "cna-recommendations")
+    assert agent_configured() is True
+    assert FoundryAgentClient()._agent_name == "cna-recommendations"
+
+    # The current spelling wins when both are set.
+    monkeypatch.setenv("FOUNDRY_RECOMMENDATION_AGENT_NAME", "preferred")
+    assert FoundryAgentClient()._agent_name == "preferred"
+
+
 def test_get_recommendations_unconfigured_raises():
-    client = FoundryAgentClient(endpoint="", agent_id="")
+    client = FoundryAgentClient(endpoint="", agent_name="")
     with pytest.raises(FoundryAgentError):
         client.get_recommendations(
             cloud="azure",
@@ -83,6 +103,162 @@ def test_get_recommendations_unconfigured_raises():
             resource_type="Microsoft.Network/x",
             finding_title="t",
         )
+
+
+@pytest.mark.parametrize("stale", ["asst_AVKrdr2KJthDnZiJ51nca1jy", "agent_abc123"])
+def test_classic_agent_id_is_rejected_with_a_legible_message(stale):
+    """2.x addresses an agent by name; an `asst_...` id can never resolve.
+
+    Sending it anyway would fail server-side with something far less readable,
+    and the failure would be swallowed into the generic fallback warning.
+    """
+    client = FoundryAgentClient(endpoint="https://proj.example", agent_name=stale)
+    with pytest.raises(FoundryAgentError, match="by name"):
+        client.get_recommendations(
+            cloud="azure",
+            rule_id="AZ-NET-002",
+            resource_type="Microsoft.Network/x",
+            finding_title="t",
+        )
+
+
+# ── Responses-protocol text extraction ──────────────────────────────────────
+
+
+class _Block:
+    def __init__(self, text):
+        self.text = text
+
+
+class _Item:
+    def __init__(self, type_, content):
+        self.type = type_
+        self.content = content
+
+
+class _Response:
+    def __init__(self, *, output_text=None, output=None, status="completed"):
+        if output_text is not None:
+            self.output_text = output_text
+        self.output = output or []
+        self.status = status
+
+
+def test_response_text_prefers_the_sdk_aggregation():
+    response = _Response(output_text="[]", output=[_Item("message", [_Block("ignored")])])
+    assert FoundryAgentClient._response_text(response) == "[]"
+
+
+def test_response_text_walks_output_items_when_aggregation_is_absent():
+    """An SDK that drops `output_text` must not take the transport down."""
+    response = _Response(
+        output=[
+            _Item("reasoning", [_Block("skip me")]),
+            _Item("message", [_Block("first"), _Block("second")]),
+        ]
+    )
+    assert FoundryAgentClient._response_text(response) == "first\nsecond"
+
+
+def test_response_text_is_empty_when_there_is_no_message():
+    assert FoundryAgentClient._response_text(_Response(output=[])) == ""
+
+
+# ── transport shape (no live Foundry call) ───────────────────────────────────
+
+
+class _RecordingOpenAIClient:
+    def __init__(self, response):
+        self.responses = self
+        self.calls: list[dict] = []
+        self._response = response
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        return self._response
+
+
+class _RecordingProjectClient:
+    last: "_RecordingProjectClient | None" = None
+
+    def __init__(self, *, endpoint, credential, response=None):
+        self.endpoint = endpoint
+        self.credential = credential
+        self.openai_client = _RecordingOpenAIClient(response)
+        self.openai_kwargs: list[dict] = []
+        type(self).last = self
+
+    def get_openai_client(self, **kwargs):
+        self.openai_kwargs.append(kwargs)
+        return self.openai_client
+
+
+def _install_fake_sdk(monkeypatch, response):
+    """Point the lazily-imported SDK names at recorders.
+
+    `_run` imports `azure.ai.projects` and `azure.identity` inside the function,
+    so patching the module attributes is enough and no live client is built.
+    """
+    import azure.ai.projects as projects_module
+    import azure.identity as identity_module
+
+    def factory(*, endpoint, credential):
+        return _RecordingProjectClient(endpoint=endpoint, credential=credential, response=response)
+
+    monkeypatch.setattr(projects_module, "AIProjectClient", factory)
+    monkeypatch.setattr(identity_module, "DefaultAzureCredential", lambda *a, **k: object())
+
+
+def test_run_invokes_the_agent_by_name_through_responses(monkeypatch):
+    """The whole 2.x transport: one responses.create naming the agent.
+
+    This is the regression guard for board CORE #228. If anyone reintroduces a
+    thread, a message and a polled run, there is no `responses.create` to
+    record and this fails.
+    """
+    payload = '[{"source": "Azure WAF", "text": "Attach an NSG.", "reference_url": ""}]'
+    _install_fake_sdk(monkeypatch, _Response(output_text=payload))
+
+    client = FoundryAgentClient(endpoint="https://proj.example", agent_name="cna-recs")
+    recs = client.get_recommendations(
+        cloud="azure",
+        rule_id="AZ-NET-002",
+        resource_type="Microsoft.Network/virtualNetworks/subnets",
+        finding_title="Subnet has no NSG",
+    )
+
+    assert [r.text for r in recs] == ["Attach an NSG."]
+
+    project = _RecordingProjectClient.last
+    assert project is not None
+    assert project.endpoint == "https://proj.example"
+    # The prompt agent is named per request, not per client: `agent_name=` on
+    # get_openai_client() targets a *hosted* agent's own endpoint instead.
+    assert project.openai_kwargs == [{}]
+
+    (call,) = project.openai_client.calls
+    assert call["extra_body"] == {
+        "agent_reference": {"name": "cna-recs", "type": "agent_reference"}
+    }
+    assert "AZ-NET-002" in call["input"]
+    assert call["timeout"] > 0
+    # A prompt agent's model is part of its portal-side definition; naming one
+    # at the call site would override server configuration from here.
+    assert "model" not in call
+
+
+def test_run_raises_when_the_response_did_not_complete(monkeypatch):
+    _install_fake_sdk(monkeypatch, _Response(output_text="[]", status="incomplete"))
+    client = FoundryAgentClient(endpoint="https://proj.example", agent_name="cna-recs")
+    with pytest.raises(FoundryAgentError, match="incomplete"):
+        client.get_recommendations(cloud="azure", rule_id="r", resource_type="t", finding_title="f")
+
+
+def test_run_raises_when_the_response_has_no_text(monkeypatch):
+    _install_fake_sdk(monkeypatch, _Response(output=[]))
+    client = FoundryAgentClient(endpoint="https://proj.example", agent_name="cna-recs")
+    with pytest.raises(FoundryAgentError, match="no assistant text"):
+        client.get_recommendations(cloud="azure", rule_id="r", resource_type="t", finding_title="f")
 
 
 # ── RecommendationEngine fallback chain ──────────────────────────────────────

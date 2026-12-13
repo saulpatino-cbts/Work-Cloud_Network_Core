@@ -164,13 +164,14 @@ repos:
   # passed!" — against the locked environment (`uv sync --locked --all-extras
   # --all-groups`, ty 0.0.107, verified 2026-12-12). It reached 0 by fixing
   # the causes, not by widening an ignore list: nothing is suppressed here,
-  # `[tool.ty]` in pyproject.toml still sets no rule overrides, and the two
-  # `# ty: ignore[missing-attribute]` comments in foundry_agent_client.py are
-  # per-line, carry the reason, and cover one upstream packaging defect —
-  # azure-ai-projects 1.0.0's `__init__.py` rebinds `AIProjectClient` to the
-  # unpatched generated class after its `TYPE_CHECKING` import of the patched
-  # one, so no checker can see `.agents`. That the attribute does exist is
-  # asserted against the installed distribution by
+  # `[tool.ty]` in pyproject.toml sets no rule overrides, and the single
+  # `# ty: ignore[missing-attribute]` in foundry_agent_client.py is
+  # per-line, carries its reason, and covers one upstream packaging defect —
+  # azure-ai-projects' `__init__.py` rebinds `AIProjectClient` to the unpatched
+  # generated class after its `TYPE_CHECKING` import of the patched one, so no
+  # checker can see the patched method. Board CORE #228 migrated the call site
+  # from 1.x `.agents` to 2.x `.get_openai_client()`; the defect survived the
+  # major, so two suppressions became one. That the attribute does exist is
   # tests/unit/test_sdk_surface_contract.py, which also fails if a dependency
   # bound ever drifts away from the SDK surface the code calls again — the
   # drift that produced the ten diagnostics this paragraph used to list.

@@ -12,49 +12,43 @@ dependencies = [
     "rich>=15.0.0",
     "boto3>=1.44.19",
     "azure-identity>=1.27.1",
-    # Pinned to 1.x deliberately (board CORE #214). FoundryAgentClient drives
-    # agents.threads / .messages / .runs, which is the 1.x surface; 2.x replaced
-    # it entirely and every one of those calls raises AttributeError against it.
-    # In 1.x, AIProjectClient.agents returns an AgentsClient from the separate
-    # azure-ai-agents package, so that must be declared too — it is what actually
-    # provides the operations.
+    # azure-ai-projects 2.x — the current Foundry Agent Service surface
+    # (board CORE #228, which closed the dated reprieve CORE #214 opened).
     #
-    # The bound had drifted to `>=2.11.0,<3` while this comment still said 1.x,
-    # so the declaration contradicted both the comment and the code. Verified
-    # 2026-12-12 against the actually installed distributions, not from memory:
-    #   * azure-ai-projects 2.11.0 — AIProjectClient.agents is an
-    #     `AgentsOperations`; it has create_version/list/get/sessions and no
-    #     threads, messages or runs attribute at all. Every call in
-    #     foundry_agent_client.py raises AttributeError against it.
-    #   * azure-ai-projects 1.0.0 — AIProjectClient.agents is a property
-    #     returning azure.ai.agents.AgentsClient, whose __init__ assigns
-    #     self.threads / self.messages / self.runs. The code is correct against
-    #     this major and nothing else.
-    # 2.x is not a rename, it is a different protocol: 2.0.0b1 rebuilt agents on
-    # OpenAI's `Responses` API and dropped the azure-ai-agents dependency, and
-    # 2.x addresses an agent by *name* only — there is no lookup that takes an
-    # `asst_...` id. Migrating therefore changes the operator-facing contract,
-    # because FOUNDRY_RECOMMENDATION_AGENT_ID holds an id (see .env.example),
-    # and it cannot be exercised without a live Foundry project, since the
-    # agent, its MCP tools and its instructions all live server-side. So the
-    # bound was corrected to the major the code targets instead.
+    # Why the major moved. The 1.x transport FoundryAgentClient used —
+    # agents.threads / .messages / .runs — is "Agents (classic)"; Microsoft
+    # documents it as deprecated and retiring 2027-03-31, and 1.x has shipped
+    # nothing since 2025-09-12. 2.x is a protocol replacement, not a rename:
+    # AIProjectClient.agents is an AgentsOperations (agent *management*:
+    # create_version / get / list / sessions) with no threads, messages or runs
+    # attribute, and invocation moved to the OpenAI Responses protocol reached
+    # through AIProjectClient.get_openai_client(). cna/ai_engine/
+    # foundry_agent_client.py was rewritten onto that protocol in the same
+    # change set, so the bound and the call site move together.
     #
-    # THIS IS A DATED REPRIEVE, NOT A RESTING PLACE. Microsoft documents the
-    # threads/runs/messages surface ("Agents (classic)") as deprecated and
-    # retiring 2027-03-31, and azure-ai-projects 1.x has shipped nothing since
-    # 2025-09-12. Tracked as board CORE #228. When that migration happens it is
-    # a change to runtime-contract item 4 in CLAUDE.md (the env var stops being
-    # an id), so it needs sibling issues in both appliance repositories.
+    # azure-ai-agents is deliberately gone. It was declared only because 1.x's
+    # AIProjectClient.agents returned an azure.ai.agents.AgentsClient; 2.x
+    # dropped that dependency and nothing in this repository imports the
+    # package any more.
     #
-    # Sources read 2026-12-12: the azure-ai-projects CHANGELOG 2.0.0b1/2.0.0b4
-    # entries, https://github.com/Azure/azure-sdk-for-python/blob/main/sdk/ai/azure-ai-projects/CHANGELOG.md
-    # and https://learn.microsoft.com/azure/foundry-classic/agents/concepts/threads-runs-messages
-    # for the retirement date.
+    # The floor is 2.3.0, not 2.0.0: hosted agents are GA from 2.3.0, and from
+    # that release the service no longer requires the
+    # `Foundry-Features: HostedAgents=V1Preview` header — so no preview opt-in
+    # is needed for a GA agent invocation.
+    #
+    # Verified 2026-12-12 against the installed azure-ai-projects 2.10.0, not
+    # from memory: AIProjectClient.get_openai_client() returns an openai.OpenAI
+    # bound to `{endpoint}/openai/v1` with a bearer-token provider over the
+    # supplied credential, and hasattr(project.agents, "threads") is False.
+    # Sources read the same day:
+    # https://learn.microsoft.com/azure/foundry/agents/how-to/migrate
+    # https://learn.microsoft.com/azure/foundry/agents/how-to/migrate-hosted-agent-preview
+    # https://learn.microsoft.com/azure/foundry-classic/agents/concepts/threads-runs-messages
+    #
     # tests/unit/test_sdk_surface_contract.py asserts at runtime that the
-    # installed azure-ai-projects really exposes agents.threads/.messages/
-    # .runs, so this bound cannot drift off 1.x unnoticed again.
-    "azure-ai-projects>=1.0.0,<2",        # Foundry Agent Service: recommendation enrichment
-    "azure-ai-agents>=1.1.0,<2",         # provides AIProjectClient.agents in 1.x
+    # installed azure-ai-projects really exposes the surface the call site
+    # drives, so this bound cannot drift away from the code again.
+    "azure-ai-projects>=2.3.0,<3",        # Foundry Agent Service: recommendation enrichment
     "azure-mgmt-network>=33.2.0",
     "azure-mgmt-resource>=26.0.0",
     "azure-mgmt-subscription>=3.1.1",
@@ -216,8 +210,9 @@ addopts = "-ra -q"
 # Type checking. Matches the ruff posture: project source only, no widened
 # ignore lists. `ty check` is green and GATING as of board CORE #214 — in
 # `300-test-codebase`'s `test` job and in the pre-commit hook. It got there by
-# fixing causes; nothing here suppresses a rule, and the only two suppressions
-# in the tree are per-line with their reason (foundry_agent_client.py).
+# fixing causes; nothing here suppresses a rule, and the only suppression in
+# the tree is per-line with its reason (foundry_agent_client.py — one
+# azure-ai-projects packaging defect that survived the 1.x -> 2.x migration).
 #
 # python-version is 3.11 because that is this package's `requires-python`
 # floor: the CLI is installable by consumers on 3.11 even though every image

@@ -10,19 +10,27 @@ survived a major bump. Three more of the same kind were live at the same time
 (`azure-mgmt-monitor`, `azure-mgmt-managementgroups`,
 `azure-mgmt-costmanagement`).
 
-Why this is a test and not a type-checker rule: `ty check cna/` catches the
-*static* half, but only for code it can resolve. It missed nothing here by
-luck — azure-ai-projects 1.0.0's generated `__init__.py` rebinds
-`AIProjectClient` to the unpatched generated class after the `TYPE_CHECKING`
-import of the patched one, so the checker cannot see `.agents` at all and that
-call site carries a narrow, documented suppression. A suppression is only safe
-if something else asserts the fact it hides, which is what
-``test_declared_sdk_surface_exists`` does: it builds the real client objects
-from the real installed distributions and reads the real attributes.
+Board CORE #228 then resolved that contradiction the other way: the client was
+migrated onto the 2.x Responses protocol and the bound moved to `>=2.3.0,<3`.
+The probe below moved with it, and it asserts both halves — that the 2.x
+surface the code now calls is present, and that the retired 1.x surface is
+*not*. The negative half is what keeps this test able to fail if the surface
+moves again: a probe that only checked `get_openai_client` would keep passing
+on a hypothetical package that still carried threads, and so would not notice a
+downgrade back to 1.x, where `get_openai_client` also exists.
 
-Everything here is offline. Azure SDK clients do no I/O in ``__init__``, and the
-credential below raises if anything asks it for a token, so a probe that tried
-to reach the network would fail loudly rather than pass slowly.
+Why this is a test and not a type-checker rule: `ty check` catches the *static*
+half, but only for code it can resolve, and only for the installed
+distribution's shape — it says nothing about which version `pyproject.toml`
+permits. `test_installed_version_satisfies_every_declared_bound` is the half no
+checker covers.
+
+Everything here is offline. Azure SDK clients do no I/O in ``__init__``, the
+OpenAI client `get_openai_client()` builds does no I/O either (the credential
+is wrapped in a bearer-token provider that is called per request, not at
+construction), and the credential below raises if anything asks it for a token,
+so a probe that tried to reach the network would fail loudly rather than pass
+slowly.
 """
 
 from __future__ import annotations
@@ -51,19 +59,45 @@ _FAKE_ENDPOINT = "https://surface-probe.invalid"
 
 
 def _probe_foundry_agents() -> None:
-    """cna/ai_engine/foundry_agent_client.py drives the 1.x agents surface."""
+    """cna/ai_engine/foundry_agent_client.py drives the 2.x Responses surface.
+
+    The client makes exactly two SDK calls: `AIProjectClient.get_openai_client()`
+    and `responses.create(...)` on what it returns. Both are asserted here
+    against the real installed distribution.
+    """
     from azure.ai.projects import AIProjectClient
 
     project = AIProjectClient(endpoint=_FAKE_ENDPOINT, credential=_NoNetworkCredential())
-    agents = project.agents
-    for operation_group in ("threads", "messages", "runs"):
-        assert hasattr(agents, operation_group), (
-            f"AIProjectClient.agents has no `.{operation_group}`. "
-            "foundry_agent_client.py calls it; azure-ai-projects 2.x removed it "
-            "in favour of the OpenAI Responses protocol. Either the bound moved "
-            "off 1.x or the client was not migrated with it."
+
+    assert callable(getattr(project, "get_openai_client", None)), (
+        "AIProjectClient has no callable `.get_openai_client`. "
+        "foundry_agent_client.py reaches the agent through it; it is the "
+        "2.x entry point to the OpenAI Responses protocol."
+    )
+    openai_client = project.get_openai_client()
+    assert callable(getattr(openai_client.responses, "create", None)), (
+        "the OpenAI client from `get_openai_client()` has no callable "
+        "`.responses.create`; foundry_agent_client.py invokes the agent with it."
+    )
+
+    # The retired half. `agents` still exists in 2.x, but as AgentsOperations —
+    # agent *management*, not invocation. If any of these three reappears on it,
+    # the installed package is 1.x (or the service brought classic back) and the
+    # bound has drifted away from the code again, which is the exact failure
+    # CORE #214 recorded.
+    for retired in ("threads", "messages", "runs"):
+        assert not hasattr(project.agents, retired), (
+            f"AIProjectClient.agents has `.{retired}` again. That is the "
+            "'Agents (classic)' surface azure-ai-projects 2.x removed and board "
+            "CORE #228 migrated off. Either the installed distribution is 1.x "
+            "or the declared bound moved backwards."
         )
-    assert callable(agents.runs.create_and_process)
+    # The management surface the 2.x client really is, asserted positively so
+    # the negative check above cannot pass merely because `agents` vanished.
+    assert callable(getattr(project.agents, "create_version", None)), (
+        "AIProjectClient.agents has no `.create_version`; that is the 2.x "
+        "AgentsOperations surface, so this is neither 1.x nor 2.x as shipped."
+    )
 
 
 def _probe_management_groups() -> None:
@@ -169,11 +203,6 @@ class SdkSurface:
 SDK_SURFACES: tuple[SdkSurface, ...] = (
     SdkSurface(
         distribution="azure-ai-projects",
-        call_sites=("cna/ai_engine/foundry_agent_client.py",),
-        probe=_probe_foundry_agents,
-    ),
-    SdkSurface(
-        distribution="azure-ai-agents",
         call_sites=("cna/ai_engine/foundry_agent_client.py",),
         probe=_probe_foundry_agents,
     ),

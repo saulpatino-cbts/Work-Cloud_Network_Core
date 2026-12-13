@@ -30,6 +30,100 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`FoundryAgentClient` is migrated to the `azure-ai-projects` 2.x surface, and
+  `azure-ai-agents` is gone (#228, closing the dated reprieve CORE #214 recorded).**
+  The 1.x transport — create a thread, post a user message, create and poll a run,
+  then scan the thread's messages for the latest assistant text, with a best-effort
+  thread delete in a `finally` — is "Agents (classic)". Microsoft documents it as
+  deprecated and retiring 2027-03-31, `azure-ai-projects` 1.x has shipped nothing
+  since 2025-09-12, and nothing would have announced the retirement: every failure
+  path here raises `FoundryAgentError`, so `RecommendationEngine` would have degraded
+  silently to `MCPRouter` and then to the offline library, on every finding, forever.
+
+  2.x is a protocol replacement, not a rename. `AIProjectClient.agents` still exists
+  but is an `AgentsOperations` — agent *management* (`create_version`, `get`, `list`,
+  sessions) — with no `threads`, `messages` or `runs` attribute at all. Invocation
+  moved to the OpenAI Responses protocol, reached through
+  `AIProjectClient.get_openai_client()`. The whole transport is now one
+  `responses.create(input=..., extra_body={"agent_reference": {...}}, timeout=...)`:
+  no thread, nothing to poll, nothing to clean up, and `_latest_assistant_text` is
+  replaced by `_response_text`, which prefers the SDK's `output_text` aggregation and
+  falls back to walking `response.output` message blocks. `azure-ai-agents` is removed
+  from `pyproject.toml` and `uv.lock`; it was only ever declared because 1.x's
+  `AIProjectClient.agents` returned an `azure.ai.agents.AgentsClient`, and nothing
+  imports it now. The bound is `azure-ai-projects>=2.3.0,<3` — the floor is 2.3.0, not
+  2.0.0, because hosted agents are GA from 2.3.0 and the service stopped requiring the
+  `Foundry-Features: HostedAgents=V1Preview` header there, so no preview opt-in is
+  needed.
+
+  No model id moved with it, and none was introduced. A prompt agent's model belongs to
+  its portal-side definition; naming one in `responses.create` would override server
+  configuration from a call site, which this repository forbids. A test asserts the
+  call carries no `model` key.
+
+  The agent is named per *request*, not per client. `get_openai_client(agent_name=...)`
+  exists in 2.x but points the client at a **hosted** agent's own dedicated endpoint
+  (`{endpoint}/agents/{name}/endpoint/protocols/openai`), which a portal-configured
+  prompt agent does not have; `extra_body["agent_reference"]` against the project
+  endpoint is the documented path for this kind of agent.
+
+  **This is a change to runtime-contract item 4 in `CLAUDE.md`, and both appliances are
+  affected.** 2.x has no lookup that accepts an `asst_...` id, so
+  `FOUNDRY_RECOMMENDATION_AGENT_ID` stops being an id. The current spelling is
+  `FOUNDRY_RECOMMENDATION_AGENT_NAME`; the old name is still read as a deprecated
+  alias, so an appliance that has not been redeployed keeps working if its value is
+  already a name. A value still *shaped* like an id is rejected with a message naming
+  the variable and saying what to put there — rejecting is the only honest option,
+  because sending an id where the service expects a name fails server-side with
+  something far less legible, and that failure would vanish into the generic fallback
+  warning. Sibling issues are open in both appliance repositories.
+
+  Sources read 2026-12-12 and recorded at the bound:
+  <https://learn.microsoft.com/azure/foundry/agents/how-to/migrate>,
+  <https://learn.microsoft.com/azure/foundry/agents/how-to/migrate-hosted-agent-preview>,
+  <https://learn.microsoft.com/azure/foundry-classic/agents/concepts/threads-runs-messages>.
+
+  **Not verified against a live Foundry project.** The agent, its MCP tools and its
+  instructions all live server-side, and this repository has no Foundry project to call.
+  Everything below is offline: the SDK surface is read off the real installed
+  distribution, and the transport shape is asserted against a recording double. Whether
+  a real portal agent answers the prompt with the required JSON array is unproven, as it
+  was for the 1.x code this replaces.
+
+- **`tests/unit/test_sdk_surface_contract.py` now pins the 2.x surface, in both
+  directions (#228).** `_probe_foundry_agents` asserts the positives the call site
+  needs — a callable `AIProjectClient.get_openai_client`, and a callable
+  `.responses.create` on what it returns — and also that `project.agents` does **not**
+  carry `threads`, `messages` or `runs`. The negative half is what keeps the test able
+  to fail if the surface moves again: `get_openai_client` exists in 1.x too, so a probe
+  that only checked the positive would not notice a downgrade back to the retired
+  major. It still builds the real client from the real installed distribution with a
+  credential that raises if anything asks it for a token, so a probe that reached the
+  network would fail loudly rather than pass slowly. The `azure-ai-agents` row is
+  removed from `SDK_SURFACES` with the dependency. Verified against both the locally
+  installed 2.10.0 and the locked 2.12.0.
+
+  `tests/unit/test_foundry_agent_client.py` gains the regression guard for the
+  transport itself: a recording double in place of `AIProjectClient` asserts that one
+  `responses.create` carries the agent *name* in `extra_body["agent_reference"]`, that
+  `get_openai_client()` is called with no `agent_name`, and that no `model` is passed.
+  Reintroduce a thread, a message and a polled run and there is no `responses.create`
+  to record, so it fails.
+
+- **One `# ty: ignore` where there were two, and the reason changed (#228).** The 1.x
+  call site carried two `missing-attribute` suppressions on `.agents`. 2.x did not fix
+  the upstream packaging defect behind them: `azure/ai/projects/__init__.py` still
+  imports `from ._patch import *` only under `if TYPE_CHECKING:`, then rebinds
+  `AIProjectClient` unconditionally from `._client`, so a checker resolves the
+  generated class and cannot see the patched `get_openai_client` even though
+  `_patch.pyi` declares it. One per-line `# ty: ignore[missing-attribute]` remains,
+  with the reason at the call site, and the attribute's real existence is asserted
+  against the installed distribution by the surface contract test. The rule is spelled
+  `missing-attribute`, which is what the **pinned** `ty==0.0.107` calls it; a newer ty
+  renamed it to `unresolved-attribute`, and a local checkout running an older or newer
+  binary than the pin will disagree about the name. `ty check` is back at "All checks
+  passed!" under the pinned version.
+
 - **Both module permission lists are rebuilt from the calls the code actually makes
   (#192).** `cna/modules/network/module.yaml` and `cna/modules/security/module.yaml`
   were stale in both directions. The network list named `ec2:DescribeVpnConnections`,

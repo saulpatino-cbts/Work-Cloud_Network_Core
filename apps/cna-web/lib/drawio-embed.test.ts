@@ -42,10 +42,27 @@ function message(over: Partial<Parameters<typeof receiveDrawioMessage>[0]> = {})
 describe("the editor URL", () => {
   it("is relative, so the editor can only ever be same-origin", () => {
     const url = drawioEditorUrl();
-    expect(url.startsWith(`${DRAWIO_BASE_PATH}/?`)).toBe(true);
+    expect(url.startsWith(`${DRAWIO_BASE_PATH}/index.html?`)).toBe(true);
     expect(url).not.toMatch(/^[a-z]+:/i);
     expect(url).not.toContain("//");
-    expect(drawioStandaloneUrl()).toBe(`${DRAWIO_BASE_PATH}/`);
+    expect(drawioStandaloneUrl()).toBe(`${DRAWIO_BASE_PATH}/index.html`);
+  });
+
+  it("names the entry document, because Next.js serves public/ by exact path", () => {
+    // `/drawio/` is a 404 under the standalone server even though it works
+    // behind any ordinary static server: a difference that would only show up
+    // in the appliance.
+    expect(drawioEditorUrl()).toContain("/index.html?");
+    expect(drawioStandaloneUrl().endsWith("/index.html")).toBe(true);
+  });
+
+  it("is let out of the app's blanket X-Frame-Options: DENY, and no wider", () => {
+    const config = readFileSync(
+      fileURLToPath(new URL("../next.config.ts", import.meta.url)),
+      "utf8",
+    );
+    expect(config).toContain('source: "/drawio/(.*)"');
+    expect(config).toMatch(/source: "\/drawio\/\(\.\*\)",\s*\n\s*headers: \[\{ key: "X-Frame-Options", value: "SAMEORIGIN" \}\],/);
   });
 
   it("asks the bundle for the handshake and for every offline flag", () => {
@@ -60,7 +77,7 @@ describe("the editor URL", () => {
   });
 
   it("accepts a different base path without becoming absolute", () => {
-    expect(drawioEditorUrl("/vendor/drawio")).toMatch(/^\/vendor\/drawio\/\?embed=1/);
+    expect(drawioEditorUrl("/vendor/drawio")).toMatch(/^\/vendor\/drawio\/index\.html\?embed=1/);
   });
 });
 

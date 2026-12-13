@@ -48,6 +48,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   make the app report itself offline, disabling remote export, the realtime cache and the
   peer-to-peer collaboration script. The embed URL now carries `offline=1&stealth=1&lockdown=1`
   alongside the existing `embed=1&proto=json` handshake.
+  Two things only a real build could have caught, and both were: Next.js serves `public/`
+  by **exact path** and redirects `/drawio/` rather than resolving it to `index.html`, so
+  the iframe names the entry document explicitly — the directory form works behind any
+  ordinary static server and 404s in the appliance, the worst kind of difference; and
+  `next.config.ts` applies `X-Frame-Options: DENY` to every route, which would have
+  stopped the browser rendering the editor at all, so `/drawio/(.*)` gets `SAMEORIGIN`
+  and nothing wider. Both were then re-verified by framing the editor from the real
+  `output: "standalone"` server with external DNS blocked: the handshake completed, SVG
+  came back, no 404 was served and no CSP violation was raised.
   **Enforcement, not just removal.** `middleware.ts` drops `https://embed.diagrams.net`
   from `frame-src` and sends `/drawio` a policy of its own in which *every* directive
   resolves to this origin and no host source appears anywhere — so a future draw.io release

@@ -72,14 +72,23 @@ export const DRAWIO_EMBED_PARAMS = Object.freeze([
   "lockdown=1",
 ]);
 
+/**
+ * The bundle's entry document, named explicitly rather than relying on a
+ * directory index. Next.js serves `public/` by exact path and does not
+ * resolve `/drawio/` to `/drawio/index.html`, so the directory form would be
+ * a 404 in the image while working behind any ordinary static server — the
+ * worst kind of difference between development and the appliance.
+ */
+const DRAWIO_ENTRY = "index.html";
+
 /** Relative URL of the embedded editor. Relative, so it is same-origin by construction. */
 export function drawioEditorUrl(basePath: string = DRAWIO_BASE_PATH): string {
-  return `${basePath}/?${DRAWIO_EMBED_PARAMS.join("&")}`;
+  return `${basePath}/${DRAWIO_ENTRY}?${DRAWIO_EMBED_PARAMS.join("&")}`;
 }
 
 /** Relative URL of the editor opened as a full page in a new tab. */
 export function drawioStandaloneUrl(basePath: string = DRAWIO_BASE_PATH): string {
-  return `${basePath}/`;
+  return `${basePath}/${DRAWIO_ENTRY}`;
 }
 
 /** What the host should do with one message from the editor frame. */

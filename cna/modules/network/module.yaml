@@ -8,47 +8,57 @@ description: >
   peering connections, and Cloud WAN / Virtual WAN.
 depends_on: []
 required_permissions:
+  # Every action the code can call, derived from the call sites, not maintained
+  # by hand. This is a union, not a least-privilege grant: it includes the
+  # opt-in depth collectors, which the appliances put behind their own switches
+  # (see New-CnaAwsAssessmentRole.ps1 for the base/optional split a customer
+  # role actually uses).
+  # `tests/unit/test_discovery_is_read_only.py` rebuilds this list from the
+  # boto3 call sites under this module (resolving each receiver back to its
+  # `.client("<service>")` string) and from botocore's own service models,
+  # and fails on drift in either direction. Every action is read-only:
+  # discovery never creates, tags or deletes anything in the assessed
+  # account. Edit the code, then run the test; do not edit this list alone.
   aws:
-    - ec2:DescribeVpcs
-    - ec2:DescribeSubnets
-    - ec2:DescribeRouteTables
+    - ce:GetCostAndUsage
+    - cloudwatch:GetMetricStatistics
+    - directconnect:DescribeConnections
+    - ec2:DescribeFlowLogs
     - ec2:DescribeInternetGateways
     - ec2:DescribeNatGateways
-    - ec2:DescribeTransitGateways
+    - ec2:DescribeNetworkAcls
+    - ec2:DescribeRegions
+    - ec2:DescribeRouteTables
+    - ec2:DescribeSecurityGroups
+    - ec2:DescribeSubnets
     - ec2:DescribeTransitGatewayAttachments
-    - ec2:DescribeTransitGatewayRouteTables
+    - ec2:DescribeTransitGateways
     - ec2:DescribeVpcPeeringConnections
-    - ec2:DescribeVpnConnections
+    - ec2:DescribeVpcs
     - ec2:DescribeVpnGateways
-    - ec2:DescribeCustomerGateways
-    - directconnect:DescribeConnections
-    - directconnect:DescribeVirtualInterfaces
-    - networkmanager:GetNetworkTopology
-    # BUILD-01 surpass-depth collectors (read-only, plus the one bounded
-    # create/delete pair for the Reachability Analyzer flagship).
-    - cloudwatch:GetMetricStatistics          # C1 network metrics
-    - cloudwatch:GetMetricData                # C1 (batch form)
-    - ec2:DescribeFlowLogs                    # C2 flow-log analysis
-    - logs:StartQuery                         # C2 CloudWatch Logs Insights (bounded)
-    - logs:GetQueryResults                    # C2
-    - ec2:SearchTransitGatewayRoutes          # C3 TGW route analysis
-    - ce:GetCostAndUsage                      # C4 Cost Explorer (30/60/90-day, bounded)
-    # C6 FLAGSHIP Reachability Analyzer — creates and then DELETES a billable
-    # path+analysis per tested pair (teardown is mandatory and automatic).
-    - ec2:CreateNetworkInsightsPath
-    - ec2:StartNetworkInsightsAnalysis
-    - ec2:DescribeNetworkInsightsAnalyses
-    - ec2:DeleteNetworkInsightsAnalysis
-    - ec2:DeleteNetworkInsightsPath
+    - ec2:SearchTransitGatewayRoutes
+    - logs:GetQueryResults
+    - logs:StartQuery
+    - network-firewall:DescribeFirewall
+    - network-firewall:DescribeLoggingConfiguration
+    - network-firewall:ListFirewalls
+    - organizations:ListAccounts
+    - sts:AssumeRole
+    - sts:GetCallerIdentity
+    - wafv2:GetWebACL
+    - wafv2:ListResourcesForWebACL
+    - wafv2:ListWebACLs
   azure:
-    - Microsoft.Network/virtualNetworks/read
-    - Microsoft.Network/virtualNetworks/subnets/read
-    - Microsoft.Network/routeTables/read
-    - Microsoft.Network/virtualHubs/read
-    - Microsoft.Network/virtualWans/read
-    - Microsoft.Network/expressRouteCircuits/read
-    - Microsoft.Network/virtualNetworkGateways/read
-    - Microsoft.Network/localNetworkGateways/read
+    # Pinned to cna/modules/network/discovery/azure_permissions.py, which is
+    # where Azure's RBAC facts are resolved at runtime. `*/read` is exactly
+    # the built-in Reader role and covers every ARM call discovery makes.
+    # The three POST actions below are optional: Reader cannot match an
+    # `.../action` operation, and without them discovery still completes
+    # with only the gateway BGP fields left empty.
+    - "*/read"
+    - Microsoft.Network/virtualNetworkGateways/getBgpPeerStatus/action
+    - Microsoft.Network/virtualNetworkGateways/getLearnedRoutes/action
+    - Microsoft.Network/virtualNetworkGateways/getAdvertisedRoutes/action
 ai_recommendations_enabled: true
 framework_mappings:
   - name: AWS Well-Architected Framework

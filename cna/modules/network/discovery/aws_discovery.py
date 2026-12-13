@@ -260,9 +260,8 @@ class AWSDiscovery:
             topo.waf_web_acls = self._collect_waf_web_acls(session, account_id, region)
             # BUILD-01 surpass-depth collectors (metrics, flow-log analysis, TGW
             # route analysis). Each degrades to its own records/notes and never
-            # fails the region; reachability (C6, billable) is opt-in and run by
-            # the caller, not here. Guarded so a depth-collector fault never
-            # loses the topology already collected above.
+            # fails the region. Guarded so a depth-collector fault never loses
+            # the topology already collected above.
             if self.opts.collect_surpass_depth:
                 self._collect_surpass_depth(session, ec2, topo, account_id, region)
         except botocore.exceptions.ClientError as e:
@@ -288,8 +287,7 @@ class AWSDiscovery:
 
         Metrics (C1), flow-log analysis (C2) and TGW route analysis (C3). Each
         is wrapped so a single collector fault degrades that capability with a
-        logged warning rather than losing the region. Reachability (C6) is not
-        run here — it creates billable resources and is invoked explicitly.
+        logged warning rather than losing the region. All are read-only.
         """
         from cna.modules.network.discovery.aws_cost import AWSNetworkCost  # noqa: F401 (type ref)
         from cna.modules.network.discovery.aws_metrics import AWSMetricsCollector, _Target

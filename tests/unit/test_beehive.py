@@ -2,7 +2,7 @@
 
 Synthetic topology only. Covers graph building (nodes/edges/ports, cross-source
 peering), the renderer (note tree, graph.json round-trip, wiki-link audit),
-pipeline modes, and observed-only edges (no reachable edge without a C6 result).
+pipeline modes, and observed-only edges (no edge claims live reachability).
 """
 
 from __future__ import annotations
@@ -13,7 +13,6 @@ import zipfile
 
 from cna.core.topology_schema import (
     VPC,
-    AWSReachabilityPath,
     AWSRegionTopology,
     AWSTopology,
     AzureSubscriptionTopology,
@@ -139,21 +138,16 @@ class TestGraphBuild:
 
 
 class TestObservedOnly:
-    def test_no_reachable_edge_without_c6_result(self):
-        g = build_network_graph(aws=_aws_topology())
-        assert not any(e.kind == "reachable" for e in g.edges)
+    def test_no_edge_claims_live_reachability(self):
+        """Discovery is read-only, so it runs no path test and proves no path.
 
-    def test_reachable_edge_only_from_c6(self):
-        aws = _aws_topology()
-        aws.regions[0].reachability_paths = [
-            AWSReachabilityPath(
-                name="web->rds", source="eni-a", destination="eni-b", reachable=True
-            )
-        ]
-        g = build_network_graph(aws=aws)
-        reach = [e for e in g.edges if e.kind == "reachable"]
-        assert len(reach) == 1
-        assert reach[0].observed is True
+        The graph may only carry configured connectivity. The collector that
+        produced `kind="reachable"` edges created and deleted resources in the
+        assessed account and was removed (CORE ARCH-02); nothing may reintroduce
+        an edge that asserts a live-verified path.
+        """
+        g = build_network_graph(aws=_aws_topology(), azure=_azure_topology())
+        assert not any(e.kind == "reachable" for e in g.edges)
 
 
 class TestRenderer:

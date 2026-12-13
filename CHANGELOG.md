@@ -42,7 +42,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `isLocalAdmin`, loading credential material into server memory on every request to a page
   a CLIENT may open. Findings, documents and discovery rows are no longer read at all for a
   viewer without `engagement:readInternal`, and unpublished deliverables are excluded in SQL
-  for them. **No contract item changes and no appliance action is required.**
+  for them. A second suite, `lib/engagement-overview-query.guard.test.ts`, drives the real
+  overview page with Prisma and the gate mocked and asserts on the *query arguments*, because
+  the builder tests cannot see the SQL layer and the two can drift apart silently: it pins
+  that a CLIENT causes exactly one engagement query, that its `deliverables.where` is
+  `{ publishedAt: { not: null } }`, that findings, documents and the discovery job are not
+  queried at all, and — bluntly, for every role — that no Prisma argument the page builds
+  mentions `user`, `members` or anything `password`-shaped, so the removed `include` cannot
+  come back unnoticed. The dashboard query is an explicit `select` rather than an `include`
+  for the same reason. **No contract item changes and no appliance action is required.**
 
 - **`cna-web` can no longer log an inbound request header that was not allow-listed
   (#219).** The AWS appliance's CloudFront distribution now stamps a generated secret onto

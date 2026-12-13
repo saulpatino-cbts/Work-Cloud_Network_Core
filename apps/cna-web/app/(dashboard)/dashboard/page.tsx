@@ -16,10 +16,19 @@ export default async function DashboardPage() {
   // they are read at all. Selecting the membership row here is what makes the
   // per-card decision possible; it was not fetched before, which is why every
   // member saw every number.
+  //
+  // The query is an explicit `select`, not an `include`: the card view model
+  // deliberately does not extend the row, so a field added here would have to
+  // be carried across by hand rather than arriving by a spread nobody noticed.
   const rows = await prisma.engagement.findMany({
     where: { members: { some: { userId } } },
-    include: {
-      _count: { select: { findings: true, documents: true } },
+    select: {
+      id:        true,
+      name:      true,
+      clientOrg: true,
+      status:    true,
+      updatedAt: true,
+      _count:  { select: { findings: true, documents: true } },
       members: { where: { userId }, select: { role: true } },
     },
     orderBy: { updatedAt: "desc" },

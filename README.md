@@ -304,8 +304,20 @@ storage policy, deployment, or live-cloud verification is performed by this loca
   change set — see [`CLAUDE.md`](CLAUDE.md).
 - **Numbered workflows.** Workflows use numeric bands shared by the core and both appliances:
   `000` bootstrap, `100` validation, `200` build and deploy, `300` test, release, and operations.
-  The core keeps `200`, `300`, `310` and `370`; the appliances keep the rest. Within a band, the
-  number is stable — reference workflows by filename, not by position, and never renumber.
+  The core keeps `200`, `300`, `310`, `370`, `380` and `390`; the appliances keep the rest. Within
+  a band, the number is stable — reference workflows by filename, not by position, and never
+  renumber.
+- **`370` fails closed, and the runbook sits next to the guards.** The weekly Docker Hub cleanup
+  (`.github/workflows/370-registry-cleanup.yml`) refuses to prune, and fails the run, rather than
+  risk deleting the cosign signature of a live image — a keyless signature cannot be regenerated
+  without re-running the build, and losing one breaks both appliances' pre-deploy verification.
+  Four guards can refuse, and the **refusal-modes block at the top of that workflow** is the
+  runbook: it names each one, what it means and what to do, and every `::error::` line carries a
+  pointer back to it. A `workflow_dispatch` with `dry_run=true` reproduces every refusal with no
+  deletion risk, because both completeness guards run before `dry_run` is read. A *scheduled* run
+  that fails **or is skipped** files, or comments on, one deduplicated issue here: a skipped run
+  reports success, which is how `370` ran green from 2026-10-26 onward without ever once
+  completing a cleanup. Anything longer-form than that block belongs in the Wiki.
 - **Never hardcode a value at a call site.** Regions, endpoints, account IDs, and every other
   environment-specific value is *declared* — as a `DiscoveryOptions` field, a named module-level
   constant, or a setting — and resolved at runtime, most specific source first. That is the point

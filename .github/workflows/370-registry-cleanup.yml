@@ -17,6 +17,88 @@ name: "370 · Docker Hub Registry Cleanup"
 # A second pass then removes the cosign signatures and attestations whose
 # subject image no longer exists (T-718). They are ordinary tags to every API
 # that lists this repository, so nothing else would ever reclaim them.
+#
+# ── Refusal modes: what a red 370 means, and what an operator does ──────────
+# CORE #241 item 1. Every guard in this file fails CLOSED: it prunes nothing
+# and fails the run. That is the right trade — a skipped cleanup costs storage,
+# a wrong one costs deployability — but it has a cost of its own. This is a
+# WEEKLY job, so once a guard fires the run stays red, and tag growth resumes,
+# until a human looks. The `report-outcome` job at the end of this file is what
+# makes that visible.
+#
+# The commonest "did not clean up" state is not red at all. When
+# DOCKERHUB_PERSONAL_USERNAME is unset the cleanup job is SKIPPED and the whole
+# run reports success. That is not hypothetical: every scheduled run through
+# 2026-10-19 failed and every one since 2026-10-26 was skipped, so 370 has
+# never once completed a cleanup and nothing ever said so.
+#
+# The four refusals, and the action for each:
+#
+# 1. "no usable integer 'count'"  (fetch_all_tags)
+#    MEANS: the listing returned HTTP 200 but carried no integer `count`, so
+#      the walk cannot be corroborated and a truncated page set is
+#      indistinguishable from a complete one. The listing did not corroborate.
+#    LIKELY CAUSE: Docker Hub changed the `paginated_tags` schema, or an
+#      intermediary rewrote the response.
+#    DO: compare the logged URL and body against
+#      https://docs.docker.com/reference/api/hub/latest/schemas/page/ . If
+#      `count` moved or changed type, fix the reader here.
+#    DO NOT: drop or soften the corroboration to get a green run — it is the
+#      only thing in this step that can see a short page set. This refusal is
+#      deterministic, so re-running changes nothing.
+#
+# 2. "Truncated tag listing: walked N tags but the listing reports M"
+#    MEANS: the walk ended short of the listing's own total. Tags that went
+#      unread look deleted, and their cosign signatures would be pruned while
+#      the image is still live — unrecoverable, because a keyless signature
+#      cannot be regenerated without re-running the build.
+#    LIKELY CAUSE: Hub truncated or dropped a page. Investigate Hub, not this
+#      workflow.
+#    DO: re-run once and see whether N and M move. A transient backend blip
+#      clears; a schema or pagination change does not. Walking MORE than
+#      `count` is the benign direction and never trips this.
+#    DO NOT: lower `page_size`, widen the comparison, or trust the short list.
+#
+# 3. "...does not carry every digest the deployment catalog names"
+#    (orphan_candidates) — THE ONE MOST LIKELY TO BE A FALSE ALARM.
+#    MEANS: a digest from `.deployment-catalog/latest-build.json`'s `digests{}`
+#      was not among the digests the listing resolved. A complete listing
+#      cannot be missing one, so the listing is being called wrong.
+#    LIKELY CAUSE, in this order:
+#      a. The comparison itself. This step assumes Hub's per-tag `digest` is
+#         the same index digest that `docker/build-push-action` reported into
+#         `digests{}`. That equality is REASONED FROM DOCUMENTATION AND HAS
+#         NEVER BEEN OBSERVED for this repository — CORE #241 item 2, still
+#         open. If it is false, this fires on the first run and every run
+#         after, and nothing is wrong with Hub at all.
+#      b. Someone deleted a protected tag by hand.
+#      c. A genuinely stale, filtered or head-truncated listing.
+#    DO: dispatch with `dry_run=true` FIRST. Both completeness refusals run
+#      BEFORE `DRY_RUN` is read, so a dry run reproduces them with zero
+#      deletion risk, and the message names the missing digests. Compare one
+#      against the same tag's `digest` in the listing. If they differ only in
+#      form, the comparison is the bug — fix it here and close CORE #241
+#      item 2 with the observation.
+#    DO NOT: delete the catalog cross-check. Its reach is narrow (the comment
+#      at the check itself says exactly how narrow) but it is not redundant.
+#
+# 4. "N signatures look orphaned, over the MAX_ORPHAN_DELETIONS ceiling"
+#    MEANS: the pass wanted to delete more derived tags than the blast-radius
+#      bound allows. The ceiling is not a correctness check; it bounds what
+#      the cases guards 1-3 cannot see are allowed to cost.
+#    EXPECTED ONCE: see the basis recorded next to MAX_ORPHAN_DELETIONS below.
+#      Because 370 has never completed a cleanup, the first successful run has
+#      a large one-off backlog and is expected to trip this.
+#    DO: dispatch with `dry_run=true` and read N. If N is close to the backlog
+#      that basis predicts, this is the one-off: raise the ceiling for a single
+#      manual run, let it drain, then put it back. If N is large and does NOT
+#      match, the listing changed — treat it as refusal 2.
+#    DO NOT: leave the ceiling raised. The steady-state number is tens.
+#
+# This block is deliberately the short form, kept beside the guards it
+# describes so that it is read at the moment the run goes red. Anything longer
+# — a full incident write-up, Hub API notes — belongs in the GitHub Wiki;
+# CLAUDE.md permits no new markdown file in this repository.
 
 on:
   workflow_dispatch:
@@ -55,6 +137,36 @@ env:
   # just deleted, which is tens; anything in the hundreds means the listing,
   # not the repository, changed. Fail loudly and let a human look. Raising it
   # is a deliberate act, which is the intended friction.
+  #
+  # BASIS for 200, and what it is NOT (CORE #241 item 3, recorded 2026-12-12).
+  # The live backlog could NOT be measured. `hybridcloudworks/cna` is a private
+  # repository — 542314b8's own notes call it that — so an unauthenticated GET
+  # of the tag listing returns HTTP 404 and there is no read-only way to count
+  # it from outside. 200 therefore stays a judgement about the steady state,
+  # not a measurement of it, and it is left unchanged.
+  #
+  # What IS counted, from this repository's history rather than from Hub:
+  #   * `200-build-images` has published 44 times since 2026-10-26, the first
+  #     date cosign signing actually succeeded. Signing landed 2026-10-03
+  #     (T-703) but failed UNAUTHORIZED on every run until 542314b8 fixed the
+  #     OIDC login. Command:
+  #     `git log --grep='update latest-build manifest' --since=2026-10-26`.
+  #   * each publish both signs AND attests four digests (cli, api, web,
+  #     migrator) through scripts/ci/sign_image.sh, leaving 4 x 2 = 8 derived
+  #     tags behind it.
+  #   * the retention loop above keeps the newest KEEP_COUNT (10).
+  #   * 370 has never completed a cleanup, so none of them was ever reclaimed.
+  # The first successful run should therefore find roughly
+  # (44 - 10) x 8 = 272 orphaned derived tags and trip this ceiling. That is a
+  # PREDICTION FROM COMMIT HISTORY, not an observation of Hub: use it as the
+  # number to check a `dry_run=true` dispatch against, not as a fact.
+  #
+  # The ceiling is deliberately NOT raised to absorb that one-off. Its job is
+  # the steady state, where a weekly run reclaims the signatures of the tags
+  # that same run deleted — tens. Raising it permanently to cover a backlog
+  # that drains once would weaken, for good, the only backstop against a page
+  # set truncated at the tail. Refusal 4 at the top of this file says how to
+  # drain the backlog instead.
   MAX_ORPHAN_DELETIONS: 200
 
 jobs:
@@ -160,8 +272,10 @@ jobs:
                 case "$reported_count" in
                   ''|*[!0-9]*) reported_count="" ;;
                 esac
+                # OPERATOR: refusal 1. Deterministic, so re-running will not
+                # clear it. Refusal modes at the top of this file.
                 if [ -z "$reported_count" ]; then
-                  echo "::error::The tag listing carried no usable integer 'count', so the walk cannot be corroborated and a truncated page would be indistinguishable from a complete one. Refusing to continue."
+                  echo "::error::The tag listing carried no usable integer 'count', so the walk cannot be corroborated and a truncated page would be indistinguishable from a complete one. Refusing to continue. OPERATOR: refusal 1 in the refusal-modes block at the top of .github/workflows/370-registry-cleanup.yml says what to check."
                   echo "URL: $url"
                   exit 1
                 fi
@@ -208,8 +322,10 @@ jobs:
             # distinct names keeps "walking more is benign" true without
             # letting a duplicate pay for a skip.
             walked=$(jq '[.[].name] | unique | length' "$out")
+            # OPERATOR: refusal 2. The listing truncated; investigate Hub, not
+            # this workflow, and never widen this comparison to get a green run.
             if [ "$walked" -lt "$reported_count" ]; then
-              echo "::error::Truncated tag listing: walked $walked tags but the listing reports $reported_count. Tags that went unread would look deleted, and their cosign signatures would be pruned while the image is still live. Refusing to continue."
+              echo "::error::Truncated tag listing: walked $walked tags but the listing reports $reported_count. Tags that went unread would look deleted, and their cosign signatures would be pruned while the image is still live. Refusing to continue. OPERATOR: refusal 2 in the refusal-modes block at the top of .github/workflows/370-registry-cleanup.yml says what to check."
               exit 1
             fi
             echo "Tag listing corroborated: walked $walked of $reported_count reported."
@@ -446,8 +562,14 @@ jobs:
               grep -qxF "$catalog_digest" "$live" \
                 || missing="${missing:+$missing, }$catalog_digest"
             done <<<"$catalog_digests"
+            # OPERATOR: refusal 3, the one most likely to be a FALSE ALARM.
+            # This compares Hub's per-tag `digest` with the manifest's
+            # `digests{}`; that those are the same value is reasoned from
+            # documentation and has never been observed here (CORE #241 item
+            # 2). Dispatch with dry_run=true and compare a missing digest
+            # against the same tag's `digest` before suspecting Hub.
             if [ -n "$missing" ]; then
-              echo "::error::The tag listing does not carry every digest the deployment catalog names, so it cannot be a complete view of the repository; refusing to prune any signature. Missing: ${missing}" >&2
+              echo "::error::The tag listing does not carry every digest the deployment catalog names, so it cannot be a complete view of the repository; refusing to prune any signature. Missing: ${missing} OPERATOR: refusal 3 in the refusal-modes block at the top of .github/workflows/370-registry-cleanup.yml says what to check; a dry_run=true dispatch reproduces this with zero deletion risk." >&2
               return 1
             fi
             # Defensive residue, kept deliberately: after the check above every
@@ -510,8 +632,12 @@ jobs:
           ORPHANS=$(mktemp)
           comm -12 "$CANDIDATES_A" "$CANDIDATES_B" > "$ORPHANS"
           ORPHAN_COUNT=$(grep -c . "$ORPHANS" || true)
+          # OPERATOR: refusal 4. Expected ONCE: 370 has never completed a
+          # cleanup, so the first successful run drains a one-off backlog the
+          # basis next to MAX_ORPHAN_DELETIONS predicts at roughly 272. Raise
+          # the ceiling for that single manual run only, then put it back.
           if [ "$ORPHAN_COUNT" -gt "$MAX_ORPHAN_DELETIONS" ]; then
-            echo "::error::$ORPHAN_COUNT signatures look orphaned, over the MAX_ORPHAN_DELETIONS ceiling of $MAX_ORPHAN_DELETIONS. A number this large means the tag listing changed, not the repository; refusing to prune any signature. Inspect the run with dry_run=true before raising the ceiling."
+            echo "::error::$ORPHAN_COUNT signatures look orphaned, over the MAX_ORPHAN_DELETIONS ceiling of $MAX_ORPHAN_DELETIONS. A number this large means the tag listing changed, not the repository; refusing to prune any signature. Inspect the run with dry_run=true before raising the ceiling. OPERATOR: refusal 4 in the refusal-modes block at the top of .github/workflows/370-registry-cleanup.yml says what to check, including the one-off backlog this is expected to trip on once."
             exit 1
           fi
 
@@ -535,3 +661,85 @@ jobs:
           echo ""
           echo "Summary: kept $KEPT, $([ "$DRY_RUN" = "true" ] && echo "would delete" || echo "deleted") $DELETED (retention: last $KEEP per component + *-latest + currently-deployed)."
           echo "Orphaned cosign referrers: $([ "$DRY_RUN" = "true" ] && echo "would delete" || echo "deleted") $ORPHANS_DELETED."
+
+  # ── Make a refusal visible (CORE #241 item 1) ───────────────────────────────
+  # The cleanup job fails closed, and a WEEKLY scheduled job that goes red is
+  # easy to miss for weeks. The commonest "did not clean up" state is not even
+  # red: when DOCKERHUB_PERSONAL_USERNAME is unset the job is SKIPPED and the
+  # run reports success. Every scheduled run since 2026-10-26 ended that way,
+  # which is why 370 has never completed a cleanup and nothing said so. This
+  # job reports BOTH outcomes.
+  #
+  # Only for the schedule: a human who dispatched the run by hand is already
+  # watching it, and a dry run is a deliberate diagnostic, not an incident.
+  #
+  # Mechanism, deliberately one this repository already has: the built-in
+  # GITHUB_TOKEN and an issue here. No new secret, no external account, no
+  # third-party action to SHA-pin, nothing that costs money. 380-project-board
+  # puts the issue on the shared board on its own. Deduplicated by exact
+  # title, so a persistent refusal comments on the one open issue instead of
+  # filing fifty-two a year.
+  #
+  # Like 380, failing to notify is a WARNING, never a failure. The signal this
+  # job exists to raise is already in `needs.cleanup.result`; turning a
+  # notifier bug into a second red job would only add noise, and this job must
+  # never be able to mask or soften the cleanup result it is reporting.
+  report-outcome:
+    needs: cleanup
+    if: >-
+      always() && github.event_name == 'schedule' &&
+      (needs.cleanup.result == 'failure' || needs.cleanup.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      CLEANUP_RESULT: ${{ needs.cleanup.result }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      ISSUE_TITLE: "370 · registry cleanup did not run"
+    steps:
+      - name: File or update the cleanup-did-not-run issue
+        run: |
+          set -euo pipefail
+
+          case "$CLEANUP_RESULT" in
+            failure)
+              SUMMARY="The weekly registry cleanup **failed**. Either one of 370's fail-closed guards refused to prune, or the job errored before reaching them. **Nothing was deleted**, and tag growth continues until this is resolved."
+              ;;
+            skipped)
+              SUMMARY="The weekly registry cleanup was **skipped**, so the run reported success without cleaning anything. The job's \`if:\` needs the \`DOCKERHUB_PERSONAL_USERNAME\` variable (and the \`DOCKERHUB_PERSONAL_TOKEN\` secret); while either is missing, 370 never runs."
+              ;;
+            *)
+              echo "::notice::cleanup result '$CLEANUP_RESULT' needs no report."
+              exit 0
+              ;;
+          esac
+
+          BODY=$(mktemp)
+          {
+            echo "$SUMMARY"
+            echo
+            echo "Run: $RUN_URL"
+            echo
+            echo "The refusal-modes block at the top of \`.github/workflows/370-registry-cleanup.yml\` names each guard, what it means and what to do about it. A \`workflow_dispatch\` with \`dry_run=true\` reproduces every refusal with **zero deletion risk** — both completeness guards run before \`DRY_RUN\` is read."
+            echo
+            echo "_Filed automatically by 370. While this issue is open it is commented on rather than duplicated; close it once a cleanup has completed._"
+          } > "$BODY"
+
+          # Dedup by exact title. `gh issue list --search` is a fuzzy full-text
+          # match and would pair this with any issue that merely mentions the
+          # workflow, so the title is compared literally instead, and passed to
+          # jq as an argument rather than spliced into the filter.
+          EXISTING=$(gh issue list --state open --limit 100 --json number,title \
+            | jq -r --arg t "$ISSUE_TITLE" 'map(select(.title == $t)) | .[0].number // empty' \
+            || true)
+
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --body-file "$BODY" \
+              || echo "::warning::Could not comment on issue #${EXISTING}; the ${CLEANUP_RESULT} run itself is still the signal."
+          else
+            gh issue create --title "$ISSUE_TITLE" --body-file "$BODY" \
+              || echo "::warning::Could not file the cleanup-did-not-run issue; the ${CLEANUP_RESULT} run itself is still the signal."
+          fi

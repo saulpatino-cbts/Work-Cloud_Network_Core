@@ -30,6 +30,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`370`'s four refusals now say what they mean, and a scheduled run that cleans
+  nothing finally tells somebody (#241, following #240).** #240 turned a bad Docker Hub
+  listing from a *green* job that pruned the wrong things into a *red* job that prunes
+  nothing. That is the right trade — a skipped cleanup costs storage, a wrong one costs
+  deployability — but it left a weekly job that can stay red, with tag growth resuming,
+  and nobody paged. Three things close that gap:
+  - A **refusal-modes block** at the top of `370-registry-cleanup.yml` documents each of
+    the four refusals (`no usable integer 'count'`, walked-short-of-`count`, a `digests{}`
+    entry missing from the live set, and the `MAX_ORPHAN_DELETIONS` ceiling) with what it
+    means, the likely cause, what to DO and what NOT to do. Each `::error::` line now
+    carries an `OPERATOR:` pointer back to it, so the run log alone routes the reader.
+    It lives in the workflow rather than a document because `CLAUDE.md` permits no new
+    markdown file here and because that is where it is read at the moment the run goes
+    red; anything longer-form belongs in the Wiki. The catalog cross-check's refusal is
+    labelled the likely **false alarm** it is, naming the still-open assumption behind it.
+  - A **`report-outcome` job** files, or comments on, one deduplicated issue in this
+    repository when a *scheduled* run's cleanup job fails **or is skipped**. The skipped
+    case is the one that mattered: with `DOCKERHUB_PERSONAL_USERNAME` unset the job is
+    skipped and the run reports *success*, which is how `370` has gone green every week
+    since 2026-10-26 without once completing a cleanup (every run before that, back to
+    at least 2026-09-21, failed). It uses only the built-in `GITHUB_TOKEN` and
+    `issues: write` — no new secret, no external account, no third-party action — and a
+    notifier that cannot file is a `::warning::`, never a second red job.
+  - **`MAX_ORPHAN_DELETIONS` keeps the value 200 and gains the basis it never had.** The
+    live backlog could *not* be measured: `hybridcloudworks/cna` is private, so an
+    unauthenticated read of the tag listing returns HTTP 404. What is counted instead,
+    from this repository's own history, is that 44 publishes have landed since
+    2026-10-26 (the first date cosign signing actually succeeded), each leaving 8 derived
+    tags, against a `KEEP_COUNT` of 10 — so the first successful run should find roughly
+    `(44 - 10) × 8 = 272` orphans and trip the ceiling. That is a prediction from commit
+    history, labelled as one, not an observation of Docker Hub. The ceiling is
+    deliberately **not** raised to absorb a one-off backlog: it governs the steady state,
+    where the number is tens, and it remains the only backstop against a page set
+    truncated at the tail. #233 stays **mitigated and bounded, not provably closed**.
+
+  Still open, and deliberately not claimed: whether Docker Hub's per-tag `digest` equals
+  the index digest `docker/build-push-action` records in `digests{}`. Settling it needs
+  one `workflow_dispatch` with `dry_run=true`, which only a human can run.
+
 - **`FoundryAgentClient` is migrated to the `azure-ai-projects` 2.x surface, and
   `azure-ai-agents` is gone (#228, closing the dated reprieve CORE #214 recorded).**
   The 1.x transport — create a thread, post a user message, create and poll a run,

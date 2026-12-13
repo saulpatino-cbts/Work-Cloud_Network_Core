@@ -113,25 +113,22 @@ cna = "cna.cli.main:cli"
 #     the CALL SITE moved to the new name and the bound stays on 2.x.
 #   * costmanagement 5.0.0 renamed QueryComparisonExpression.values ->
 #     values_property, so the CALL SITE moved and the bound stays on 5.x.
-#   * monitor 7.0.0 has no migration target: it "only targets the latest
-#     Api-Version available on Azure and removes APIs of other Api-Version"
-#     (CHANGELOG 7.0.0), which took diagnostic_settings out of the package
-#     entirely — it is absent from azure.mgmt.monitor.operations in 7.0.0 and
-#     returns only in the unreleased 8.0.0bN preview line. 6.0.2 exposes
-#     diagnostic_settings, metric_alerts and activity_log_alerts, which is every
-#     group this code uses, so the BOUND moved back to the major the code
-#     targets. The 7.0.0 CHANGELOG prescribes exactly this: "If your
-#     application requires a specific and non-latest Api-Version, it's
-#     recommended to pin this package to the previous released version."
-#     The cost, stated rather than hidden: a 2023 release is held for one
-#     operation group out of the three used, it is roughly 1 MB larger in the
-#     cna-api image, and it emits a SyntaxWarning for an invalid escape
-#     sequence on Python 3.15. The exit is not simply "8.x GA" —
-#     diagnosticSettings has no stable ARM api-version at all, so a package
-#     policy of "latest Api-Version only" keeps dropping it (8.0.0b3 removed
-#     the groups, 8.0.0b4 restored them). The durable fix is to read
-#     diagnosticSettings through generic ARM with azure-mgmt-resource, already
-#     a core dependency: board CORE #229.
+#   * monitor 7.0.0 "only targets the latest Api-Version available on Azure and
+#     removes APIs of other Api-Version" (CHANGELOG 7.0.0), which took
+#     diagnostic_settings out of the package entirely. The bound sat at
+#     `>=6.0.2,<7` for that one operation group until board CORE #229 moved the
+#     CALL SITE instead: azure_discovery._has_la_diagnostic now reads
+#     Microsoft.Insights/diagnosticSettings through generic ARM with
+#     azure-mgmt-resource, a core dependency. That is the durable fix rather
+#     than "wait for 8.x GA", because diagnosticSettings has no stable ARM
+#     api-version at all (only 2021-05-01-preview), so a package policy of
+#     "latest Api-Version only" keeps dropping it — 8.0.0b3 removed the groups
+#     and 8.0.0b4 restored them. The two groups still read through this SDK,
+#     metric_alerts and activity_log_alerts, are present in 7.x, so the BOUND
+#     now tracks the current major. What that recovers: a 2023 release is no
+#     longer held in the cna-api image for one operation group, the image drops
+#     roughly 1 MB, and the SyntaxWarning for an invalid escape sequence that
+#     6.0.2 emits on Python 3.15 goes with it.
 # Sources read 2026-12-12: the CHANGELOG.md of each package under
 # https://github.com/Azure/azure-sdk-for-python/tree/main/sdk
 # Upper bounds are set on all ten for the same reason.
@@ -141,7 +138,7 @@ cna = "cna.cli.main:cli"
 # attribute used somewhere in cna/ is not covered until a row is added for it.
 enrichment = [
     "azure-mgmt-managementgroups>=2.0.0,<3",  # management-group hierarchy
-    "azure-mgmt-monitor>=6.0.2,<7",           # alert counts, diagnostic settings
+    "azure-mgmt-monitor>=7.0.0,<8",           # metric + activity-log alert counts
     "azure-mgmt-costmanagement>=5.0.0,<6",    # FinOps cost queries
     "azure-monitor-query>=2.0.0,<3",          # network traffic analytics
     "azure-mgmt-compute>=39.0.0,<40",         # NVA discovery
@@ -163,11 +160,13 @@ api = [
     "fastapi>=0.165.2",
     "uvicorn[standard]>=0.54.0",
     "psycopg2-binary>=2.9",
-    # Must agree with the `enrichment` bound above — same package, same reason
-    # (6.x is the last major that exposes diagnostic_settings). This image is
-    # where _has_la_diagnostic actually runs, so the mismatch was a live
-    # AttributeError here, not a skipped optional path (board CORE #214).
-    "azure-mgmt-monitor>=6.0.2,<7",
+    # Must agree with the `enrichment` bound above — same package, same reason.
+    # This image is where the observability scan actually runs, so a mismatch
+    # here was a live AttributeError, not a skipped optional path (board CORE
+    # #214); test_sdk_surface_contract.py now fails if the two ever differ.
+    # Tracks the current major since board CORE #229 moved the one operation
+    # group that 7.0.0 removed, diagnostic_settings, onto generic ARM.
+    "azure-mgmt-monitor>=7.0.0,<8",
     "azure-mgmt-loganalytics>=14.0.0,<15",
     "azure-mgmt-compute>=39.0.0,<40",
 ]

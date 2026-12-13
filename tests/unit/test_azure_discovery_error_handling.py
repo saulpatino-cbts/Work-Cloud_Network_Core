@@ -375,10 +375,11 @@ class TestDegradingCollectors:
 
     def test_diagnostic_settings_read_returns_false_when_forbidden(self, discovery):
         discovery._credential = MagicMock()
-        mon = MagicMock()
-        mon.return_value.diagnostic_settings.list.side_effect = _http(403, "AuthorizationFailed")
-        with patch.dict(
-            "sys.modules", {"azure.mgmt.monitor": MagicMock(MonitorManagementClient=mon)}
+        rmc = MagicMock()
+        rmc.return_value.send_request.side_effect = _http(403, "AuthorizationFailed")
+        with patch(
+            "azure.mgmt.resource.resources.ResourceManagementClient",
+            rmc,
         ):
             assert discovery._has_la_diagnostic("sub-1", "/subscriptions/s/x/fw-1") is False
 

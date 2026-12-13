@@ -38,7 +38,47 @@ repos:
         # sha256 wheel hashes that are public PyPI data, not secrets, and every
         # one trips the hex-entropy detector. Excluded on the same grounds as
         # `.deployment-catalog/` above.
-        exclude: ^(\.claude|\.agents|\.codex|\.kiro|\.deployment-catalog)/|^uv\.lock$
+        #
+        # `apps/cna-web/package-lock.json` is the npm equivalent and is NOT
+        # excluded (board CORE #230). Arming `Base64HighEntropyString` made its
+        # 757 Subresource-Integrity hashes fire; excluding the whole file would
+        # also have stopped the gate seeing a credential in a registry URL
+        # there. Instead `.secrets.baseline` carries a `should_exclude_line`
+        # filter for `"integrity": "sha256|384|512-` rows, so the file stays in
+        # scope and the hashes do not. That filter has no filename scoping —
+        # detect-secrets applies it to every line of every scanned file — so it
+        # is anchored to a COMPLETE lockfile row (`^\s*… ",?$`). Unanchored, the
+        # substring would have dropped any source or Markdown line that happened
+        # to contain it, credential and all.
+        #
+        # `apps/cna-web/tsconfig.tsbuildinfo` is TypeScript's incremental build
+        # state. It is not in the working tree any more, but it is in history,
+        # and it alone accounted for 1,179 of the 1,255 hex-entropy findings
+        # the history scan turned up — generated file-content hashes, the same
+        # class as `uv.lock`'s wheel hashes. Excluded so the history allowlist
+        # stays small enough for a human to audit, and so the exclusion holds
+        # if the artifact is ever committed again.
+        #
+        # `.secrets.history-baseline.json` is the history gate's own allowlist.
+        # It holds SHA-1 hashes of findings and never a secret value, exactly
+        # like `.secrets.baseline`, which detect-secrets already skips through
+        # its `is_baseline_file` filter. Without this the two files would feed
+        # each other: every hash recorded is a hex-entropy finding next run.
+        #
+        # It is excluded TWICE, and deliberately. This `exclude:` only filters
+        # the file list pre-commit hands the hook, so a bare
+        # `detect-secrets scan --baseline .secrets.baseline` — what a reviewer
+        # reaches for to replay the gate — would still scan it and report 158
+        # findings. `.secrets.baseline` therefore carries the same path in its
+        # own `should_exclude_file` filter, which travels with the baseline
+        # through every entry point. `uv.lock` needs no such twin: the hashes in
+        # it are filtered by detect-secrets' own lock-file heuristic.
+        #
+        # This regex is also the ONE declaration of what is out of scope for
+        # secret scanning in this repository:
+        # `scripts/ci/scan_git_history_secrets.py` parses it out of this file
+        # rather than restating it, and fails loudly if this hook is removed.
+        exclude: ^(\.claude|\.agents|\.codex|\.kiro|\.deployment-catalog)/|^uv\.lock$|^apps/cna-web/tsconfig\.tsbuildinfo$|^\.secrets\.history-baseline\.json$
 
   # --- Python linting ---
   - repo: https://github.com/astral-sh/ruff-pre-commit

@@ -201,18 +201,41 @@ or leave linked board issues open naming them — never leave one side implied.
   share: same number, same job, same shell body, differing only in the header
   comment, because each repository files its own issues and pull requests on
   the one shared board. It gates nothing and must never fail an item.
-- **Every GitHub Action is pinned to a SHA digest.** `detect-secrets` fails the
-  build on any finding not in `.secrets.baseline`, and is the only secret scan
-  in CI. `gitleaks` runs as a local pre-commit hook and in CodeRabbit
+- **Every GitHub Action is pinned to a SHA digest.** Secret scanning in CI is
+  **two gating detect-secrets jobs**, both in `300-test-codebase`, and neither
+  is `continue-on-error`:
+  - `pre-commit run detect-secrets --all-files` over the **working tree**,
+    failing on any finding not in `.secrets.baseline`;
+  - `python3 scripts/ci/scan_git_history_secrets.py` over **git history**
+    (board CORE #230), with `fetch-depth: 0`, failing on any finding not in
+    `.secrets.history-baseline.json`.
+
+  The two share one plugin set (both read `.secrets.baseline`) and one path
+  scope (both read the `exclude:` regex of the detect-secrets hook in
+  `.pre-commit-config.yaml`), so arming a plugin arms both and they cannot
+  drift. The plugin set includes `Base64HighEntropyString`, `OpenAIDetector`
+  and a custom `AnthropicKeyDetector` (`scripts/secret_plugins/`) — a BYO AI
+  key is no longer caught only by keyword proximity.
+
+  **Never add a row to either baseline to make a build green.** A real
+  credential in history is rotated by the owner first; only then is it
+  recorded, with `python scripts/ci/scan_git_history_secrets.py
+  --write-baseline`, and the `audit` block in
+  `.secrets.history-baseline.json` says what every class of row is. Both
+  baselines hold SHA-1 hashes and never a value, and the history one is out of
+  scope for both gates (named in the hook's `exclude:` **and** in the
+  baseline's own `should_exclude_file`, because the hook's `exclude:` only
+  filters the file list pre-commit builds and a bare `detect-secrets scan`
+  would otherwise feed its hashes back as findings).
+
+  `gitleaks` runs as a local pre-commit hook and in CodeRabbit
   (`.coderabbit.yaml`) — its CI job was deleted (board CORE #161): it was
   `continue-on-error` at both job and step, and the container ran as root over
   a checkout owned by another uid, so git refused the work tree and it
-  reported "no leaks found" after scanning zero commits. Do not reinstate it
-  without proving it scans a non-zero number of commits. Two gaps remain open
-  and are tracked as board CORE #230: CI scans the working tree only, never
-  history, and `.secrets.baseline` has no `Base64HighEntropyString` or
-  Anthropic/OpenAI plugin, so a BYO AI key is caught only by keyword
-  proximity.
+  reported "no leaks found" after scanning zero commits. Do not reinstate it,
+  and do not loosen the history scanner's coverage assertion: it fails rather
+  than passes when it reads nothing, reads less than it selected, or cannot
+  find the canaries it plants for each armed plugin.
 - **Secrets** travel as GitHub secrets → OIDC / Key Vault / Secrets Manager →
   container secrets (injected by the appliances' Terraform). Never on a command
   line, never in a `workflow_dispatch` input, never committed.
@@ -230,6 +253,9 @@ or leave linked board issues open naming them — never leave one side implied.
   with the azure-* SDKs installed); `pytest tests/unit/ --cov=cna --cov=apps
   --cov-fail-under=80`; `pre-commit run detect-secrets --all-files` (the hook
   rewrites line numbers in `.secrets.baseline` — stage it and re-run);
+  `python scripts/ci/scan_git_history_secrets.py` (the history gate; it needs a
+  real `.git` directory and full history, so run it from a clone, not a
+  worktree with a shallow or borrowed object store);
   `scripts/validate_documentation_model.py`, `scripts/validate_module_deps.py`
   and `scripts/validate_shape_catalog.py`; `uv lock --check` and `pip-audit
   --strict --require-hashes` on the locked export when `pyproject.toml` or

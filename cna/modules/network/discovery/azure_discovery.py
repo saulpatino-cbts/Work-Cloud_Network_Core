@@ -21,8 +21,9 @@ API coverage (v1.2.0):
 
 API coverage additions (v1.3.0):
   ARM: Route Servers (virtual hubs with kind=RouteServer + BGP connections)
-  Monitor API: metric alert + activity log alert counts,
-       diagnostic-settings coverage for Gateways / AppGWs / Load Balancers
+  Monitor API: metric alert + activity log alert counts
+  Generic ARM: diagnostic-settings coverage for Gateways / AppGWs / Load
+       Balancers (Microsoft.Insights/diagnosticSettings, board CORE #229)
 """
 
 from __future__ import annotations
@@ -139,6 +140,25 @@ def _safe_list(iterable):
         logger.debug("Safe-list failed: %s", exc)
         return []
 
+
+# Generic-ARM read of Microsoft.Insights/diagnosticSettings (board CORE #229).
+# Declared here and resolved at call time rather than written into the request,
+# because this is a value the platform depends on and will have to move.
+#
+# `2021-05-01-preview` is the ONLY api-version this resource type has: there is
+# no stable one. Source, read 2026-12-12:
+# https://learn.microsoft.com/rest/api/monitor/diagnostic-settings/list
+# That page documents the request as
+#   GET {resourceUri}/providers/Microsoft.Insights/diagnosticSettings
+#       ?api-version=2021-05-01-preview
+# and the 200 body as {"value": [{"properties": {"workspaceId": ...}}]}.
+# `DiagnosticSettingsResourceCollection` defines no `nextLink`, so the response
+# is a single page and the read needs no pager.
+_DIAGNOSTIC_SETTINGS_API_VERSION = "2021-05-01-preview"
+_DIAGNOSTIC_SETTINGS_PROVIDER_PATH = "providers/Microsoft.Insights/diagnosticSettings"
+# The one character that must survive percent-encoding when the resource id is
+# quoted into the request path: an ARM id is a path, not an opaque token.
+_ARM_PATH_SEPARATOR = "/"
 
 # Well-known subnet names that are always infrastructure-owned (never workload PUBLIC)
 _INFRA_SUBNET_NAMES = {
@@ -1888,14 +1908,28 @@ class AzureDiscovery:
             logger.warning("[%s] Log Analytics listing failed: %s", sub_id, e)
 
     def _has_la_diagnostic(self, sub_id: str, resource_id: str) -> bool:
-        """Return True if the resource has a Log Analytics diagnostic-settings sink."""
-        try:
-            from azure.mgmt.monitor import MonitorManagementClient
+        """Return True if the resource has a Log Analytics diagnostic-settings sink.
 
-            mon = MonitorManagementClient(self._cred, sub_id)
-            for ds in _safe_list(mon.diagnostic_settings.list(resource_id)):
-                if getattr(ds, "workspace_id", None):
-                    return True
+        Read through generic ARM rather than through
+        ``MonitorManagementClient.diagnostic_settings`` (board CORE #229).
+        ``azure-mgmt-monitor`` 7.0.0 "only targets the latest Api-Version
+        available on Azure and removes APIs of other Api-Version" (CHANGELOG
+        7.0.0), which deleted that operation group, and
+        ``Microsoft.Insights/diagnosticSettings`` has no stable ARM
+        api-version at all — only ``2021-05-01-preview`` — so that package
+        policy will keep dropping it (8.0.0b3 removed the groups, 8.0.0b4 put
+        them back). Pinning the whole distribution to a 2023 release for one
+        operation group out of the three used was the cost; this removes it.
+        The two groups that remain, ``metric_alerts`` and
+        ``activity_log_alerts``, exist in the current major and are still read
+        through the SDK in ``_obs_collect_alert_counts``.
+
+        ``ResourceManagementClient`` is the generic ARM surface and is already
+        a core dependency. Its ``send_request`` runs through the client's
+        chained policies, so the request still gets the configured credential,
+        the sovereign-cloud endpoint for the active ``AzureClouds`` setting,
+        and the retry and logging policies — it is not a hand-rolled HTTP call.
+        """
         # Deliberately no `except ImportError` here, unlike the sibling
         # _obs_collect_* methods. They degrade symmetrically — an empty list, or
         # counts left at 0/0. This one cannot: _obs_tally_diagnostics has already
@@ -1906,8 +1940,74 @@ class AzureDiscovery:
         # a control is absent that was never looked at. Letting ImportError reach
         # _run_observability_scan's handler drops the whole observability block
         # loudly instead, which is the honest failure. (board CORE #214)
+        from urllib.parse import quote
+
+        from azure.core.rest import HttpRequest
+        from azure.mgmt.resource.resources import ResourceManagementClient
+
+        client = ResourceManagementClient(self._cred, sub_id)
+        # Same reasoning as the ImportError paragraph above, for the other way
+        # the surface can vanish: an AttributeError is not an AzureError, so
+        # without this it would escape the handler below anyway — but silently,
+        # as a bare attribute error on a generated client. Raised here it says
+        # "not checked", which is what it means, and it still reaches
+        # _run_observability_scan loudly rather than degrading to "absent".
+        if not hasattr(client, "send_request"):
+            raise RuntimeError(
+                "ResourceManagementClient has no `send_request`; diagnostic-settings "
+                "coverage was NOT CHECKED for this subscription. Treating it as absent "
+                "would report a control missing that was never looked at."
+            )
+
+        # `id` is Optional[str] on every SDK resource model and the callers pass
+        # `resource.id` straight through. A None would interpolate as the literal
+        # "None/providers/...", resolve against the ARM base, 404, and be counted
+        # as "no diagnostic settings" — the absent-versus-not-checked confusion
+        # this method exists to avoid. Loud, like the two guards above it.
+        if not resource_id or not resource_id.startswith("/subscriptions/"):
+            raise RuntimeError(
+                "diagnostic-settings coverage was NOT CHECKED: the resource carries no "
+                "usable ARM id. Treating it as absent would report a control missing "
+                "that was never looked at."
+            )
+
+        request = HttpRequest(
+            "GET",
+            f"{quote(resource_id, safe=_ARM_PATH_SEPARATOR)}/{_DIAGNOSTIC_SETTINGS_PROVIDER_PATH}",
+            params={"api-version": _DIAGNOSTIC_SETTINGS_API_VERSION},
+        )
+        try:
+            response = client.send_request(request)
+            # send_request does no error handling on the response, unlike an
+            # operation-group call: a 403 or 404 body carries no `value` key, so
+            # without this the failure falls through the success path and reads as
+            # a clean "this resource has no diagnostic settings", silently.
+            #
+            # What the line buys is visibility, not a different verdict. The
+            # HttpResponseError it raises IS an AzureError, so it lands in the
+            # handler below and still returns False: a denied or failed read is
+            # still counted as absent, exactly as the MonitorManagementClient path
+            # did before board CORE #229. Carrying "not checked" through an HTTP
+            # failure needs a third outcome threaded through _obs_tally_diagnostics,
+            # the analysis engine and the report template — a behaviour change wider
+            # than this one, raised as its own board item rather than claimed here.
+            # What this line does guarantee is that the failure is logged instead of
+            # invisible, and TestNonSuccess asserts exactly that.
+            response.raise_for_status()
+            payload = response.json()
         except AzureError as _e:
             logger.debug("Diagnostic settings query failed for %s: %s", resource_id, _e)
+            return False
+        except ValueError as _e:  # a 200 whose body is not JSON
+            logger.debug("Diagnostic settings response unparsable for %s: %s", resource_id, _e)
+            return False
+
+        for setting in payload.get("value") or []:
+            # `workspaceId` is present but empty on a setting that ships only to
+            # storage or an event hub, which is why this is a truthiness test and
+            # not a membership test. Matches the SDK model's `workspace_id`.
+            if (setting.get("properties") or {}).get("workspaceId"):
+                return True
         return False
 
     def _obs_collect_diagnostics(self, sub_id, ctx, obs) -> None:

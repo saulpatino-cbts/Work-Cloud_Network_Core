@@ -84,6 +84,55 @@ jobs:
         run: pre-commit run detect-secrets --all-files --show-diff-on-failure
 
   # ------------------------------------------------------------------
+  # 1b. Secret scanning — git history, gating (board CORE #230)
+  # ------------------------------------------------------------------
+  # The job above scans the WORKING TREE. A credential committed and then
+  # deleted in a later commit is invisible to it, which is the gap the deleted
+  # gitleaks job nominally covered and never did. This one covers it, with the
+  # same plugin set (both read `.secrets.baseline`) and the same path scope
+  # (both read `.pre-commit-config.yaml`).
+  #
+  # `fetch-depth: 0` is load-bearing: the default shallow checkout has one
+  # commit and there would be no history to scan. The scanner does not take
+  # that on trust — it compares what it read against `git rev-list` and exits 2
+  # if the two disagree, so a shallow checkout fails the job rather than
+  # passing it empty. That is the one thing the gitleaks job got wrong: it
+  # reported "0 commits scanned", "no leaks found" and exit 0.
+  #
+  # Nothing here is `continue-on-error`. It gates.
+  detect-secrets-history:
+    name: Secret Scanning (git history, gating)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.15"
+      - name: Cache pip
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.cache/pip
+          key: history-scan-${{ hashFiles('.pre-commit-config.yaml') }}
+      # Pinned to the same release as the `.pre-commit-config.yaml` hook the
+      # job above runs: the two gates share `.secrets.baseline`, and a plugin
+      # present in one version and not the other would make them disagree.
+      # This is a second place to bump, so it is guarded —
+      # tests/unit/test_history_secret_scan.py fails if the two ever differ.
+      #
+      # The version lives in `env` rather than inline because
+      # `pip install "detect-secrets==1.5.0"` is itself read as a credential
+      # assignment by the KeywordDetector in the job above.
+      - name: Install the history scanner
+        env:
+          SCANNER_PIN: "1.5.0"
+        run: pip install "detect-secrets==${SCANNER_PIN}" "PyYAML>=6"
+      - name: Scan every file version in git history
+        run: python3 scripts/ci/scan_git_history_secrets.py
+
+  # ------------------------------------------------------------------
   # 2. Lint & format
   # ------------------------------------------------------------------
   lint:

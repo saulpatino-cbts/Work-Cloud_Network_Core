@@ -175,6 +175,17 @@ MAX_PORTAL_LINK_BASE_LENGTH = 512
 #: endpoint is ``<base>/d/<object name>``; ``<base>`` alone is the portal page.
 PORTAL_OBJECT_PATH_SEGMENT = "d"
 
+#: The one route on the appliance a portal link base may address. Mirrors
+#: ``PORTAL_ROUTE_PREFIX`` in ``apps/cna-web/lib/portal-token.ts``, which is
+#: what builds the value this module receives.
+PORTAL_ROUTE_PATH_PREFIX = "/api/portal/"
+
+#: ``<prefix>/<token>`` and nothing else. The token's own alphabet is
+#: ``v1.<base64url>.<base64url>``, so a single segment of unreserved
+#: characters is the whole of what a legitimate base can carry after the
+#: prefix.
+_PORTAL_LINK_PATH_RE = re.compile(r"^/api/portal/[A-Za-z0-9._~-]{1,900}$")
+
 
 class InvalidPortalLinkBase(ValueError):
     """The caller-supplied appliance portal link base is not usable."""
@@ -210,6 +221,16 @@ def validate_portal_link_base(value: str) -> str:
     # own path and address another endpoint of the appliance.
     if any(part in (".", "..") for part in parsed.path.split("/")):
         raise InvalidPortalLinkBase("Portal link base must not contain a dot segment.")
+    # The path must address the redirect endpoint and only it. Host trust
+    # rests on the authenticated internal API call (``CNA_API_TOKEN``), but the
+    # PATH is pinned here as well: the base is baked into every link of a page
+    # that leaves the appliance for an external client, so a base pointing at
+    # any other route — a sign-in page, an authenticated API — would turn the
+    # delivered portal into a link farm aimed at the appliance's own surface.
+    if not _PORTAL_LINK_PATH_RE.fullmatch(parsed.path):
+        raise InvalidPortalLinkBase(
+            f"Portal link base path must be {PORTAL_ROUTE_PATH_PREFIX}<token>."
+        )
     return value
 
 

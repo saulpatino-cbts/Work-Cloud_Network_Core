@@ -30,6 +30,18 @@ export const PORTAL_OBJECT_TTL_SECONDS = 300;
 export const MAX_PORTAL_OBJECT_TTL_SECONDS = 900;
 /** `portal-<engagement id>` — the scope `deleteContainer` tears down. */
 const PORTAL_SCOPE_PREFIX = "portal-";
+
+/**
+ * The storage scope one engagement's portal lives in: an Azure container name
+ * on Azure, an S3 key prefix on AWS. The api tier computes the same string
+ * (`portal_scope` in `cna/delivery_portal/portal_publisher.py`) and records it
+ * on the access-token row; `lib/portal-access.ts` reconciles the two before
+ * minting anything, so this is the one place the rule is written on this side.
+ */
+export function portalScope(engagementId: string): string {
+  validateEngagement(engagementId);
+  return `${PORTAL_SCOPE_PREFIX}${engagementId}`;
+}
 /**
  * One object name inside a portal scope. A single path segment: no separator,
  * no dot segment, no percent escape, no control character, bounded. The
@@ -234,7 +246,7 @@ export async function generatePortalObjectUrl(
   if (!Number.isFinite(expiresIn) || expiresIn < 1 || expiresIn > MAX_PORTAL_OBJECT_TTL_SECONDS) {
     throw new Error("Portal object URL lifetime is out of range");
   }
-  const scope = `${PORTAL_SCOPE_PREFIX}${engagementId}`;
+  const scope = portalScope(engagementId);
   const config = getStorageConfig();
   if (config.cloud === "aws") {
     const client = new S3Client({});

@@ -195,6 +195,14 @@ export function portalTokenKey(): Buffer {
   const b64 = process.env.CREDENTIAL_ENCRYPTION_KEY?.trim();
   if (!b64) throw new Error("CREDENTIAL_ENCRYPTION_KEY is not set");
   const root = Buffer.from(b64, "base64");
+  // Strict, exactly as `lib/crypto.ts` parses the same variable: Node's
+  // base64 decoder silently drops characters it does not recognise, so a
+  // typo'd key would otherwise decode to *some* bytes and sign tokens with a
+  // secret neither the operator nor the sibling module believes is in use.
+  // Round-tripping makes the two readers of this variable agree or fail.
+  if (root.toString("base64") !== b64) {
+    throw new Error("CREDENTIAL_ENCRYPTION_KEY must be valid base64");
+  }
   if (root.length !== 32) {
     throw new Error("CREDENTIAL_ENCRYPTION_KEY must decode to exactly 32 bytes");
   }

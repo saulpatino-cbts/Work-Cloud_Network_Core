@@ -81,6 +81,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   anyone holding a link can call cannot grow the table without bound, and a token that
   fails its signature is never audited at all.
 
+  Five further properties came out of an adversarial review of the above and are
+  tested the same way. Publishing again **supersedes**: the new publication
+  overwrites the objects every older link addresses, and the withdraw control only
+  ever shows the newest link, so republishing revokes the engagement's live tokens
+  and records why. The exchange itself is **budgeted** per token id — a leaked link
+  is held outside the organisation with no session in front of it, and each request
+  past the signature costs a database read and a paid call to the cloud's control
+  plane to mint a credential; because the key is taken from the *signed* payload, no
+  caller can invent keys to fill the limiter. The link base the web tier supplies is
+  pinned to the redirect **route**, not just to an https origin, so the page that
+  leaves the appliance cannot be aimed at any other endpoint of it. The scope
+  recorded on a token row is **reconciled** against the one the signer would build,
+  rather than being decoration. And the object name the API chooses is now
+  ASCII-folded to a name the web tier's reader accepts: a deliverable titled
+  "Café Ltd" used to produce `café-ltd.html`, which the redirect endpoint refuses —
+  and because every refusal is deliberately identical, that would have looked exactly
+  like a revoked link. `tests/unit/test_portal_object_name_contract.py` reads the
+  reader's regex out of `apps/cna-web/lib/blob.ts` and applies it to the writer's real
+  output, so the two cannot drift apart again.
+
+  One residual risk, which code here cannot close: **the token is in the URL path**,
+  so it appears in CDN, load-balancer and ingress access logs. That is inherent to a
+  link a client pastes into a browser. Shortening the access-log retention, or
+  redacting the path, is appliance-side work and is tracked there.
+
 - **An audit trail, and the plaintext OAuth tokens are gone from the database (#166).**
   Two halves of DATA-009. The appliance kept no record of who performed an
   administrative or destructive action: deleting an engagement removes the engagement

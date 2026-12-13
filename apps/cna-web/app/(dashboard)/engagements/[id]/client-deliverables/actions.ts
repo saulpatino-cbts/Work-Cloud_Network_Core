@@ -366,6 +366,19 @@ export async function publishClientPortal(
       };
     }
 
+    // Republishing SUPERSEDES. The publish just overwrote the objects every
+    // older link for this engagement points at, so those links now resolve to
+    // content the operator did not publish for their holders — and the
+    // "Withdraw portal link" control only ever shows the newest link, so an
+    // operator who republished and then withdrew would believe access was gone
+    // while an earlier link kept resolving. One link per engagement at a time
+    // is the only state an operator can reason about.
+    const now = new Date();
+    const superseded = await prisma.portalAccessToken.updateMany({
+      where: { engagementId, revokedAt: null, expiresAt: { gt: now } },
+      data: { revokedAt: now, revokedById: gate.userId },
+    });
+
     await prisma.portalAccessToken.create({
       data: {
         id: tokenId,
@@ -376,6 +389,18 @@ export async function publishClientPortal(
         expiresAt,
       },
     });
+
+    if (superseded.count > 0) {
+      await recordAuditEvent({
+        action: "portal.access.revoke",
+        actorId: gate.userId,
+        actorRole: gate.role,
+        engagementId,
+        targetType: "PortalAccessToken",
+        targetId: tokenId,
+        metadata: { revokedCount: superseded.count, reason: "superseded-by-republish" },
+      });
+    }
 
     await recordAuditEvent({
       action: "portal.access.issue",
@@ -398,7 +423,11 @@ export async function publishClientPortal(
       deliverableCount: data.deliverable_count,
     };
   } catch (err: unknown) {
-    console.error("[publishClientPortal] error:", err);
+    // The error NAME only. A fetch or Prisma error renders its input, and
+    // this function's inputs include the minted link base — which carries the
+    // token. The token never reaches a log line (board CORE #260).
+    const name = err instanceof Error ? err.name : "unknown error";
+    console.error(`[publishClientPortal] failed: ${name}`);
     return {
       error:
         "Could not reach the publishing service. Please try again, or contact your administrator if it persists.",
@@ -439,7 +468,10 @@ export async function revokePortalAccess(
     });
     revokedCount = result.count;
   } catch (err) {
-    console.error("[revokePortalAccess] error:", err);
+    // Name only, for the same reason as the publish path: a Prisma error
+    // renders the query it failed on, and this module's queries sit beside
+    // the ones that carry a portal token id.
+    console.error(`[revokePortalAccess] failed: ${err instanceof Error ? err.name : "unknown error"}`);
     return { error: "Could not withdraw the portal link. Please try again." };
   }
 

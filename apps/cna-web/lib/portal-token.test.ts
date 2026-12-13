@@ -71,6 +71,16 @@ describe("portal token signing key", () => {
     vi.stubEnv("CREDENTIAL_ENCRYPTION_KEY", Buffer.alloc(16).toString("base64"));
     expect(() => portalTokenKey()).toThrow(/32 bytes/);
   });
+
+  it("refuses a key that is not strictly base64, exactly as lib/crypto.ts does", () => {
+    // Node's base64 decoder drops characters it does not recognise, so a
+    // typo'd key decodes to *something*. Without the round-trip check this
+    // module would sign with a secret the sibling reader of the same variable
+    // does not agree on, and the operator would never be told.
+    const valid = Buffer.alloc(32, 9).toString("base64");
+    vi.stubEnv("CREDENTIAL_ENCRYPTION_KEY", `${valid.slice(0, -2)}*!${valid.slice(-2)}`);
+    expect(() => portalTokenKey()).toThrow(/valid base64/);
+  });
 });
 
 describe("minting", () => {

@@ -12,6 +12,7 @@ import logging
 import os
 import shutil
 import sys
+import unicodedata
 import uuid
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
@@ -1494,9 +1495,29 @@ class PublishRequest(BaseModel):
 
 
 def _slugify_filename(title: str, extension: str) -> str:
-    safe = "".join(c if c.isalnum() or c in " -_" else "" for c in title)
-    safe = "-".join(safe.lower().split())[:80] or "deliverable"
-    return f"{safe}{extension}"
+    """Turn a deliverable title into an object name both tiers accept.
+
+    ASCII-folded and forced to start with an alphanumeric, because this name
+    has a READER now (board CORE #260). ``str.isalnum`` is Unicode-aware, so
+    "Café Ltd" used to slugify to ``café-ltd`` and a title beginning "_Draft"
+    to ``_draft``; the appliance's redirect endpoint refuses both
+    (``PORTAL_OBJECT_NAME`` in ``apps/cna-web/lib/blob.ts``), and because every
+    portal refusal is deliberately the same 404, the client would have seen
+    "this link is not available" on every download with nothing in the trail
+    to say why. ``tests/unit/test_portal_object_name_contract.py`` reconciles
+    this function against that regex directly, so the two cannot drift again.
+
+    Folding changes the object name for a non-ASCII title on the direct path
+    too. That is intended: an ASCII key is what both clouds, both tiers and a
+    URL can carry without re-encoding, and the name is an internal storage
+    identifier — the title the client reads comes from the manifest.
+    """
+    folded = unicodedata.normalize("NFKD", title).encode("ascii", "ignore").decode("ascii")
+    safe = "".join(c if c.isalnum() or c in " -_" else "" for c in folded)
+    safe = "-".join(safe.lower().split())[:80]
+    # Trim leading characters the reader will not accept as the first one.
+    safe = safe.lstrip("-_")
+    return f"{safe or 'deliverable'}{extension}"
 
 
 def _load_published_deliverables(engagement_id: str) -> list[dict]:

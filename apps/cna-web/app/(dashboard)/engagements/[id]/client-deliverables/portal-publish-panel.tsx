@@ -83,7 +83,7 @@ export function PortalPublishPanel({
             time-limited link the client can open without signing in. The link points at
             this appliance, which mints a short-lived storage credential for each request,
             so it can be withdrawn at any time. It expires automatically and is shown only
-            once — copy it now.
+            once — copy it now. Publishing again withdraws the previous link.
           </p>
           {latestPublication && !result?.portalUrl && (
             <p className="mt-2 text-xs text-navy-500">

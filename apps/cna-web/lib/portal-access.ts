@@ -17,7 +17,7 @@
  */
 
 import { prisma } from "@/lib/prisma";
-import { generatePortalObjectUrl } from "@/lib/blob";
+import { generatePortalObjectUrl, portalScope } from "@/lib/blob";
 import { parsePortalToken } from "@/lib/portal-token";
 
 /**
@@ -31,6 +31,7 @@ export type PortalAccessDenied =
   | "unknown-token"
   | "revoked"
   | "engagement-mismatch"
+  | "scope-mismatch"
   | "object-not-permitted";
 
 export type PortalAccessResult =
@@ -63,6 +64,7 @@ export async function exchangePortalToken(
     select: {
       id: true,
       engagementId: true,
+      scope: true,
       indexObject: true,
       expiresAt: true,
       revokedAt: true,
@@ -75,6 +77,16 @@ export async function exchangePortalToken(
   // so a mismatch is refused rather than resolved in favour of either.
   if (row.engagementId !== parsed.claims.engagementId) {
     return { ok: false, reason: "engagement-mismatch" };
+  }
+  // The scope the publisher actually wrote into, as the API reported it.
+  // `generatePortalObjectUrl` derives the scope from the engagement id rather
+  // than trusting this column, so the check is a reconciliation: if the two
+  // ever disagree, the row points at storage the minting path would not
+  // address, and serving it would hand the client either nothing or — worse —
+  // an object from a scope nobody intended. Refused rather than reconciled,
+  // because there is no safe way to pick a winner.
+  if (row.scope !== portalScope(row.engagementId)) {
+    return { ok: false, reason: "scope-mismatch" };
   }
   if (row.revokedAt !== null) return { ok: false, reason: "revoked" };
   // Checked again against the row, not only against the signed `exp`: the row

@@ -404,6 +404,27 @@ class TestPortalLinkBase:
         with pytest.raises(InvalidPortalLinkBase):
             validate_portal_link_base(value)
 
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "https://appliance.invalid/auth/signin",
+            "https://appliance.invalid/api/engagements/eng-a",
+            "https://appliance.invalid/api/portal",  # the prefix with no token
+            "https://appliance.invalid/api/portalx/t",
+            "https://appliance.invalid/d/report.html",
+            "https://appliance.invalid/api/portal/t/extra",
+            "https://appliance.invalid/API/PORTAL/t",  # the route is not case folded
+        ],
+    )
+    def test_refuses_a_base_aimed_at_any_route_but_the_redirect_endpoint(self, value):
+        # Host trust rests on the authenticated internal call. The PATH is
+        # pinned here as well, because this value is baked into every link of
+        # a page that leaves the appliance for an external client: a base
+        # pointing elsewhere would turn the delivered portal into a link farm
+        # aimed at the appliance's own surface.
+        with pytest.raises(InvalidPortalLinkBase):
+            validate_portal_link_base(value)
+
     def test_refuses_a_base_longer_than_the_bound(self):
         with pytest.raises(InvalidPortalLinkBase):
             validate_portal_link_base(

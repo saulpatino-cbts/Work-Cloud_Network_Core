@@ -59,6 +59,34 @@ export const PORTAL_AUDIT_RATE_LIMIT = 120;
 export const PORTAL_AUDIT_RATE_WINDOW_MS = 5 * 60 * 1000;
 
 /**
+ * Budget for the EXCHANGE itself, not just its audit row.
+ *
+ * Every request that gets past the signature costs a database read and, on a
+ * success, a call to the cloud to mint a credential — `getUserDelegationKey`
+ * on Azure, a signer on AWS. A 30-day link is held by someone outside the
+ * organisation with no session and no rate limiter of their own in front of
+ * it, so a leaked link is also a way to make the appliance do unbounded paid
+ * work against its own cloud control plane.
+ *
+ * The budget is keyed on the token id out of the SIGNED payload, which is the
+ * property that makes it safe: a caller cannot invent keys without the
+ * signing key, so the limiter's key space is bounded by the tokens this
+ * appliance actually issued, and one leaked link cannot exhaust the cap for
+ * the others. Unsigned junk never reaches the limiter at all — it is refused
+ * before this point and costs nothing but the HMAC.
+ *
+ * The limit is well above a real portal page opening every deliverable at
+ * once, and the window is short, so a client who hits it retries into an open
+ * budget seconds later. The limiter is per process, as the whole module is:
+ * with several web tasks running, the effective ceiling is this number times
+ * the task count. That is a bound on the damage, not an exact quota, and it
+ * is the right trade for a check that must not itself need the database.
+ */
+export const PORTAL_EXCHANGE_RATE_ACTION = "portal-access-exchange";
+export const PORTAL_EXCHANGE_RATE_LIMIT = 60;
+export const PORTAL_EXCHANGE_RATE_WINDOW_MS = 60 * 1000;
+
+/**
  * Refusals that are never audited, because they cost no database work and an
  * unauthenticated caller can produce them without limit. A token that fails
  * its signature was not issued by this appliance, so there is no access to
@@ -127,22 +155,52 @@ export async function servePortalObject(
   rawToken: string,
   objectName: string | null,
 ): Promise<NextResponse> {
-  // Parsed once here only to learn the token id for the audit row; the
-  // authoritative decision — including revocation — is the exchange below.
-  const parsed = parsePortalToken(rawToken);
-  const tokenId = parsed.ok ? parsed.claims.jti : null;
-
-  let result;
   try {
-    result = await exchangePortalToken(rawToken, objectName);
+    return await exchangeOrRefuse(rawToken, objectName);
   } catch (error) {
-    // A database or storage failure. Log the error NAME only: an exception
-    // message from the storage SDK can carry the signed URL it was building,
-    // and a Prisma error renders the `where` clause that holds the token id.
+    // A database or storage failure, or an appliance whose signing key is
+    // misconfigured. Log the error NAME only: an exception message from the
+    // storage SDK can carry the signed URL it was building, and a Prisma
+    // error renders the `where` clause that holds the token id.
     const name = error instanceof Error ? error.name : "unknown error";
     console.error(`[portal] exchange failed: ${name}`);
     return refuse();
   }
+}
+
+/**
+ * The decision itself. Separate from `servePortalObject` only so that the one
+ * `catch` above covers every step — including `parsePortalToken`, which
+ * derives a key from `CREDENTIAL_ENCRYPTION_KEY` and throws on an appliance
+ * that was deployed without one. A misconfigured appliance must give an
+ * external caller the same uniform 404 as any other failure, never a 500 that
+ * says the deployment is broken.
+ */
+async function exchangeOrRefuse(
+  rawToken: string,
+  objectName: string | null,
+): Promise<NextResponse> {
+  // Parsed here only to learn the token id, for the audit row and the
+  // exchange budget. The authoritative decision, including revocation, is
+  // `exchangePortalToken`.
+  const parsed = parsePortalToken(rawToken);
+  const tokenId = parsed.ok ? parsed.claims.jti : null;
+
+  if (
+    tokenId !== null &&
+    !(await checkRateLimit(
+      tokenId,
+      PORTAL_EXCHANGE_RATE_ACTION,
+      PORTAL_EXCHANGE_RATE_LIMIT,
+      PORTAL_EXCHANGE_RATE_WINDOW_MS,
+    ))
+  ) {
+    // Over budget. The same 404 as everything else — a distinct 429 would
+    // confirm to a prober that this token id names a real, live link.
+    return refuse();
+  }
+
+  const result = await exchangePortalToken(rawToken, objectName);
 
   if (!result.ok) {
     if (!UNAUDITED.has(result.reason)) {

@@ -26,11 +26,21 @@ vi.mock("@/lib/prisma", () => ({
   prisma: { portalAccessToken: { findUnique: mocks.findUnique, update: mocks.update } },
 }));
 vi.mock("@/lib/audit", () => ({ recordAuditEvent: mocks.recordAuditEvent }));
-vi.mock("@/lib/blob", () => ({ generatePortalObjectUrl: mocks.generatePortalObjectUrl }));
+vi.mock("@/lib/blob", () => ({
+  generatePortalObjectUrl: mocks.generatePortalObjectUrl,
+  // Not mocked away to a stub: the real rule is what the scope reconciliation
+  // has to agree with, and a stub would make that check pass vacuously.
+  portalScope: (engagementId: string) => `portal-${engagementId}`,
+}));
 vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: mocks.checkRateLimit }));
 
 import { exchangePortalToken } from "./portal-access";
-import { PORTAL_NOT_AVAILABLE, servePortalObject } from "./portal-route";
+import {
+  PORTAL_AUDIT_RATE_ACTION,
+  PORTAL_EXCHANGE_RATE_ACTION,
+  PORTAL_NOT_AVAILABLE,
+  servePortalObject,
+} from "./portal-route";
 import { signPortalToken, tokenExpirySeconds } from "./portal-token";
 
 const TEST_KEY = Buffer.alloc(32, 7).toString("base64");
@@ -41,6 +51,7 @@ function liveRow(over: Record<string, unknown> = {}) {
   return {
     id: "tok1",
     engagementId: "eng-a",
+    scope: "portal-eng-a",
     indexObject: "index.html",
     expiresAt: new Date(Date.now() + 24 * HOUR_MS),
     revokedAt: null,
@@ -63,6 +74,9 @@ beforeEach(() => {
   mocks.update.mockResolvedValue({});
   mocks.recordAuditEvent.mockResolvedValue(true);
   mocks.generatePortalObjectUrl.mockResolvedValue(MINTED);
+  // Two budgets share this function, keyed by action name: the exchange
+  // itself and the audit row it writes. Open by default; each test that cares
+  // closes the one it is about.
   mocks.checkRateLimit.mockResolvedValue(true);
   vi.spyOn(console, "error").mockImplementation(() => {});
 });
@@ -165,6 +179,17 @@ describe("refusals", () => {
     await expectRefused(token());
   });
 
+  it("refuses a row whose recorded scope is not the one the signer would address", async () => {
+    // The column is a reconciliation, not decoration: a row pointing at a
+    // scope the minting path would never build must not be served.
+    mocks.findUnique.mockResolvedValue(liveRow({ scope: "portal-eng-b" }));
+    await expectRefused(token());
+    expect(await exchangePortalToken(token(), null)).toEqual({
+      ok: false,
+      reason: "scope-mismatch",
+    });
+  });
+
   it("refuses a token with no row at all", async () => {
     mocks.findUnique.mockResolvedValue(null);
     await expectRefused(token());
@@ -214,9 +239,14 @@ describe("refusals", () => {
   });
 });
 
-describe("audit budget", () => {
+describe("budgets", () => {
+  /** Closes one of the two budgets and leaves the other open. */
+  function spend(action: string) {
+    mocks.checkRateLimit.mockImplementation(async (_key: string, used: string) => used !== action);
+  }
+
   it("still serves the object when this token's audit budget is spent", async () => {
-    mocks.checkRateLimit.mockResolvedValue(false);
+    spend(PORTAL_AUDIT_RATE_ACTION);
     const response = await servePortalObject(token(), null);
     expect(response.status).toBe(302);
     expect(mocks.recordAuditEvent).not.toHaveBeenCalled();
@@ -224,8 +254,35 @@ describe("audit budget", () => {
 
   it("budgets per token, not globally", async () => {
     await servePortalObject(token(), null);
+    for (const action of [PORTAL_EXCHANGE_RATE_ACTION, PORTAL_AUDIT_RATE_ACTION]) {
+      expect(mocks.checkRateLimit).toHaveBeenCalledWith(
+        "tok1", action, expect.any(Number), expect.any(Number),
+      );
+    }
+  });
+
+  it("STOPS A LEAKED LINK FROM DRIVING UNBOUNDED PAID MINTING", async () => {
+    // A 30-day link is held outside the organisation with no session in front
+    // of it. Over budget, the exchange does not reach the database and does
+    // not ask the cloud for a credential.
+    spend(PORTAL_EXCHANGE_RATE_ACTION);
+    const response = await servePortalObject(token(), null);
+    expect(response.status).toBe(404);
+    expect(await response.text()).toBe(PORTAL_NOT_AVAILABLE);
+    expect(mocks.findUnique).not.toHaveBeenCalled();
+    expect(mocks.generatePortalObjectUrl).not.toHaveBeenCalled();
+  });
+
+  it("charges the budget to the signed token id, which a caller cannot invent", async () => {
+    spend(PORTAL_EXCHANGE_RATE_ACTION);
+    await servePortalObject(token(), null);
     expect(mocks.checkRateLimit).toHaveBeenCalledWith(
-      "tok1", "portal-access-audit", expect.any(Number), expect.any(Number),
+      "tok1", PORTAL_EXCHANGE_RATE_ACTION, expect.any(Number), expect.any(Number),
     );
+    // Unsigned junk never reaches the limiter, so its key space cannot be
+    // churned to fill the cap and lock out real links.
+    mocks.checkRateLimit.mockClear();
+    await servePortalObject("v1.bm90.YWJj", null);
+    expect(mocks.checkRateLimit).not.toHaveBeenCalled();
   });
 });

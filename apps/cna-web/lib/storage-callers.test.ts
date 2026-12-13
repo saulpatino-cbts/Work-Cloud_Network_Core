@@ -277,6 +277,35 @@ describe.each(["aws", "azure"])("%s API portal publishing", (cloud) => {
     expect(JSON.parse(Buffer.from(payload, "base64url").toString("utf8")).jti).toBe(data.id);
   });
 
+  it("SUPERSEDES every older live link for the engagement when it republishes", async () => {
+    // The publish overwrote the objects the older links address, so they now
+    // resolve to content nobody published for their holders — and the
+    // "Withdraw" control only shows the newest link, so an older one would
+    // survive a withdrawal the operator believed was complete.
+    mocks.revokePortalTokens.mockResolvedValue({ count: 2 });
+    mocks.fetch.mockResolvedValue(publishResponse());
+    await publishClientPortal("eng-a");
+    expect(mocks.revokePortalTokens).toHaveBeenCalledWith({
+      where: { engagementId: "eng-a", revokedAt: null, expiresAt: { gt: expect.any(Date) } },
+      data: { revokedAt: expect.any(Date), revokedById: "user-a" },
+    });
+    expect(mocks.recordAuditEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: "portal.access.revoke",
+        metadata: expect.objectContaining({ revokedCount: 2, reason: "superseded-by-republish" }),
+      }),
+    );
+  });
+
+  it("supersedes nothing, and records nothing, on a first publication", async () => {
+    mocks.revokePortalTokens.mockResolvedValue({ count: 0 });
+    mocks.fetch.mockResolvedValue(publishResponse());
+    await publishClientPortal("eng-a");
+    expect(mocks.recordAuditEvent).not.toHaveBeenCalledWith(
+      expect.objectContaining({ action: "portal.access.revoke" }),
+    );
+  });
+
   it("writes no token row when the API answers without an appliance portal", async () => {
     // An older API image: it published, but with direct signed URLs. The link
     // already handed out must authenticate to nothing.

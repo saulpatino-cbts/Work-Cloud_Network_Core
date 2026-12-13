@@ -41,6 +41,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   task role deliberately has no `s3:PutBucketCors`, so publishing one engagement's portal
   must not rewrite a bucket every engagement shares. `isPortalPublishingAvailable()` is now
   simply "is storage configured", on either cloud.
+  **The scope is exact, after an independent review.** It is `portal-<engagement id>` with
+  no case fold and no truncation: both are many-to-one and `blob.ts` applies neither, so
+  folding would let two engagements share one scope — the second publish overwriting the
+  first behind an already-issued signed URL — while leaving a scope teardown can never
+  name, so retention would quietly never complete. An id that cannot make a scope both
+  clouds accept is a 422 instead, and the id pattern uses `fullmatch` because Python's `$`
+  (unlike the TypeScript regex it mirrors) also matches before a trailing newline.
+  `build_portal_publisher` raises on an unrecognised cloud rather than falling back to one,
+  and `ttl_hours` gains a floor of 1.
   **One honest non-parity, documented in the module rather than hidden:** an S3 pre-signed
   URL dies with the credentials that signed it, and the ECS task role hands out ~6-hour
   sessions, so a 168-hour portal link on AWS lasts the remainder of the signing session

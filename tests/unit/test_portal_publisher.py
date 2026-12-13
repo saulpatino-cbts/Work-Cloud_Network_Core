@@ -8,8 +8,9 @@ portal's cloud is chosen. These tests pin, for both clouds:
 * that the storage variable of the selected cloud is validated with the same
   rules ``apps/cna-web/lib/storage.ts`` applies, so a bucket that the web tier
   rejects cannot be published to by the API;
-* that the per-engagement scope matches what ``apps/cna-web/lib/blob.ts``
-  deletes on teardown, and that an engagement id cannot escape it;
+* that the per-engagement scope is exactly what ``apps/cna-web/lib/blob.ts``
+  deletes on teardown, that it is injective, and that an engagement id cannot
+  escape it;
 * that the AWS path uses boto3's default credential chain and never rewrites
   the shared bucket's CORS.
 
@@ -146,9 +147,12 @@ class TestStorageConfigurationValidation:
         with pytest.raises(PortalStorageNotConfigured, match=AZURE_ACCOUNT_ENV):
             resolve_portal_storage(_ENGAGEMENT, env=env)
 
-    def test_surrounding_whitespace_is_trimmed_not_rejected(self):
+    def test_a_padded_value_is_rejected_exactly_as_the_web_tier_rejects_it(self):
+        # lib/storage.ts does not trim either; a value one tier accepts and the
+        # other refuses is the drift this mirroring exists to prevent.
         env = {APPLIANCE_CLOUD_ENV: "aws", AWS_BUCKET_ENV: f"  {_BUCKET}  "}
-        assert resolve_portal_storage(_ENGAGEMENT, env=env).bucket == _BUCKET
+        with pytest.raises(PortalStorageNotConfigured):
+            resolve_portal_storage(_ENGAGEMENT, env=env)
 
     def test_the_error_names_the_variable_and_carries_no_value(self):
         env = {APPLIANCE_CLOUD_ENV: "aws", AWS_BUCKET_ENV: "s3://secret-bucket-name"}
@@ -161,23 +165,49 @@ class TestStorageConfigurationValidation:
 
 
 class TestPortalScope:
-    def test_matches_the_scope_the_web_tier_deletes(self):
+    def test_is_exactly_the_scope_the_web_tier_deletes(self):
         # apps/cna-web/lib/blob.ts deleteContainer() accepts exactly this name
-        # and, on AWS, deletes exactly this prefix plus a slash.
-        assert portal_scope("eng-a") == "portal-eng-a"
+        # and, on AWS, deletes exactly this prefix plus a slash. It applies no
+        # case fold and no truncation, so neither may this.
+        for engagement_id in ("eng-a", _ENGAGEMENT, "a" * (MAX_PORTAL_SCOPE_LENGTH - 7)):
+            assert portal_scope(engagement_id) == f"portal-{engagement_id}"
 
-    def test_lowercases_for_azure_container_rules(self):
-        assert portal_scope("ENG-A") == "portal-eng-a"
-
-    def test_truncates_at_the_azure_container_limit(self):
-        scope = portal_scope("e" * 120)
-        assert len(scope) == MAX_PORTAL_SCOPE_LENGTH
+    def test_is_injective_so_two_engagements_never_share_one_scope(self):
+        # Case folding and truncation are both many-to-one. Either would let a
+        # second publish overwrite the first behind an already-issued signed
+        # URL, and leave a scope the deleter can never name.
+        ids = ["eng-a", "ENG-A", "a" * 56, "a" * 57, "a" * 56 + "b"]
+        scopes = []
+        for engagement_id in ids:
+            try:
+                scopes.append(portal_scope(engagement_id))
+            except InvalidPortalScope:
+                pass
+        assert len(scopes) == len(set(scopes))
 
     @pytest.mark.parametrize(
         "engagement_id",
-        ["", "../other", "a/b", "a\\b", "eng a", "eng.a", "a" * 129, "eng%2e", "eng\0"],
+        [
+            "ENG-A",  # folded would collide with eng-a
+            "a" * (MAX_PORTAL_SCOPE_LENGTH - 6),  # truncated would collide
+            "a" * 129,
+            "eng_a",  # legal in blob.ts, illegal as a container
+            "eng--a",
+            "-eng",
+            "eng-",
+            "",
+            "../other",
+            "a/b",
+            "a\\b",
+            "eng a",
+            "eng.a",
+            "eng%2e",
+            "eng\0",
+            "eng\n",
+            "eng\r\n",  # Python's $ matches before a newline
+        ],
     )
-    def test_rejects_an_engagement_id_that_could_escape_its_scope(self, engagement_id):
+    def test_refuses_an_id_that_cannot_make_a_safe_unique_scope(self, engagement_id):
         with pytest.raises(InvalidPortalScope):
             portal_scope(engagement_id)
 
@@ -256,10 +286,11 @@ class TestPublisherConstruction:
             build_portal_publisher(azure, ttl_hours=24)
         assert blob.call_args.kwargs["sas_ttl_hours"] == 24
 
-    def test_an_unexpected_cloud_value_cannot_reach_a_deployer_unresolved(self):
-        # Targets only ever come from resolve_portal_storage, but a hand-built
-        # one must still fall to the documented default rather than crash.
+    def test_an_unrecognised_cloud_fails_closed_instead_of_picking_one(self):
+        # resolve_portal_storage cannot produce this, but a publisher that fell
+        # back to a cloud would publish somewhere the caller did not choose.
         target = PortalStorageTarget(cloud="gcp", scope="portal-x", account=_ACCOUNT)
         with patch("cna.delivery_portal.azure_blob_deployer.AzureBlobDeployer") as blob:
-            build_portal_publisher(target, ttl_hours=1)
-        blob.assert_called_once()
+            with pytest.raises(PortalStorageNotConfigured):
+                build_portal_publisher(target, ttl_hours=1)
+        blob.assert_not_called()

@@ -27,7 +27,7 @@ import psycopg2.extras
 from fastapi import BackgroundTasks, FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 # Ensure the repo root is on the path so `cna` package is importable.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -1471,7 +1471,10 @@ def intake(body: dict) -> dict:
 
 class PublishRequest(BaseModel):
     engagement_id: str
-    ttl_hours: int = 168  # AccessManager hard-caps at 7 days
+    # AccessManager and both deployers hard-cap at 7 days, so only the floor is
+    # stated here: zero or negative would ask the SDK to sign an already-expired
+    # link, which surfaces as a sanitised downstream error rather than a 422.
+    ttl_hours: int = Field(168, ge=1)
 
 
 def _slugify_filename(title: str, extension: str) -> str:

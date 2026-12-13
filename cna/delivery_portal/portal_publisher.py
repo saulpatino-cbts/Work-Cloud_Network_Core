@@ -37,7 +37,13 @@ secret is accepted as an argument.
 the matching ``portal-<engagement id>/`` key prefix inside the artifacts bucket
 — the same scope ``apps/cna-web/lib/blob.ts`` deletes (``deleteContainer``
 deletes that container on Azure and exactly that prefix on AWS), so engagement
-teardown already cleans up both clouds.
+teardown already cleans up both clouds. The scope is therefore the *exact*
+string ``portal-<engagement id>``: nothing is case-folded and nothing is
+truncated. Both of those are many-to-one, and the deleter applies neither, so
+folding would let two engagements share one scope — the second publish
+overwriting the first behind an already-issued signed URL — while leaving a
+scope the deleter can never name, so retention would quietly never complete. An
+engagement id that cannot make a valid scope is refused instead (422).
 
 **Known AWS limitation, deliberately not papered over.** An S3 pre-signed URL
 is signed with the caller's credentials, so it stops working when those
@@ -73,30 +79,43 @@ AZURE_ACCOUNT_ENV = "AZURE_STORAGE_ACCOUNT_NAME"
 #: Container name on Azure, key prefix on AWS. ``apps/cna-web/lib/blob.ts``
 #: builds the same string when it tears an engagement's portal down.
 PORTAL_SCOPE_PREFIX = "portal-"
-#: Azure container names cap at 63 characters. Engagement ids are cuids (~25
-#: lowercase alphanumerics), so this truncation is a guard, not a routine path.
+#: Azure container names cap at 63 characters, so a longer scope is refused
+#: rather than truncated. Engagement ids are cuids (~25 lowercase
+#: alphanumerics), so this is a guard, not a routine path.
 MAX_PORTAL_SCOPE_LENGTH = 63
 
 #: Mirrors ``validateEngagement`` in ``apps/cna-web/lib/blob.ts``. Keeps a path
 #: separator or dot segment out of the S3 key prefix and the container name.
-_ENGAGEMENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+#: ``fullmatch`` rather than ``match``: Python's ``$`` also matches before a
+#: trailing newline, which the TypeScript regex does not, and a newline in a
+#: key prefix forges a second line in this module's log output.
+_ENGAGEMENT_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
+
+#: The resulting scope must also be a legal Azure container name. Byte for byte
+#: the ``AZURE_CONTAINER`` rule of ``apps/cna-web/lib/storage.ts``: no ``--``,
+#: no leading or trailing ``-``, lowercase, no ``_``. Checked on both clouds so
+#: the two never diverge in what they will publish.
+_PORTAL_SCOPE_RE = re.compile(r"(?!.*--)[a-z0-9][a-z0-9-]{1,61}[a-z0-9]")
 
 #: Mirrors the Azure account check in ``apps/cna-web/lib/storage.ts``.
-_AZURE_ACCOUNT_RE = re.compile(r"^[a-z0-9]{3,24}$")
+_AZURE_ACCOUNT_RE = re.compile(r"[a-z0-9]{3,24}")
 
 #: Mirrors the S3 bucket check in ``apps/cna-web/lib/storage.ts``: a plain
 #: general-purpose bucket NAME, never a URL, ARN, directory bucket, access-point
 #: alias or Multi-Region Access Point.
-_S3_BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
+_S3_BUCKET_RE = re.compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
 _S3_BUCKET_FORBIDDEN_SUBSTRINGS = ("..", ".-", "-.")
 _S3_BUCKET_FORBIDDEN_PREFIXES = ("xn--", "sthree-", "amzn-s3-demo-")
 _S3_BUCKET_FORBIDDEN_SUFFIXES = ("-s3alias", "--ol-s3", ".mrap", "--x-s3", "--table-s3")
 _IPV4_RE = re.compile(r"^\d+\.\d+\.\d+\.\d+$")
 
-#: The appliances' Terraform owns the artifacts bucket and its CORS, and the
-#: ECS task role is deliberately not granted ``s3:PutBucketCors``. Publishing
-#: one engagement's portal must never rewrite the shared bucket's CORS, so the
-#: appliance publisher opts out of the CLI deployer's per-run CORS write.
+#: The appliance task role deliberately holds no ``s3:PutBucketCors``, and the
+#: shared artifacts bucket's CORS is not this code's to write: the CLI
+#: deployer's per-run write replaces the whole CORS document with
+#: ``AllowedOrigins: ["*"]``, which publishing one engagement's portal must
+#: never do to a bucket every engagement shares. Nothing in the portal needs
+#: it either — the index and its links are navigations and downloads over
+#: signed URLs, not cross-origin requests.
 APPLIANCE_CONFIGURES_BUCKET_CORS = False
 
 
@@ -110,23 +129,29 @@ class InvalidPortalScope(ValueError):
 
 def _is_valid_bucket(bucket: str) -> bool:
     return bool(
-        _S3_BUCKET_RE.match(bucket)
+        _S3_BUCKET_RE.fullmatch(bucket)
         and not any(part in bucket for part in _S3_BUCKET_FORBIDDEN_SUBSTRINGS)
         and not bucket.startswith(_S3_BUCKET_FORBIDDEN_PREFIXES)
         and not bucket.endswith(_S3_BUCKET_FORBIDDEN_SUFFIXES)
-        and not _IPV4_RE.match(bucket)
+        and not _IPV4_RE.fullmatch(bucket)
     )
 
 
 def portal_scope(engagement_id: str) -> str:
     """Return the per-engagement portal scope: container name, or S3 key prefix.
 
-    Raises :class:`InvalidPortalScope` for an id that could escape its own
-    scope. The shape is unchanged from the Azure-only handler this replaced.
+    Always exactly ``portal-<engagement id>`` — the string
+    ``apps/cna-web/lib/blob.ts`` deletes on teardown. Raises
+    :class:`InvalidPortalScope` for an id that could escape its own scope,
+    collide with another engagement's, or make a scope one of the two clouds
+    would refuse.
     """
-    if not _ENGAGEMENT_ID_RE.match(engagement_id or ""):
+    if not _ENGAGEMENT_ID_RE.fullmatch(engagement_id or ""):
         raise InvalidPortalScope("Engagement id is not a valid portal storage scope")
-    return f"{PORTAL_SCOPE_PREFIX}{engagement_id.lower()}"[:MAX_PORTAL_SCOPE_LENGTH]
+    scope = f"{PORTAL_SCOPE_PREFIX}{engagement_id}"
+    if len(scope) > MAX_PORTAL_SCOPE_LENGTH or not _PORTAL_SCOPE_RE.fullmatch(scope):
+        raise InvalidPortalScope("Engagement id does not make a valid portal storage scope")
+    return scope
 
 
 @dataclass(frozen=True)
@@ -159,15 +184,18 @@ def resolve_portal_storage(
     environment = os.environ if env is None else env
     scope = portal_scope(engagement_id)
     cloud = resolve_appliance_cloud(environment.get(APPLIANCE_CLOUD_ENV))
+    # Not trimmed: apps/cna-web/lib/storage.ts does not trim either, and a value
+    # one tier accepts and the other rejects is the drift this mirroring exists
+    # to prevent.
     if cloud == CLOUD_AWS:
-        bucket = (environment.get(AWS_BUCKET_ENV) or "").strip()
+        bucket = environment.get(AWS_BUCKET_ENV) or ""
         if not _is_valid_bucket(bucket):
             raise PortalStorageNotConfigured(
                 f"{AWS_BUCKET_ENV} must be a valid S3 bucket name on an AWS appliance."
             )
         return PortalStorageTarget(cloud=CLOUD_AWS, scope=scope, bucket=bucket)
-    account = (environment.get(AZURE_ACCOUNT_ENV) or "").strip()
-    if not _AZURE_ACCOUNT_RE.match(account):
+    account = environment.get(AZURE_ACCOUNT_ENV) or ""
+    if not _AZURE_ACCOUNT_RE.fullmatch(account):
         raise PortalStorageNotConfigured(
             f"{AZURE_ACCOUNT_ENV} must be a valid storage account name on an Azure appliance."
         )
@@ -234,5 +262,10 @@ def build_portal_publisher(target: PortalStorageTarget, ttl_hours: int) -> Porta
     if target.cloud == CLOUD_AWS:
         logger.info("Publishing portal to s3://%s/%s", target.bucket, target.scope)
         return _S3PortalPublisher(target.bucket, target.scope, ttl_hours)
-    logger.info("Publishing portal to Azure container %s", target.scope)
-    return _AzurePortalPublisher(target.account, target.scope, ttl_hours)
+    if target.cloud == CLOUD_AZURE:
+        logger.info("Publishing portal to Azure container %s", target.scope)
+        return _AzurePortalPublisher(target.account, target.scope, ttl_hours)
+    # resolve_portal_storage cannot produce this, but a publisher that fell back
+    # to one cloud on an unrecognised value would publish somewhere the caller
+    # did not choose. Fail closed instead.
+    raise PortalStorageNotConfigured("No portal publisher for the resolved appliance cloud.")

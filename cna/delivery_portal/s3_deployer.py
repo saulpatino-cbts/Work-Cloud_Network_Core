@@ -14,8 +14,9 @@ Design contracts:
 Required IAM permissions for CNA-Publish role:
   s3:PutObject         — upload deliverables
   s3:PutBucketCors     — CORS configuration; NOT needed when the caller passes
-                         configure_cors_on_upload=False (the appliance API does,
-                         because its Terraform owns the shared bucket's CORS)
+                         configure_cors_on_upload=False. The appliance API does,
+                         because its task role deliberately holds no such grant
+                         and a shared bucket's CORS is not one publish's to write
   s3:GetObject         — pre-signed URL generation
   s3:DeleteObject      — retention cleanup (called by RetentionEngine)
   s3:ListBucket        — status checks
@@ -181,8 +182,10 @@ class S3Deployer:
         progress_callback(filename, bytes_transferred, total_bytes)
 
         CORS is configured first only when this deployer owns the bucket's CORS.
-        A caller sharing a bucket whose CORS belongs to its own infrastructure
-        passes ``configure_cors_on_upload=False`` and needs no s3:PutBucketCors.
+        ``put_bucket_cors`` replaces the whole document with
+        ``AllowedOrigins: ["*"]``, so a caller publishing into a bucket it
+        shares passes ``configure_cors_on_upload=False`` and then needs no
+        s3:PutBucketCors grant at all.
         """
         if self._configure_cors_on_upload:
             self.configure_cors()

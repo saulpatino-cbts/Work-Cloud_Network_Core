@@ -9,6 +9,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **A transient mirror reset no longer fails an image publish: the build step is
+  retried, not the download (#262).** `200-build-images` publishes, signs and attests
+  every image, and every shipped stage runs the distribution security upgrade on each
+  build, so every publish reaches a Debian or Alpine mirror. One reset from a mirror
+  failed the whole thing (`libgvc6`, observed on a green commit during #166). The
+  obvious fix is not available: the Dockerfiles pin `Acquire::Retries=0` deliberately,
+  because apt below 3.0.4 (CVE-2026-109518, DSA-6607-1) needs a non-zero retry count
+  for its HTTP redirect/resume hardlink verification bypass, and 0 is the recommended
+  mitigation. That control is untouched, and `tests/unit/test_image_security_upgrade.py`
+  still pins it.
+
+  `scripts/ci/retry_image_build.sh` wraps each publishing build instead. Every attempt
+  is a fresh `docker buildx build`, so apt starts from a clean state with no partial
+  file to resume and no hardlink carried between attempts — the retry the CVE needs is
+  an in-protocol one, and re-running the build never offers it. Three attempts, waiting
+  15 s then 30 s, and the failure is **classified** before any of that: an integrity or
+  signature failure, a `404`, a missing package, a 401/403, a Dockerfile defect or a
+  full disk fails on the first attempt, as does anything the classifier does not
+  recognise — the default is to fail, not to retry. Only a transient transport error is
+  retried. The cost is accepted and stated: an attempt is a full rebuild, because
+  `PUBLISH_CACHE_BUST` busts the cache from the upgrade layer onwards.
+
+  A JavaScript action cannot be wrapped in a shell loop and `docker/build-push-action`
+  has no retry input, so the four publishing builds are now `docker buildx build`
+  commands that spell out what the action supplied — including
+  `builder-id=<run URL>` on `--provenance`, which the appliances verify as
+  `predicate.builder.id`. Each build now proves that value reached its own provenance
+  before the digest is signed, rather than letting a missing builder id surface as a
+  refusal in both appliances at deploy time. `crazy-max/ghaction-github-runtime`
+  (SHA-pinned) re-exposes the Actions cache runtime the action used to inject, and the
+  cache export carries `ignore-error=true` so an unreachable cache cannot fail a
+  publish that built and pushed correctly. `tests/unit/test_build_retry_wrapper.py`
+  pins the wiring and runs the wrapper for real; `test_image_security_upgrade.py` now
+  reads both build forms, so it keeps watching the workflow that publishes.
+
 ### Added
 
 - **The client delivery portal link reaches 30 days, and can be withdrawn (#260).**

@@ -11,6 +11,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Every list that must agree in several places is now measured against one source
+  (#247).** The Azure appliance found this shape in its own CI (AZURE #109): a workflow
+  enumerated its Terraform roots while a guard *discovered* them, two authoritative
+  lists with nothing comparing them. The sweep that notification asked for found five
+  instances in this repository's own scope — the build manifest's schema, written as a
+  `<<EOF` heredoc in `200-build-images.yml` and re-spelled in `resolve_scan_targets.py`
+  and in two of `370`'s `jq` reads; `370`'s `COMPONENT_PATTERNS` and `PROTECTED_RAW`;
+  the tag-class regexes in `200`'s `tag-images` step; the guardrail-script set, written
+  out in `.pre-commit-config.yaml`, in `300-test-codebase`'s `repository-guardrails` job
+  and in `test_guardrail_scripts.py`; and the Dockerfile lists in `300`'s `FILES=(…)`
+  and `.github/dependabot.yml`. `tests/unit/test_shared_list_reconciliation.py` closes
+  all five, each against **one** source: `resolve_scan_targets.IMAGE_KEYS` for the roles
+  (the module that already fails closed on an unexpected manifest key), and the
+  filesystem glob for the scripts and the Dockerfiles, so the new module cannot become
+  the next unreconciled copy. The failure these prevent is silent: a fifth image role
+  would be published, never scanned by `390`, never pruned by `370` and never protected
+  from `370`, with every static check green. `370`'s retired `worker` role is recorded
+  in an explicit `RETIRED_ROLES` set rather than deleted — tags pushed under a retired
+  role outlive the role, and dropping the pattern would strand them unprunable. These
+  are static reads of workflow text: they prove the files agree with one another, not
+  that a published image, a registry listing or a Dependabot run behaves as they say.
+  The version-pin half of the same class is **not** closed, and one row of it has
+  already drifted — `ruff` is pinned at `v0.15.10` in `.pre-commit-config.yaml`,
+  floored at `>=0.17.6` in `pyproject.toml`'s dev group and at `>=0.15.10` in
+  `300-test-codebase.yml`, so CI runs whatever released that morning while the hook
+  runs exactly 0.15.10. It is recorded on #247 for a follow-up rather than fixed here.
+
 - **The unreferenced-module guard now asks *who* reaches a module, not only whether
   anything does (#244).** `tests/unit/test_unreferenced_module_guard.py` computed
   reachability once, from a root set that included `tests/`, and said so in its own

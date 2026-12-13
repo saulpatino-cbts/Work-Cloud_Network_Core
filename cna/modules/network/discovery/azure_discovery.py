@@ -30,8 +30,11 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import Any
 
 from azure.core.exceptions import (
     AzureError,
@@ -159,6 +162,25 @@ _DIAGNOSTIC_SETTINGS_PROVIDER_PATH = "providers/Microsoft.Insights/diagnosticSet
 # The one character that must survive percent-encoding when the resource id is
 # quoted into the request path: an ARM id is a path, not an opaque token.
 _ARM_PATH_SEPARATOR = "/"
+# The JSON key on a diagnostic setting that names its Log Analytics sink.
+_DIAGNOSTIC_WORKSPACE_KEY = "workspaceId"
+
+
+class DiagnosticCheck(StrEnum):
+    """The outcome of reading one resource's diagnostic settings.
+
+    Two values are not enough (board CORE #238). A denied (403), throttled
+    (429) or otherwise failed read used to return ``False``, which the tally
+    counted as a resource *without* diagnostics — a control reported missing
+    that was never looked at. ``NOT_CHECKED`` keeps the two apart all the way
+    to the report, so a coverage percentage is never computed over resources
+    nobody could read.
+    """
+
+    PRESENT = "present"
+    ABSENT = "absent"
+    NOT_CHECKED = "not_checked"
+
 
 # Well-known subnet names that are always infrastructure-owned (never workload PUBLIC)
 _INFRA_SUBNET_NAMES = {
@@ -1907,8 +1929,63 @@ class AzureDiscovery:
         except AzureError as e:
             logger.warning("[%s] Log Analytics listing failed: %s", sub_id, e)
 
-    def _has_la_diagnostic(self, sub_id: str, resource_id: str) -> bool:
-        """Return True if the resource has a Log Analytics diagnostic-settings sink.
+    @contextmanager
+    def _arm_client_for(self, sub_id: str) -> Generator[Any, None, None]:
+        """Yield one generic-ARM client for *sub_id* and close it on every path.
+
+        One client per subscription, not one per resource (board CORE #239).
+        ``ResourceManagementClient`` owns an ``azure.core`` pipeline with an
+        HTTP transport and its connection pool; building one per resource
+        opened a fresh pool, with its own TCP and TLS handshake, for every
+        firewall, bastion host, gateway, application gateway and load balancer
+        in the engagement, and dropped each one unclosed for the garbage
+        collector. ARM throttles per identity, so that shape reached the limit
+        soonest on exactly the large estates where discovery is already slow.
+
+        The ``send_request`` guard travels with the construction it checks, and
+        stays loud for the reason the next method's docstring gives.
+        """
+        # Deliberately no `except ImportError` here, unlike the sibling
+        # _obs_collect_* methods. They degrade symmetrically — an empty list, or
+        # counts left at 0/0. This one cannot: _obs_tally_diagnostics increments
+        # `*_total` per resource, so swallowing a missing SDK would publish
+        # "0 of N have diagnostics" for resources nobody looked at. Letting
+        # ImportError reach _run_observability_scan's handler drops the whole
+        # observability block loudly instead, which is the honest failure.
+        # (board CORE #214)
+        from azure.mgmt.resource.resources import ResourceManagementClient
+
+        client = ResourceManagementClient(self._cred, sub_id)
+        try:
+            # Same reasoning, for the other way the surface can vanish: an
+            # AttributeError is not an AzureError, so without this it would
+            # escape as a bare attribute error on a generated client. Raised
+            # here it says "not checked", which is what it means. It is a
+            # pre-flight failure of the whole subscription's read, so it stays
+            # a RuntimeError rather than becoming DiagnosticCheck.NOT_CHECKED:
+            # the latter is for a per-resource HTTP outcome.
+            if not hasattr(client, "send_request"):
+                raise RuntimeError(
+                    "ResourceManagementClient has no `send_request`; diagnostic-settings "
+                    "coverage was NOT CHECKED for this subscription. Treating it as absent "
+                    "would report a control missing that was never looked at."
+                )
+            yield client
+        finally:
+            close = getattr(client, "close", None)
+            if callable(close):
+                close()
+
+    def _check_la_diagnostic(self, client: Any, resource_id: str) -> DiagnosticCheck:
+        """Report whether the resource has a Log Analytics diagnostic-settings sink.
+
+        Three outcomes, not two (board CORE #238): ``PRESENT``, ``ABSENT``, and
+        ``NOT_CHECKED`` when the read itself failed — a 403 because the
+        assessment identity cannot read diagnostic settings on that resource, a
+        429, a transient 5xx, or a 200 whose body will not parse. Returning
+        ``ABSENT`` for those reported a control missing that was never looked
+        at; the caller now tallies them apart and the analysis engine and the
+        report template keep them apart.
 
         Read through generic ARM rather than through
         ``MonitorManagementClient.diagnostic_settings`` (board CORE #229).
@@ -1930,40 +2007,17 @@ class AzureDiscovery:
         the sovereign-cloud endpoint for the active ``AzureClouds`` setting,
         and the retry and logging policies — it is not a hand-rolled HTTP call.
         """
-        # Deliberately no `except ImportError` here, unlike the sibling
-        # _obs_collect_* methods. They degrade symmetrically — an empty list, or
-        # counts left at 0/0. This one cannot: _obs_tally_diagnostics has already
-        # incremented `*_total` for the resource, so returning False on a missing
-        # SDK would publish "0 of N have diagnostics" when the truth is "not
-        # checked". analysis_engine.py raises a remediation finding per resource
-        # in that gap and ch5_resilience.j2 prints it, so the report would assert
-        # a control is absent that was never looked at. Letting ImportError reach
-        # _run_observability_scan's handler drops the whole observability block
-        # loudly instead, which is the honest failure. (board CORE #214)
         from urllib.parse import quote
 
         from azure.core.rest import HttpRequest
-        from azure.mgmt.resource.resources import ResourceManagementClient
-
-        client = ResourceManagementClient(self._cred, sub_id)
-        # Same reasoning as the ImportError paragraph above, for the other way
-        # the surface can vanish: an AttributeError is not an AzureError, so
-        # without this it would escape the handler below anyway — but silently,
-        # as a bare attribute error on a generated client. Raised here it says
-        # "not checked", which is what it means, and it still reaches
-        # _run_observability_scan loudly rather than degrading to "absent".
-        if not hasattr(client, "send_request"):
-            raise RuntimeError(
-                "ResourceManagementClient has no `send_request`; diagnostic-settings "
-                "coverage was NOT CHECKED for this subscription. Treating it as absent "
-                "would report a control missing that was never looked at."
-            )
 
         # `id` is Optional[str] on every SDK resource model and the callers pass
         # `resource.id` straight through. A None would interpolate as the literal
         # "None/providers/...", resolve against the ARM base, 404, and be counted
         # as "no diagnostic settings" — the absent-versus-not-checked confusion
-        # this method exists to avoid. Loud, like the two guards above it.
+        # this method exists to avoid. It stays a RuntimeError rather than
+        # NOT_CHECKED: a resource with no usable ARM id is a defect in the
+        # discovery data, not a permissions gap to be reported to a customer.
         if not resource_id or not resource_id.startswith("/subscriptions/"):
             raise RuntimeError(
                 "diagnostic-settings coverage was NOT CHECKED: the resource carries no "
@@ -1982,60 +2036,90 @@ class AzureDiscovery:
             # operation-group call: a 403 or 404 body carries no `value` key, so
             # without this the failure falls through the success path and reads as
             # a clean "this resource has no diagnostic settings", silently.
-            #
-            # What the line buys is visibility, not a different verdict. The
-            # HttpResponseError it raises IS an AzureError, so it lands in the
-            # handler below and still returns False: a denied or failed read is
-            # still counted as absent, exactly as the MonitorManagementClient path
-            # did before board CORE #229. Carrying "not checked" through an HTTP
-            # failure needs a third outcome threaded through _obs_tally_diagnostics,
-            # the analysis engine and the report template — a behaviour change wider
-            # than this one, raised as its own board item rather than claimed here.
-            # What this line does guarantee is that the failure is logged instead of
-            # invisible, and TestNonSuccess asserts exactly that.
+            # The HttpResponseError it raises IS an AzureError, so it lands in
+            # the handler below — which now answers NOT_CHECKED rather than
+            # ABSENT, the change board CORE #238 asked for.
             response.raise_for_status()
             payload = response.json()
         except AzureError as _e:
-            logger.debug("Diagnostic settings query failed for %s: %s", resource_id, _e)
-            return False
+            # A 403, a 429, a transient 5xx: the read did not happen. Logged at
+            # warning rather than debug — it is a gap in the assessment, not a
+            # trace detail, and it is the only record of which resource was
+            # skipped (the counters carry how many, not which).
+            logger.warning(
+                "Diagnostic settings query failed for %s — NOT CHECKED, not reported as absent: %s",
+                resource_id,
+                _e,
+            )
+            return DiagnosticCheck.NOT_CHECKED
         except ValueError as _e:  # a 200 whose body is not JSON
-            logger.debug("Diagnostic settings response unparsable for %s: %s", resource_id, _e)
-            return False
+            logger.warning(
+                "Diagnostic settings response unparsable for %s — NOT CHECKED, not "
+                "reported as absent: %s",
+                resource_id,
+                _e,
+            )
+            return DiagnosticCheck.NOT_CHECKED
 
         for setting in payload.get("value") or []:
             # `workspaceId` is present but empty on a setting that ships only to
             # storage or an event hub, which is why this is a truthiness test and
             # not a membership test. Matches the SDK model's `workspace_id`.
-            if (setting.get("properties") or {}).get("workspaceId"):
-                return True
-        return False
+            if (setting.get("properties") or {}).get(_DIAGNOSTIC_WORKSPACE_KEY):
+                return DiagnosticCheck.PRESENT
+        return DiagnosticCheck.ABSENT
+
+    # Per resource type: the ObservabilityData counters the tally writes.
+    # (total, observed-with-a-sink, read-failed). Declared once rather than
+    # spelled at the call site so the three stay in step.
+    _DIAGNOSTIC_COUNTERS: tuple[tuple[str, str, str, str], ...] = (
+        ("firewalls", "firewalls_total", "firewalls_with_diagnostics", "firewalls_not_checked"),
+        ("bastion_hosts", "bastion_total", "bastion_with_diagnostics", "bastion_not_checked"),
+        ("gateways", "gateways_total", "gateways_with_diagnostics", "gateways_not_checked"),
+        ("appgws", "appgw_total", "appgw_with_diagnostics", "appgw_not_checked"),
+        ("load_balancers", "lb_total", "lb_with_diagnostics", "lb_not_checked"),
+    )
 
     def _obs_collect_diagnostics(self, sub_id, ctx, obs) -> None:
         resource_groups = [
-            (ctx.firewalls, "firewalls_total", "firewalls_with_diagnostics"),
-            (ctx.bastion_hosts, "bastion_total", "bastion_with_diagnostics"),
-            (ctx.gateways, "gateways_total", "gateways_with_diagnostics"),
-            (ctx.appgws, "appgw_total", "appgw_with_diagnostics"),
-            (ctx.load_balancers, "lb_total", "lb_with_diagnostics"),
+            (getattr(ctx, ctx_attr, None) or [], total_attr, diag_attr, unchecked_attr)
+            for ctx_attr, total_attr, diag_attr, unchecked_attr in self._DIAGNOSTIC_COUNTERS
         ]
-        for resources, total_attr, diag_attr in resource_groups:
-            self._obs_tally_diagnostics(sub_id, resources or [], obs, total_attr, diag_attr)
+        if not any(resources for resources, *_ in resource_groups):
+            # Nothing to read: do not build (and do not fail pre-flight on) a
+            # client for a subscription that owns none of these resource types.
+            return
+        with self._arm_client_for(sub_id) as client:
+            for resources, total_attr, diag_attr, unchecked_attr in resource_groups:
+                self._obs_tally_diagnostics(
+                    client, resources, obs, total_attr, diag_attr, unchecked_attr
+                )
 
-    def _obs_tally_diagnostics(self, sub_id, resources, obs, total_attr, diag_attr) -> None:
+    def _obs_tally_diagnostics(
+        self, client, resources, obs, total_attr, diag_attr, unchecked_attr
+    ) -> None:
         for resource in resources:
             setattr(obs, total_attr, getattr(obs, total_attr) + 1)
-            if self._has_la_diagnostic(sub_id, resource.id):
+            outcome = self._check_la_diagnostic(client, resource.id)
+            if outcome is DiagnosticCheck.PRESENT:
                 setattr(obs, diag_attr, getattr(obs, diag_attr) + 1)
+            elif outcome is DiagnosticCheck.NOT_CHECKED:
+                # Counted apart from the gap: `*_total - *_with_diagnostics`
+                # alone would report this resource's control as absent.
+                setattr(obs, unchecked_attr, getattr(obs, unchecked_attr) + 1)
 
     def _obs_collect_alert_counts(self, sub_id, obs) -> None:
         try:
             from azure.mgmt.monitor import MonitorManagementClient
 
-            mon = MonitorManagementClient(self._cred, sub_id)
-            obs.metric_alert_count = len(_safe_list(mon.metric_alerts.list_by_subscription()))
-            obs.activity_log_alert_count = len(
-                _safe_list(mon.activity_log_alerts.list_by_subscription_id())
-            )
+            # Context-managed for the same reason as _arm_client_for: this one
+            # is built per subscription rather than per resource, so it is
+            # hygiene rather than throttling pressure (board CORE #239).
+            with MonitorManagementClient(self._cred, sub_id) as mon:
+                obs.metric_alert_count = len(_safe_list(mon.metric_alerts.list_by_subscription()))
+                obs.activity_log_alert_count = len(
+                    _safe_list(mon.activity_log_alerts.list_by_subscription_id())
+                )
         except ImportError:
             logger.warning("azure-mgmt-monitor not installed — alert-rule counts skipped")
         except AzureError as e:

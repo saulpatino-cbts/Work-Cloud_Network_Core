@@ -20,7 +20,12 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from cna.ai_engine.analysis_engine import AnalysisEngine, AnalysisOptions
+from cna.ai_engine.analysis_engine import (
+    R_AZ_BASTION_NO_DIAGNOSTICS,
+    R_AZ_FW_NO_DIAGNOSTICS,
+    AnalysisEngine,
+    AnalysisOptions,
+)
 from cna.ai_engine.observed_state_enforcer import ObservedStateEnforcer, ObservedStateViolation
 from cna.core.findings_schema import (
     Finding,
@@ -42,6 +47,7 @@ from cna.core.topology_schema import (
     AzureVirtualNetworkGateway,
     DirectConnectConnection,
     FrontDoorWAFPolicy,
+    ObservabilityData,
     PeeringState,
     SecurityGroup,
     SecurityGroupRule,
@@ -572,3 +578,62 @@ class TestAzurePeeringGatewayTransit:
         before = len(engine._findings)
         engine._check_azure_peering_gateway_transit(sub, "sub-001")
         assert len(engine._findings) > before, "no local gateway — the finding should be emitted"
+
+
+class TestDiagnosticCoverageExcludesNotCheckedResources:
+    """`_check_azure_observability` against the three-valued counters (CORE #238).
+
+    A diagnostic-settings read that was denied or failed is counted in
+    `*_not_checked`, and the denominator of every coverage statement is
+    `*_total - *_not_checked`. Before this, a 403 on a firewall was
+    indistinguishable from a firewall with no diagnostic sink, so a permissions
+    gap in the assessment identity was published as a customer finding.
+    """
+
+    def _sub(self, **obs_fields) -> AzureSubscriptionTopology:
+        sub = AzureSubscriptionTopology(subscription_id="sub-001", tenant_id="tenant-001")
+        sub.observability = ObservabilityData(**obs_fields)
+        return sub
+
+    def _findings(self, engine, sub, rule_id: str) -> list:
+        engine._check_azure_observability(sub, "sub-001")
+        return [f for f in engine._findings if f.rule_id == rule_id]
+
+    def test_a_fully_unreadable_subscription_emits_no_coverage_finding(self, engine):
+        sub = self._sub(firewalls_total=3, firewalls_with_diagnostics=0, firewalls_not_checked=3)
+
+        assert self._findings(engine, sub, R_AZ_FW_NO_DIAGNOSTICS) == [], (
+            "every read was denied, so nothing is known about the control; "
+            "emitting the finding publishes 0% coverage for resources nobody read"
+        )
+
+    def test_the_denominator_counts_only_the_resources_that_were_read(self, engine):
+        sub = self._sub(firewalls_total=5, firewalls_with_diagnostics=3, firewalls_not_checked=1)
+
+        findings = self._findings(engine, sub, R_AZ_FW_NO_DIAGNOSTICS)
+
+        assert len(findings) == 1
+        fact = findings[0].observed_state.fact
+        assert "1 of 4 Azure Firewall(s)" in fact, fact
+
+    def test_the_fact_says_how_many_were_not_checked(self, engine):
+        sub = self._sub(firewalls_total=5, firewalls_with_diagnostics=3, firewalls_not_checked=1)
+
+        fact = self._findings(engine, sub, R_AZ_FW_NO_DIAGNOSTICS)[0].observed_state.fact
+
+        assert "NOT CHECKED" in fact, fact
+        assert "1 of 5" in fact, fact
+
+    def test_a_clean_subscription_reads_exactly_as_before(self, engine):
+        """No failed reads: the caveat is absent and the denominator is the total."""
+        sub = self._sub(firewalls_total=5, firewalls_with_diagnostics=3, firewalls_not_checked=0)
+
+        fact = self._findings(engine, sub, R_AZ_FW_NO_DIAGNOSTICS)[0].observed_state.fact
+
+        assert "2 of 5 Azure Firewall(s)" in fact, fact
+        assert "NOT CHECKED" not in fact, fact
+
+    def test_bastion_coverage_uses_the_same_denominator(self, engine):
+        sub = self._sub(bastion_total=2, bastion_with_diagnostics=0, bastion_not_checked=2)
+
+        assert self._findings(engine, sub, R_AZ_BASTION_NO_DIAGNOSTICS) == []

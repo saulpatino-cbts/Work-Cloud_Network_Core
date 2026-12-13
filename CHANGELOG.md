@@ -217,6 +217,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A denied diagnostic-settings read is reported as "not checked", not as a control
+  that is absent (#238, CORE #238).** `_has_la_diagnostic` returned `bool`. #237 made
+  three *pre-flight* failures loud — a missing SDK surface, a client without
+  `send_request`, and an unusable ARM id each raise `RuntimeError` saying "NOT
+  CHECKED" — but an **HTTP** failure got no such treatment: `response.raise_for_status()`
+  raises `HttpResponseError`, which **is** an `AzureError`, so a 403 (the assessment
+  identity cannot read diagnostic settings on that resource), a 429, or a transient
+  5xx landed in the bottom handler and returned `False`. `_obs_tally_diagnostics` had
+  already incremented `*_total`, so the resource was published as one *without*
+  diagnostics — a control reported missing that was never looked at, and a
+  subscription where every read was denied rendered as "0% coverage".
+
+  The third outcome is threaded the whole way. `_has_la_diagnostic` is now
+  `_check_la_diagnostic` and returns a `DiagnosticCheck` (`PRESENT` / `ABSENT` /
+  `NOT_CHECKED`); the failure handlers answer `NOT_CHECKED` and log at warning rather
+  than debug, because the counters carry how many were skipped and the log is the only
+  record of *which*. `ObservabilityData` gains `gateways_not_checked`,
+  `bastion_not_checked`, `firewalls_not_checked`, `appgw_not_checked` and
+  `lb_not_checked` (topology schema 1.3.0 → **1.4.0**; the fields default to 0, but
+  `batch_record` matches the version exactly, so existing records need re-exporting).
+  The analysis engine computes coverage over `*_total - *_not_checked` and says in the
+  finding's own `observed_state.fact` how many were not checked — worded "were NOT
+  CHECKED", because `ObservedStateEnforcer` rejects "could not be checked" as hedge
+  language. With every read denied the checked denominator is zero and no finding is
+  emitted at all. `ch5_resilience.j2` grows a "Not checked" column, the header "Total"
+  becomes "Checked", the Gap is counted against the checked column alone, and a note
+  under the table says a failed read is not evidence that logging is missing; the web
+  tier's `extractObservabilityPosture` does the same for the AI context block. The
+  three pre-flight `RuntimeError` guards are deliberately *not* folded into the soft
+  outcome: they mean the whole subscription's read is broken, not that one resource
+  was denied.
+
+- **One `ResourceManagementClient` per subscription, closed when the scan ends (#239,
+  CORE #239).** `_has_la_diagnostic` constructed a client on every call, and its only
+  caller loops once per resource across five resource groups per subscription — so the
+  count of clients was the count of firewalls, bastion hosts, gateways, application
+  gateways and load balancers in the whole engagement. Each holds an `azure.core`
+  pipeline with an HTTP transport and its connection pool; none was closed, so the
+  sockets were left to the garbage collector. ARM is rate-limited per identity, and
+  this grew with exactly the estates where discovery is already slowest. Construction
+  moves into `_arm_client_for`, a context manager owned by `_obs_collect_diagnostics`,
+  which already has subscription scope; it closes the client on the success path and
+  on the error path, and the `hasattr(client, "send_request")` guard moves with the
+  construction it checks and stays loud. A subscription owning none of the five
+  resource types builds no client at all. `_obs_collect_alert_counts` is context-managed
+  too — it was always per subscription, so that is hygiene rather than urgency.
+
 - **Two AWS discovery paths that were declared but could never run (#235).** Both are
   the shape #192 closed — a capability with no caller — and both were found while
   closing it.

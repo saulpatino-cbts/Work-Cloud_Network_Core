@@ -37,6 +37,7 @@ from cna.core.topology_schema import NetworkMetrics, ObservabilityData
 from cna.modules.network.discovery.azure_discovery import (
     AzureDiscovery,
     AzureDiscoveryOptions,
+    DiagnosticCheck,
     _MetricsContext,
     _safe_list,
 )
@@ -373,15 +374,15 @@ class TestDegradingCollectors:
 
         assert obs.network_watchers == []
 
-    def test_diagnostic_settings_read_returns_false_when_forbidden(self, discovery):
+    def test_diagnostic_settings_read_is_not_checked_when_forbidden(self, discovery):
+        """A 403 degrades to NOT_CHECKED, not to "the control is absent"."""
         discovery._credential = MagicMock()
-        rmc = MagicMock()
-        rmc.return_value.send_request.side_effect = _http(403, "AuthorizationFailed")
-        with patch(
-            "azure.mgmt.resource.resources.ResourceManagementClient",
-            rmc,
-        ):
-            assert discovery._has_la_diagnostic("sub-1", "/subscriptions/s/x/fw-1") is False
+        client = MagicMock()
+        client.send_request.side_effect = _http(403, "AuthorizationFailed")
+
+        outcome = discovery._check_la_diagnostic(client, "/subscriptions/s/x/fw-1")
+
+        assert outcome is DiagnosticCheck.NOT_CHECKED
 
     def test_gateway_metrics_still_record_the_gateway_when_throttled(self, discovery):
         metrics = NetworkMetrics()

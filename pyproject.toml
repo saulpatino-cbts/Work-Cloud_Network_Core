@@ -169,7 +169,14 @@ dev = [
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",               # coverage plugin (was missing from dev deps)
     "hypothesis>=6.170.32",             # property-based tests (production-readiness review invariants)
-    "ruff>=0.17.6",
+    # Exact pin, derived from `.pre-commit-config.yaml`'s ruff `rev:`, which is
+    # where the version is declared (board CORE #254). Not a floor: `ruff
+    # format` is a gate, so a floor let a contributor's `ruff check .` /
+    # `ruff format --check .` disagree with the hook and with CI. Bump the
+    # hook's `rev:` and this line together — they are reconciled by
+    # tests/unit/test_shared_list_reconciliation.py. Same reasoning as the
+    # `ty` pin below.
+    "ruff==0.17.6",
     # Exact pin, not a floor: ty gates CI as of board CORE #214, it is pre-1.0,
     # and it adds rules in patch releases, so an unpinned floor would let an
     # unrelated ty release redden every pull request. Bump deliberately, with

@@ -9,7 +9,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **The unreferenced-module guard now asks *who* reaches a module, not only whether
+  anything does (#244).** `tests/unit/test_unreferenced_module_guard.py` computed
+  reachability once, from a root set that included `tests/`, and said so in its own
+  docstring: "a module whose only caller is its own test still passes". It now
+  computes reachability twice over the same import graph — once from production
+  roots (entry points plus `cna.*` imports from any searched file outside `cna` and
+  outside `tests/`; `apps/` and `scripts/` stay roots, because the API and the CI
+  utilities run) and once with `tests/` added back. The difference is the set of
+  modules only their own tests reach, and `ALLOWED_TEST_ONLY` ratchets it the way
+  `ALLOWED_UNREACHABLE` ratchets the first question: one written reason per entry
+  and a pinned count, both moving down only. The two lists are disjoint by
+  construction and a test asserts it. Eleven modules are listed, every one read and
+  classified rather than taken from the graph; none is reached dynamically, because
+  the package has no `importlib.import_module` (only `importlib.metadata` version
+  lookups), no `__import__`, no `pkgutil`, no entry-point group beyond
+  `cna = "cna.cli.main:cli"` and no name-keyed dispatch, so `cna.core.module_runner`
+  — the obvious suspect — is unwired rather than hidden. Being on the list is not an
+  acceptance: `cna.modules.security.discovery.aws_security` is on it so the ratchet
+  can hold while a human decides about the five IAM actions its manifest declares.
+
 ### Removed
+
+- **`cna/core/topology_models.py` was a superseded draft of the topology contract,
+  and is deleted (#244).** It declared a parallel set of Pydantic models for the
+  discovery-to-diagram boundary ("Discovery engine (Phase C) MUST output these
+  models") that Phase C never used: `cna/core/topology_schema.py`, now at version
+  1.4.0, is the contract 21 production modules import. Nothing outside the module
+  and its own test referenced it — no import, no docstring, no comment, nowhere in
+  `apps/`, `scripts/` or the workflows. Removed with `tests/unit/test_topology_models.py`.
 
 - **The AWS Reachability Analyzer collector is gone; discovery is read-only again, and
   now provably so (#192, CORE ARCH-02).** `ReachabilityAnalyzer` in

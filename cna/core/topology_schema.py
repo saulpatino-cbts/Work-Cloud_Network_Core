@@ -287,10 +287,9 @@ class AWSSecurityFinding(BaseModel):
 
 # ── AWS surpass-Azure collectors (BUILD-01) ────────────────────────────────
 # New depth collectors on top of topology discovery: CloudWatch metrics,
-# VPC flow-log analysis, Transit Gateway route analysis, Cost Explorer, and the
-# flagship Reachability Analyzer. All observed-state only (DD-002); all
-# defaulted so checkpoints written before these fields existed still
-# deserialise.
+# VPC flow-log analysis, Transit Gateway route analysis and Cost Explorer. All
+# read-only and observed-state only (DD-002); all defaulted so checkpoints
+# written before these fields existed still deserialise.
 
 
 class AWSNetworkMetric(BaseModel):
@@ -356,22 +355,6 @@ class AWSNetworkCost(BaseModel):
     note: str = ""
 
 
-class AWSReachabilityPath(BaseModel):
-    """One Reachability Analyzer path result (C6 — FLAGSHIP surpass).
-
-    The path analysis resource is created, read, then torn down; this record is
-    the observed result only. `reachable=None` means the analysis could not run
-    (unavailable/denied) — a logged gap, not a failure.
-    """
-
-    name: str
-    source: str  # resource id or description
-    destination: str
-    reachable: bool | None = None
-    blocking_component: str | None = None  # the hop that blocks when not reachable
-    note: str = ""
-
-
 class AWSRegionTopology(BaseModel):
     account_id: str
     region: str
@@ -387,7 +370,6 @@ class AWSRegionTopology(BaseModel):
     network_metrics: list[AWSNetworkMetric] = Field(default_factory=list)
     flow_log_summaries: list[AWSFlowLogSummary] = Field(default_factory=list)
     tgw_route_analyses: list[AWSTGWRouteAnalysis] = Field(default_factory=list)
-    reachability_paths: list[AWSReachabilityPath] = Field(default_factory=list)
     discovery_blocked: bool = False
     block_reason: str | None = None
 

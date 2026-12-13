@@ -217,6 +217,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A batch record's schema versions are gated on semantic-version compatibility, not
+  string identity (#246).** `_validate_manifest` in `cna/core/batch_record.py` compared
+  both `schema_version` and `topology_schema_version` for exact equality. #245 moved
+  `TOPOLOGY_SCHEMA_VERSION` from `1.3.0` to `1.4.0` by adding five `*_not_checked`
+  counters to `ObservabilityData`, every one of them defaulting to `0` — a purely
+  additive change that a `1.3.0` payload deserialises through perfectly. The data was
+  compatible; only the gate said otherwise, so every record exported before the
+  appliance took that image was refused at resume time, which is the worst moment to
+  find out. Worse than the obstruction: an exact-match gate makes an additive bump as
+  fatal as a breaking one, which quietly rewards *not* bumping the minor when fields are
+  added, and a `1.3.0` record read by a `1.3.0` reader that disagree about which fields
+  exist is a far nastier failure than a clear error. Both gates now parse each side as
+  semver and compare on compatibility: a differing MAJOR is refused as a real
+  incompatibility; a record MINOR at or below the appliance's is accepted, because the
+  appliance knows every field such a record can carry and the fields added since take
+  their declared defaults; a record MINOR above the appliance's is refused with a message
+  naming the direction ("the record was exported by a newer appliance (1.5.0); this
+  appliance reads up to 1.4.0 — upgrade the appliance"), because that record may carry
+  fields this reader would silently drop; PATCH is never consulted. The accept-forward
+  path logs at INFO so it is distinguishable in logs from the refusal. A version string
+  that is not a strict `MAJOR.MINOR.PATCH` — empty, missing, two-part, prefixed,
+  pre-release suffixed, non-numeric — **fails closed**: a version the appliance cannot
+  reason about is not one it can declare compatible. `BATCH_RECORD_SCHEMA_VERSION`
+  (`1.0.0`, unchanged) gets the same treatment on its own merits rather than by
+  mirroring: it governs the *envelope* — zip layout, manifest key set, encryption
+  framing — and `BatchManifest.from_dict` already reads every top-level manifest key
+  through `.get` with a default, so an older envelope genuinely parses; leaving that
+  outer gate exact would also have nullified the fix the first time a manifest key was
+  added, by rejecting records the inner gate now accepts. An envelope change that cannot
+  be read forward is a MAJOR bump, which this gate still refuses.
+  `tests/unit/test_batch_record.py::TestSchemaCompatibility` pins every branch,
+  including the #245 case itself: a `1.3.0` record whose `observability` block predates
+  the counters imports against a `1.4.0` reader and the five counters read `0`.
+  `batch_record` is core-internal; none of core ↔ appliance contract items 1–5 are
+  touched, so no appliance notification is owed.
+
 - **A denied diagnostic-settings read is reported as "not checked", not as a control
   that is absent (#238, CORE #238).** `_has_la_diagnostic` returned `bool`. #237 made
   three *pre-flight* failures loud — a missing SDK surface, a client without

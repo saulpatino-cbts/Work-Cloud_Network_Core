@@ -11,6 +11,9 @@ Design (the retired Kiro spec `batch-offline-import`; recover it from git histor
   - Integrity + idempotency key is a sha256 per checkpoint, in the manifest.
   - Import is validate-all-then-write-all (no partial import), idempotent on
     (source id + sha256), newest-by-discovered_at on conflict.
+  - Both schema versions in the manifest are gated on *semantic-version
+    compatibility*, never on string identity (board CORE #246): see
+    `_require_compatible`.
   - Optional passphrase encryption (AES-256-GCM via scrypt) protects the record
     in transit; it is NOT a substitute for the no-secrets rule.
   - This is the single-customer model: one appliance = one customer, so merging
@@ -23,6 +26,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import zipfile
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -325,16 +329,85 @@ def import_batch_record(
 # ── helpers ────────────────────────────────────────────────────────────────
 
 
+_SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+
+
+def _parse_semver(value: str, *, what: str) -> tuple[int, int, int]:
+    """Parse a strict MAJOR.MINOR.PATCH version, or refuse the record.
+
+    Fails closed on purpose (board CORE #246): a version this appliance cannot
+    reason about is not a version it can declare compatible. An empty string, a
+    two-part version, a pre-release suffix or a non-numeric component all land
+    here and refuse the record rather than being coerced into a guess.
+    """
+    match = _SEMVER_RE.match((value or "").strip())
+    if match is None:
+        raise BatchRecordError(
+            f"{what} version {value!r} is not a MAJOR.MINOR.PATCH semantic version; "
+            "the record is malformed or was written by an incompatible tool"
+        )
+    return int(match.group(1)), int(match.group(2)), int(match.group(3))
+
+
+def _require_compatible(record_version: str, appliance_version: str, *, what: str) -> None:
+    """Gate a record's schema version on compatibility, not identity (CORE #246).
+
+    Semantic versioning already carries the distinction an exact-match gate
+    throws away:
+
+      - a differing MAJOR is a real incompatibility -> refuse;
+      - record MINOR <= appliance MINOR -> accept, because this appliance knows
+        every field a record at that minor can carry and fields added since take
+        their declared defaults;
+      - record MINOR > appliance MINOR -> refuse, naming the direction: the
+        record may carry fields this appliance would silently drop;
+      - PATCH is never consulted at all.
+
+    An exact-match gate also made every bump equally fatal, which quietly
+    rewarded *not* bumping the minor when fields were added -- and a record and
+    a reader that claim the same version while disagreeing about which fields
+    exist is a far worse failure than a clear refusal.
+    """
+    rec_major, rec_minor, _ = _parse_semver(record_version, what=f"record {what}")
+    app_major, app_minor, _ = _parse_semver(appliance_version, what=f"appliance {what}")
+
+    if rec_major != app_major:
+        raise BatchRecordError(
+            f"{what} {record_version!r} is incompatible with this appliance's "
+            f"{appliance_version!r}: the major version differs, so the record's shape "
+            "is not one this appliance can read"
+        )
+    if rec_minor > app_minor:
+        raise BatchRecordError(
+            f"{what}: the record was exported by a newer appliance ({record_version}); "
+            f"this appliance reads up to {appliance_version} -- upgrade the appliance, "
+            "or re-export the record from an appliance at this version"
+        )
+    if rec_minor < app_minor:
+        # Distinguishable in logs from the refusal above (CORE #246 acceptance).
+        logger.info(
+            "%s %s predates this appliance's %s; reading it forward, "
+            "fields added since take their defaults",
+            what,
+            record_version,
+            appliance_version,
+        )
+
+
 def _validate_manifest(m: BatchManifest) -> None:
-    if m.schema_version != BATCH_RECORD_SCHEMA_VERSION:
-        raise BatchRecordError(
-            f"record schema {m.schema_version!r} != supported {BATCH_RECORD_SCHEMA_VERSION!r}"
-        )
-    if m.topology_schema_version != TOPOLOGY_SCHEMA_VERSION:
-        raise BatchRecordError(
-            f"topology schema {m.topology_schema_version!r} != appliance "
-            f"{TOPOLOGY_SCHEMA_VERSION!r}; re-export against a matching version"
-        )
+    # The batch-record schema governs the *envelope*: the zip layout, the
+    # manifest key set and the encryption framing. It gets the same
+    # compatibility treatment as the topology schema, and for its own reason
+    # rather than by mirroring: `BatchManifest.from_dict` reads every top-level
+    # key through `.get` with a default, so an envelope written at an older
+    # minor genuinely parses here. Leaving this gate on exact equality would
+    # also nullify the topology fix the first time a manifest key is added --
+    # the outer gate would reject records the inner one now accepts. A future
+    # envelope minor bump must keep this read path default-tolerant; an
+    # envelope change that cannot be read forward is a MAJOR bump, which this
+    # gate still refuses.
+    _require_compatible(m.schema_version, BATCH_RECORD_SCHEMA_VERSION, what="batch record schema")
+    _require_compatible(m.topology_schema_version, TOPOLOGY_SCHEMA_VERSION, what="topology schema")
     if not m.checkpoints:
         raise BatchRecordError("record manifest lists no checkpoints")
     # No-secrets guard on the manifest surface.

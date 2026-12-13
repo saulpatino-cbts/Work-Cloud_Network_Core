@@ -76,33 +76,20 @@ wheels = [
 ]
 
 [[package]]
-name = "azure-ai-agents"
-version = "1.1.0"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "azure-core" },
-    { name = "isodate" },
-    { name = "typing-extensions" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/39/98/bbe2e9e5b0a934be1930545025bf7018ebc4cc33b10134cc3314d6487076/azure_ai_agents-1.1.0.tar.gz", hash = "sha256:eb9d7226282d03206c3fab3f3ee0a2fc71e0ad38e52d2f4f19a92c56ed951aea", size = 303656, upload-time = "2025-08-05T19:02:26.7Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/e6/31/43750555bf20d3d2d7589fcd775c96ce7c96e58e208b81c1ed6d4bad6c5f/azure_ai_agents-1.1.0-py3-none-any.whl", hash = "sha256:f660bb0d564aeb88e33140ebc1e4700d2e36e2e12ee60c3346915d702a9310a9", size = 191126, upload-time = "2025-08-05T19:02:28.178Z" },
-]
-
-[[package]]
 name = "azure-ai-projects"
-version = "1.0.0"
+version = "2.12.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "azure-ai-agents" },
     { name = "azure-core" },
+    { name = "azure-identity" },
     { name = "azure-storage-blob" },
     { name = "isodate" },
+    { name = "openai" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/dd/95/9c04cb5f658c7f856026aa18432e0f0fa254ead2983a3574a0f5558a7234/azure_ai_projects-1.0.0.tar.gz", hash = "sha256:b5f03024ccf0fd543fbe0f5abcc74e45b15eccc1c71ab87fc71c63061d9fd63c", size = 130798, upload-time = "2025-07-31T02:09:27.912Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/51/4d/cbbf6a1b5cae5777d832ee78ac038eaf43ad0dfd75926e3b41b8b344d56e/azure_ai_projects-2.12.0.tar.gz", hash = "sha256:8ca7f40649a955ccf19d47680aa7aad7c28742fcf50a51624cb4e0028037987a", size = 1420004, upload-time = "2026-12-10T21:41:43.194Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/b5/db/7149cdf71e12d9737f186656176efc94943ead4f205671768c1549593efe/azure_ai_projects-1.0.0-py3-none-any.whl", hash = "sha256:81369ed7a2f84a65864f57d3fa153e16c30f411a1504d334e184fb070165a3fa", size = 115188, upload-time = "2025-07-31T02:09:29.362Z" },
+    { url = "https://files.pythonhosted.org/packages/78/d1/a7b03d9644e03ac201d15607a77e0a787b2a9be93fa7b62b3f9fe2065b03/azure_ai_projects-2.12.0-py3-none-any.whl", hash = "sha256:cf3979e8c19e95e91e138b162425c665bd579fdb848f6029d51c6a96bac3833e", size = 705262, upload-time = "2026-12-10T21:41:45.452Z" },
 ]
 
 [[package]]
@@ -771,7 +758,6 @@ version = "0.8.0b0"
 source = { editable = "." }
 dependencies = [
     { name = "anthropic" },
-    { name = "azure-ai-agents" },
     { name = "azure-ai-projects" },
     { name = "azure-identity" },
     { name = "azure-mgmt-network" },
@@ -839,8 +825,7 @@ build = [
 [package.metadata]
 requires-dist = [
     { name = "anthropic", specifier = ">=2.17.0" },
-    { name = "azure-ai-agents", specifier = ">=1.1.0,<2" },
-    { name = "azure-ai-projects", specifier = ">=1.0.0,<2" },
+    { name = "azure-ai-projects", specifier = ">=2.3.0,<3" },
     { name = "azure-identity", specifier = ">=1.27.1" },
     { name = "azure-mgmt-compute", marker = "extra == 'api'", specifier = ">=39.0.0,<40" },
     { name = "azure-mgmt-compute", marker = "extra == 'enrichment'", specifier = ">=39.0.0,<40" },

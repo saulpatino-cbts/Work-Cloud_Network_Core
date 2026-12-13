@@ -105,6 +105,30 @@ describe("Account has no OAuth token columns", () => {
     });
   });
 
+  // The migration's deploy-ordering note rests on `getUserByAccount` using
+  // `include`, which selects every Account scalar and so breaks EVERY sign-in
+  // under a rolled-back image — not just new account links. If a future
+  // adapter version narrows that to a `select`, the note is too pessimistic
+  // and should be revisited; this pins the fact the note is written against.
+  it("still reads Account with include, which is why a rollback breaks sign-in", () => {
+    const adapter = readFileSync(
+      join(PRISMA_DIR, "..", "node_modules", "@auth", "prisma-adapter", "index.js"),
+      "utf8",
+    );
+    const getUserByAccount = /getUserByAccount\(provider_providerAccountId\) \{([\s\S]*?)\n        \},/.exec(
+      adapter,
+    );
+    expect(getUserByAccount).not.toBeNull();
+    expect(getUserByAccount![1]).toContain("include: { user: true }");
+    // And the session path must NOT touch Account, or a rollback would also
+    // sign existing users out.
+    const getSessionAndUser = /getSessionAndUser\(sessionToken\) \{([\s\S]*?)\n        \},/.exec(
+      adapter,
+    );
+    expect(getSessionAndUser).not.toBeNull();
+    expect(getSessionAndUser![1]).not.toContain("account");
+  });
+
   // Dropping the columns without this wrapper breaks sign-in: Prisma rejects
   // an unknown argument, and Auth.js passes the provider's whole token set.
   it("keeps lib/auth.ts stripping the fields before the adapter writes", () => {

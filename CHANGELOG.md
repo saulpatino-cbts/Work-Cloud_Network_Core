@@ -66,21 +66,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   matters, and not in the obvious direction** — an image built before this change
   carries a Prisma client generated from the old schema, which still declares the
   columns, so it does *not* write NULLs: it names columns the database no longer has
-  and Prisma fails the statement. While an older image runs against a migrated
-  database, **new sign-ins and new account links fail**; users who already have an
-  `Account` row are unaffected, because Auth.js resolves them through
-  `getUserByAccount` and never calls `linkAccount`, and all existing sessions are
-  unaffected either way. The new image must be live before, or together with, the
-  migration, and the image must not be rolled back past it alone. Both appliances run
+  and Prisma fails the statement. Two call paths, and the second is the one that
+  bites: `linkAccount` → `account.create` *writes* them, but `getUserByAccount` →
+  `account.findUnique({ include: { user: true } })` *selects every `Account` scalar*
+  and runs on **every** OAuth sign-in. So while an older image runs against a migrated
+  database, **no sign-in succeeds** — not a new user, and not a returning user who
+  already has an `Account` row. Sessions already established keep working, because
+  `getSessionAndUser` reads `Session` joined to `User` and never touches `Account`: a
+  rollback does not sign anyone out, it stops anyone from signing in. The new image
+  must be live before, or together with, the migration, and must not be rolled back
+  past it alone. Both appliances run
   the migration on their next migrator pass; it is a schema change inside the images
   and touches no item of the core ↔ appliance contract — no new environment variable,
   no tag or manifest or signing change.
 
   The first draft of this entry, of the migration comment and of the PR description
   all claimed the older image "would simply write NULLs". An independent read-only
-  review of the commit caught that it would not. The claim is corrected here rather
-  than quietly dropped, because the wrong version was the one that would have been
-  read during an incident.
+  review caught that it would not, and a second pass over
+  `@auth/prisma-adapter`'s own source caught that the review's correction was itself
+  still too generous — it named only the write path, and the read path is what breaks
+  every sign-in. Both corrections are recorded rather than quietly dropped, because
+  the wrong version is the one that would have been read during an incident.
 
 - **The client delivery portal publishes on AWS as well as Azure (#70).** Both clouds have
   had a Phase F deployer since the beginning (`cna/delivery_portal/s3_deployer.py`,

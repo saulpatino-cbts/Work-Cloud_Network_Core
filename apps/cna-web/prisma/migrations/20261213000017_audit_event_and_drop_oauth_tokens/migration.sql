@@ -14,13 +14,22 @@
 --    DEPLOY ORDERING MATTERS, and not in the direction a first reading
 --    suggests. An image built before this change carries a Prisma client
 --    generated from the OLD schema, which still declares these columns, so it
---    does NOT "write NULLs": `linkAccount` names columns the database no
---    longer has and Prisma fails the statement. Concretely, while an older
---    image runs against a migrated database, NEW sign-ins and NEW account
---    links fail. Users who already have an "Account" row are unaffected --
---    Auth.js resolves them through getUserByAccount and never calls
---    linkAccount -- and all existing sessions are unaffected either way,
---    because session lookup reads the "Session" table, not these columns.
+--    does NOT "write NULLs" -- it names columns the database no longer has
+--    and Prisma fails the statement. Two call paths, not one:
+--
+--      * linkAccount -> account.create({ data }), which writes them; and
+--      * getUserByAccount -> account.findUnique({ include: { user: true } }),
+--        which SELECTS every Account scalar, the dropped three included.
+--
+--    The second is the one that bites: it runs on EVERY OAuth sign-in, so
+--    while an older image runs against a migrated database NO sign-in
+--    succeeds -- not a new user, and not a returning user who already has an
+--    "Account" row.
+--
+--    Sessions already established are unaffected, because getSessionAndUser
+--    reads "Session" joined to "User" and never touches "Account". So a
+--    rollback does not sign anyone out; it stops anyone from signing in.
+--
 --    Deploy the image carrying `tokenlessPrismaAdapter` before, or together
 --    with, this migration, and do not roll the image back past it alone.
 --

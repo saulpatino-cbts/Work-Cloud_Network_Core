@@ -1,6 +1,6 @@
 """The generic-ARM diagnosticSettings read (board CORE #229).
 
-``_has_la_diagnostic`` stopped using ``MonitorManagementClient`` and now issues
+``_check_la_diagnostic`` stopped using ``MonitorManagementClient`` and now issues
 a request through ``ResourceManagementClient.send_request``. A MagicMock would
 prove only that the method was called; what has to be right is the URL, the
 api-version and the handling of a non-200, and all three are produced by the

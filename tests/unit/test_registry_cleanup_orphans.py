@@ -1028,3 +1028,196 @@ class TestTheFailClosedReturnIsNotEatenByThePipe:
     def test_a_clean_fixture_produces_no_findings(self) -> None:
         """The negative control, so the mutations above cannot pass for the wrong reason."""
         assert fail_closed_pipeline_findings(cleanup_step_script()) == []
+
+
+# ── A refusal has to be visible, and has to say what to do (CORE #241) ───────
+REFUSAL_BLOCK_MARKER = "# ── Refusal modes: what a red 370 means"
+
+# The four ways 370 refuses to prune. Each is the substring that identifies the
+# refusal in the log, so these double as the contract between the ``::error::``
+# text and the runbook that explains it.
+REFUSALS = (
+    "no usable integer 'count'",
+    "Truncated tag listing",
+    "does not carry every digest the deployment catalog names",
+    "MAX_ORPHAN_DELETIONS ceiling",
+)
+
+
+def workflow_document() -> dict:
+    return yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+
+
+def refusal_modes_block() -> str:
+    """The operator runbook that lives above `on:` in the workflow."""
+    text = WORKFLOW.read_text(encoding="utf-8")
+    assert REFUSAL_BLOCK_MARKER in text, (
+        "the refusal-modes runbook block has gone from 370; CLAUDE.md allows no "
+        "markdown file to hold it instead, so it has to stay beside the guards"
+    )
+    start = text.index(REFUSAL_BLOCK_MARKER)
+    return text[start : text.index("\non:", start)]
+
+
+def error_lines_mentioning(refusal: str) -> list[str]:
+    return [
+        line
+        for line in cleanup_step_script().splitlines()
+        if refusal in line and "::error::" in line
+    ]
+
+
+class TestEveryRefusalSaysWhatItMeansAndWhatToDo:
+    """CORE #241 item 1.
+
+    #240 turned a wrong prune (green) into a refusal (red). That is the right
+    trade, but a weekly scheduled job that fails closed and pages nobody is a
+    new failure mode of its own. Each refusal therefore has to carry its
+    operator meaning where it is actually read: in the log line, and in a
+    runbook next to the guard. A new markdown file is not an option here —
+    `scripts/validate_documentation_model.py` enforces that.
+    """
+
+    @pytest.mark.parametrize("refusal", REFUSALS)
+    def test_the_runbook_covers_the_refusal(self, refusal: str) -> None:
+        assert refusal in refusal_modes_block(), (
+            f"the refusal {refusal!r} can stop a weekly run with nothing saying what "
+            "it means or what an operator should do about it"
+        )
+
+    @pytest.mark.parametrize("refusal", REFUSALS)
+    def test_the_runbook_entry_names_an_action(self, refusal: str) -> None:
+        block = refusal_modes_block()
+        entry = block[block.index(refusal) :]
+        # Each entry ends where the next numbered one begins.
+        following = re.search(r"\n# \d\. ", entry)
+        if following:
+            entry = entry[: following.start()]
+        assert "DO:" in entry, (
+            f"the runbook explains {refusal!r} but never says what to DO; an "
+            "explanation without an action leaves the job red and the operator guessing"
+        )
+        assert "DO NOT:" in entry, (
+            f"{refusal!r} has no DO NOT, so the tempting wrong fix — widening the "
+            "guard until the run goes green — is left unsaid"
+        )
+
+    @pytest.mark.parametrize("refusal", REFUSALS)
+    def test_the_log_line_itself_routes_the_reader(self, refusal: str) -> None:
+        """The runbook is only useful if the failing log points at it."""
+        lines = error_lines_mentioning(refusal)
+        assert lines, f"no ::error:: line carries the refusal text {refusal!r}"
+        for line in lines:
+            assert "OPERATOR:" in line, (
+                f"the {refusal!r} error prints no pointer, so an operator reading the "
+                "run log alone has no route to the runbook that explains it"
+            )
+
+    def test_the_false_alarm_is_labelled_as_one(self) -> None:
+        """CORE #241 item 2 is open, and the catalog cross-check is the refusal
+        it would make fire on every run. An operator must not go hunting
+        Docker Hub for a bug that is in the comparison."""
+        block = refusal_modes_block()
+        entry = block[block.index("does not carry every digest") :]
+        assert "FALSE ALARM" in entry
+        assert "CORE #241 item 2" in entry, (
+            "the unverified digest-equality assumption is not named at the refusal "
+            "it would cause, so the first thing to suspect is not written down"
+        )
+
+    def test_the_dry_run_is_offered_as_the_safe_diagnostic(self) -> None:
+        block = refusal_modes_block()
+        assert "dry_run=true" in block, (
+            "a dry run reproduces both completeness refusals with zero deletion risk, "
+            "which makes it the first move for three of the four; the runbook must say so"
+        )
+
+    def test_the_ceiling_records_the_basis_it_was_chosen_on(self) -> None:
+        """CORE #241 item 3. The number may stay a judgement, but it may not
+        stay an undocumented one."""
+        text = WORKFLOW.read_text(encoding="utf-8")
+        basis = text[text.index("BASIS for 200") : text.index("MAX_ORPHAN_DELETIONS: ")]
+        assert "could NOT be measured" in basis, (
+            "the basis comment must say plainly whether the backlog was measured; an "
+            "unlabelled estimate reads as a measurement"
+        )
+        assert "PREDICTION FROM COMMIT HISTORY" in basis, (
+            "the predicted first-run backlog is derived from git history, not observed "
+            "on Docker Hub, and has to be labelled as such"
+        )
+        assert re.search(r"git log .*latest-build manifest", basis), (
+            "the basis cites a count but not the command that produces it, so nobody "
+            "can re-derive or refute it"
+        )
+
+
+class TestARefusalIsReportedToSomebody:
+    """CORE #241 item 1, the alerting half.
+
+    370 is weekly. Before this job, its only signal was the run's own colour —
+    and the state it has actually been in since 2026-10-26 is not red but
+    SKIPPED, which reports success. A notifier that only handles `failure`
+    would have stayed silent through every one of those runs.
+    """
+
+    def test_a_job_reports_the_outcome(self) -> None:
+        assert "report-outcome" in workflow_document()["jobs"], (
+            "nothing reports a refusal; a failed weekly run is the only signal and is "
+            "easy to miss for weeks (CORE #241 item 1)"
+        )
+
+    def test_the_silent_skip_is_reported_too_and_not_only_the_failure(self) -> None:
+        condition = str(workflow_document()["jobs"]["report-outcome"]["if"])
+        assert "skipped" in condition, (
+            "only `failure` is reported, but the job is SKIPPED while "
+            "DOCKERHUB_PERSONAL_USERNAME is unset — a green run that cleaned nothing, "
+            "which is exactly the state that went unnoticed for weeks"
+        )
+        assert "failure" in condition
+        assert "always()" in condition, (
+            "without always() the reporter is itself skipped when the job it reports on "
+            "fails or is skipped"
+        )
+
+    def test_it_reports_the_schedule_rather_than_a_human_dispatch(self) -> None:
+        condition = str(workflow_document()["jobs"]["report-outcome"]["if"])
+        assert "schedule" in condition, (
+            "a manual dispatch is already being watched by the person who started it, "
+            "and a dry run is a diagnostic, not an incident"
+        )
+
+    def test_it_introduces_no_new_credential(self) -> None:
+        """The whole point of choosing this mechanism: it needs nothing the
+        repository does not already have."""
+        job = workflow_document()["jobs"]["report-outcome"]
+        used = set(re.findall(r"secrets\.([A-Z_]+)", yaml.safe_dump(job)))
+        assert used <= {"GITHUB_TOKEN"}, (
+            f"the reporter reaches for {sorted(used - {'GITHUB_TOKEN'})}; alerting was "
+            "scoped to mechanisms already present, with no new secret or external account"
+        )
+        assert job["permissions"] == {"issues": "write"}, (
+            "the reporter should hold exactly the one permission it needs to file an issue"
+        )
+
+    def test_it_does_not_file_a_fresh_issue_every_week(self) -> None:
+        run = workflow_document()["jobs"]["report-outcome"]["steps"][0]["run"]
+        assert "gh issue comment" in run and "gh issue create" in run, (
+            "a persistent refusal would open one issue per week — fifty-two a year — "
+            "instead of commenting on the open one"
+        )
+
+    def test_a_broken_notifier_cannot_mask_the_cleanup_result(self) -> None:
+        job = workflow_document()["jobs"]["report-outcome"]
+        run = job["steps"][0]["run"]
+        for command in ("gh issue comment", "gh issue create"):
+            # The fallback has to be part of the same statement, so look only at
+            # the command and its continuation lines, not at the rest of the body.
+            tail = run[run.index(command) :]
+            statement = re.split(r"\n(?!\s)|\n\s*(?:fi|else|done)\b", tail)[0]
+            assert '|| echo "::warning::' in statement, (
+                f"`{command}` can fail the run; the cleanup result is the real signal "
+                "and a notifier bug must not add a second red job on top of it"
+            )
+        assert "cleanup" in str(job["needs"]), (
+            "the reporter does not depend on the cleanup job, so it cannot read its result"
+        )

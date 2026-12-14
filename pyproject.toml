@@ -53,8 +53,8 @@ dependencies = [
     "azure-mgmt-resource>=26.0.0",
     "azure-mgmt-subscription>=3.1.1",
     "azure-storage-blob>=12.31.1",       # Phase F: Azure Blob Storage deployer
-    "openai>=3.65.0",
-    "anthropic>=2.17.0",                  # bring-your-own Claude engine (CNA_AI_MODE=byo-api)
+    "openai>=3.66.0",
+    "anthropic>=2.20.0",                  # bring-your-own Claude engine (CNA_AI_MODE=byo-api)
     # Reads the AES-256-GCM credential blobs the web tier writes (BYO AI keys).
     # Was only ever a transitive dependency of azure-identity; declared so a
     # future azure-identity bump cannot silently drop it.
@@ -135,7 +135,7 @@ enrichment = [
     "azure-mgmt-monitor>=7.0.0,<8",           # metric + activity-log alert counts
     "azure-mgmt-costmanagement>=5.0.0,<6",    # FinOps cost queries
     "azure-monitor-query>=2.0.0,<3",          # network traffic analytics
-    "azure-mgmt-compute>=39.0.0,<40",         # NVA discovery
+    "azure-mgmt-compute>=39.1.0,<40",         # NVA discovery
     "azure-mgmt-security>=7.0.0,<8",          # Defender for Cloud posture
     "azure-mgmt-privatedns>=2.0.0,<3",        # private DNS zone discovery
     "azure-mgmt-loganalytics>=14.0.0,<15",    # Log Analytics workspace lookup
@@ -151,7 +151,7 @@ enrichment = [
 # exercises at discovery time and must be present in the image; the rest of the
 # enrichment extra remains optional.
 api = [
-    "fastapi>=0.165.2",
+    "fastapi>=0.167.0",
     "uvicorn[standard]>=0.54.0",
     "psycopg2-binary>=2.9",
     # Must agree with the `enrichment` bound above — same package, same reason.
@@ -162,13 +162,13 @@ api = [
     # group that 7.0.0 removed, diagnostic_settings, onto generic ARM.
     "azure-mgmt-monitor>=7.0.0,<8",
     "azure-mgmt-loganalytics>=14.0.0,<15",
-    "azure-mgmt-compute>=39.0.0,<40",
+    "azure-mgmt-compute>=39.1.0,<40",
 ]
 
 dev = [
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",               # coverage plugin (was missing from dev deps)
-    "hypothesis>=6.170.32",             # property-based tests (production-readiness review invariants)
+    "hypothesis>=6.173.0",             # property-based tests (production-readiness review invariants)
     # Exact pin, derived from `.pre-commit-config.yaml`'s ruff `rev:`, which is
     # where the version is declared (board CORE #254). Not a floor: `ruff
     # format` is a gate, so a floor let a contributor's `ruff check .` /

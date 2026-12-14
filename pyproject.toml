@@ -182,7 +182,7 @@ dev = [
     # unrelated ty release redden every pull request. Bump deliberately, with
     # `ty check` re-run against the locked environment. Same reasoning as the
     # repository's SHA-pinned GitHub Actions.
-    "ty==0.0.107",                       # type checker
+    "ty==1.4.0",                       # type checker
     "pre-commit>=4.7.0",               # pre-commit itself as a dev dep
     "detect-secrets>=1.5",           # used by pre-commit hook
 ]

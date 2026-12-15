@@ -176,7 +176,7 @@ dev = [
     # hook's `rev:` and this line together — they are reconciled by
     # tests/unit/test_shared_list_reconciliation.py. Same reasoning as the
     # `ty` pin below.
-    "ruff==0.17.6",
+    "ruff==0.17.7",
     # Exact pin, not a floor: ty gates CI as of board CORE #214, it is pre-1.0,
     # and it adds rules in patch releases, so an unpinned floor would let an
     # unrelated ty release redden every pull request. Bump deliberately, with

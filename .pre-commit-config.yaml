@@ -112,7 +112,7 @@ repos:
   # `tests/unit/test_shared_list_reconciliation.py` fails if the two spellings
   # ever diverge or if a third appears. Bump this line and that pin together.
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.17.6
+    rev: v0.17.7
     hooks:
       - id: ruff
         name: ruff lint

@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Web dependency audits now gate CI at HIGH.** `300-test-codebase`
+  audits the full npm dependency tree after installation, including development
+  dependencies, without a warning-only fallback.
+
 - **A transient mirror reset no longer fails an image publish: the build step is
   retried, not the download (#262).** `200-build-images` publishes, signs and attests
   every image, and every shipped stage runs the distribution security upgrade on each

@@ -26,6 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request that lets the recorded versions drift apart. What 310 publishes is
   unchanged.
 
+- **`semver` in the web lock moved to 7.8.6 (GHSA-rfgr-cjwv-66j6, Dependabot #115).**
+  The four 7.x copies (under `jsonwebtoken`, `sharp`, `is-bun-module` and
+  `@typescript-eslint/typescript-estree`) were 7.8.4/7.8.5, inside the ReDoS range;
+  the 6.x copy took its patch release. Lock-only, no manifest change.
+
 - **Web dependency audits now gate CI at HIGH.** `300-test-codebase`
   audits the full npm dependency tree after installation, including development
   dependencies, without a warning-only fallback.

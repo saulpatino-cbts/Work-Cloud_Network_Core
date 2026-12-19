@@ -11,6 +11,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A release tag must match the tree before anything is built (`310-release-version`).**
+  310 used to build and push an image for any `v*.*.*` tag on any commit. A new
+  `preflight` job, holding only `contents: read` and no OIDC token, now runs
+  `scripts/ci/check_release_version.py` before the release job mints a Docker Hub
+  credential, and refuses the tag unless it is strict SemVer (`-alpha.N`, `-beta.N`
+  and `-rc.N` are the only pre-releases), equals the version in `pyproject.toml` (as
+  canonical PEP 440), the `cna/__init__.py` fallback, `apps/cna-web/package.json` and
+  both root versions of its lock, has a dated `## [<version>] - YYYY-MM-DD` heading
+  here, and is the checked-out commit, reachable from `refs/remotes/origin/main` (fully
+  qualified, so a pushed tag named `origin/main` cannot shadow it). On today's tree a
+  `v0.8.0-beta.0` tag would be refused for the missing heading alone (#185 still
+  decides the first tag). `tests/unit/test_release_preflight.py` also fails any pull
+  request that lets the recorded versions drift apart. What 310 publishes is
+  unchanged.
+
 - **Web dependency audits now gate CI at HIGH.** `300-test-codebase`
   audits the full npm dependency tree after installation, including development
   dependencies, without a warning-only fallback.

@@ -32,8 +32,32 @@ concurrency:
 
 jobs:
 
+  # Fail closed before any registry credential exists: the tag must be strict
+  # SemVer, match every version the tree records (pyproject.toml, cna/__init__.py,
+  # apps/cna-web/package.json and its lock, a dated CHANGELOG heading) and point
+  # at a commit reachable from main. No id-token, no write scope.
+  preflight:
+    name: Release preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check tag against tree
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_SHA: ${{ github.sha }}
+        # Fully qualified: a pushed tag named `origin/main` would shadow the short name.
+        run: python3 scripts/ci/check_release_version.py --require-ancestor-of refs/remotes/origin/main
+
   release:
     name: Build, Push, Release
+    needs: preflight
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:

@@ -58,10 +58,10 @@ _spec.loader.exec_module(resolve_scan_targets)
 
 IMAGE_KEYS: tuple[str, ...] = resolve_scan_targets.IMAGE_KEYS
 
-# Roles published before and retired since. They may still appear in the cleanup
-# workflow — tags pushed under a retired role outlive the role, and dropping the
-# pattern would strand them unprunable — but they may never appear in the publish
-# path. A role is added here only when it is deliberately retired.
+# Roles published before and retired since. They may never appear in the publish
+# path, and once their tags have been deleted by hand they leave the cleanup
+# workflow too (board CORE #177 removed `worker` from 370). A role is added here
+# only when it is deliberately retired.
 RETIRED_ROLES = frozenset({"worker"})
 
 # `CLAUDE.md` contract item 2, written out: the manifest both appliances read.
@@ -246,14 +246,18 @@ class TestTheRegistryCleanupKnowsEveryRole:
             "`*-sha-*` tags accumulate in Docker Hub forever"
         )
 
-    def test_no_pattern_names_a_role_that_is_neither_published_nor_retired(
-        self, patterns: dict[str, str]
-    ) -> None:
-        unknown = sorted(set(patterns) - set(IMAGE_KEYS) - RETIRED_ROLES)
-        assert not unknown, (
-            f"370 prunes role(s) {unknown} that the publish path does not produce and "
-            "RETIRED_ROLES does not name"
-        )
+    def test_no_pattern_names_a_role_that_is_not_published(self, patterns: dict[str, str]) -> None:
+        unknown = sorted(set(patterns) - set(IMAGE_KEYS))
+        assert not unknown, f"370 prunes role(s) {unknown} that the publish path does not produce"
+
+    @pytest.mark.parametrize("role", sorted(RETIRED_ROLES))
+    def test_no_retired_role_is_pruned_or_protected(self, script: str, role: str) -> None:
+        # CORE #177: a retired role's tags are deleted by a human on Docker Hub;
+        # 370 neither ages them out nor protects a floating tag that no longer exists.
+        assert f"{tag_prefix(role)}sha-" not in script
+        declared = re.search(r'PROTECTED_RAW="([^"]+)"', script)
+        assert declared, "PROTECTED_RAW is not declared as a literal list"
+        assert f"{tag_prefix(role)}latest" not in declared.group(1).split()
 
     @pytest.mark.parametrize("role", IMAGE_KEYS)
     def test_each_live_pattern_matches_the_prefix_that_role_is_published_under(

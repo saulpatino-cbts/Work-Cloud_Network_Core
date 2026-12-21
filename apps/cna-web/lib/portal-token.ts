@@ -48,6 +48,15 @@
  * signing key cannot decrypt a stored credential and the credential key cannot
  * forge a portal token, even though one secret backs both.
  *
+ * KEY ROTATION (CORE #165). Signing and verification use the CURRENT
+ * `CREDENTIAL_ENCRYPTION_KEY` only; `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` is
+ * deliberately ignored here. A retired key is kept so stored credentials stay
+ * readable until re-encrypted, not so that links it signed stay valid: a key
+ * that was rotated out (possibly because it leaked) must not keep minting or
+ * honouring portal access. Consequence: rotating the key invalidates every
+ * outstanding portal link at deploy time — verification fails as
+ * `bad-signature` — and an admin must reissue the ones still needed.
+ *
  * WHAT A HOLDER OF THE LINK CAN REACH
  * -----------------------------------
  * Exactly the objects under one engagement's `portal-<id>` storage scope, read

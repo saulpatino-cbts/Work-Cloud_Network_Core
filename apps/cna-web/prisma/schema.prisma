@@ -277,6 +277,15 @@ enum CloudPlatform {
   AWS
 }
 
+// Board CORE #193: which identity calls sts:AssumeRole for an AWS credential.
+// ACCESS_KEY        — stored scanner-user key (Azure-hosted appliance; fallback).
+// APPLIANCE_IDENTITY — the AWS appliance's ECS task role; no key is stored.
+// Values match cna/core/auth.py AwsCredentialSource. Azure rows ignore it.
+enum AwsAuthMode {
+  ACCESS_KEY
+  APPLIANCE_IDENTITY
+}
+
 enum DiscoveryJobStatus {
   QUEUED
   RUNNING
@@ -301,8 +310,18 @@ model CloudCredential {
   awsRoleArn      String?
   awsExternalId   String?
   awsRegions      String[]
+  awsAuthMode     AwsAuthMode @default(ACCESS_KEY) // CORE #193; keys are null when APPLIANCE_IDENTITY
   awsAccessKeyId  String?
   awsSecretEnc    String?  @db.Text // AES-256-GCM encrypted secret access key
+  // CORE #193 APPLIANCE_IDENTITY only: the sts:ExternalId this appliance
+  // generated (cna-<engagementId>-<128-bit hex>). Set once, never edited, never
+  // user-typed; unique so no two credentials share one. awsExternalId stays the
+  // user-chosen value of ACCESS_KEY rows.
+  awsApplianceExternalId String?   @unique
+  // When the role last passed the appliance-identity test (ExternalId enforced,
+  // not the appliance's own account). Discovery refuses an APPLIANCE_IDENTITY
+  // row without it.
+  awsVerifiedAt          DateTime?
 
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
@@ -325,6 +344,11 @@ model DiscoveryJob {
   findingsCount Int?
   progressLog   String?            @db.Text // JSON array of status messages
   topologyJson  String?            @db.Text // Full AzureTopology JSON for inventory page
+  // Heartbeat lease (CORE #164 / T-706): the claiming process id and its last
+  // heartbeat. A RUNNING row whose lease has expired has no live owner.
+  leaseOwner        String?
+  heartbeatAt       DateTime?
+  cancelRequestedAt DateTime?
   createdAt     DateTime           @default(now())
   updatedAt     DateTime           @updatedAt
 
@@ -377,6 +401,9 @@ model Deliverable {
   // generation exceeds edge timeouts); status + progressLog drive the polling UI.
   status          DeliverableStatus @default(COMPLETED)
   progressLog     String?           @db.Text // JSON array of {stepId,label,status}
+  // Heartbeat lease for background generation (CORE #164 / T-706).
+  leaseOwner      String?
+  heartbeatAt     DateTime?
   publishedAt     DateTime?
   publishedBy     String?
   createdAt       DateTime          @default(now())

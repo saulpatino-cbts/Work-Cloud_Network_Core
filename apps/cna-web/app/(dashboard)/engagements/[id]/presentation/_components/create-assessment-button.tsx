@@ -4,10 +4,13 @@ import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { createInteractiveAssessment } from "../../client-deliverables/actions";
 import { getDeliverableProgress } from "../../deliverables/actions";
+import { generationFailureMessage } from "@/lib/deliverable-failure";
 
 type Step = { stepId: string; label: string; status: string };
 
 const POLL_MS = 4000;
+// Shown for a FAILED generation whose progress log records no reason.
+const FAILED_FALLBACK = "AI generation failed — the full error has been logged.";
 
 // Generation is 12+ AI calls running under next/server after(), so the action
 // returns immediately and this component polls the deliverable row for
@@ -53,8 +56,8 @@ export function CreateInteractiveAssessmentButton({
       }
       if (result.status === "FAILED") {
         setIsRunning(false);
-        const fatal = result.steps.find((s) => s.stepId === "fatal");
-        setError(fatal?.label ?? "AI generation failed — the full error has been logged.");
+        // CORE #164: the reaper's "interrupted" reason, else the runner's "fatal" one.
+        setError(generationFailureMessage(result.steps, FAILED_FALLBACK));
         return;
       }
       timer = setTimeout(() => void tick(id), POLL_MS);

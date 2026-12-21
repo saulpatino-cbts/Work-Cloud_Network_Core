@@ -368,7 +368,7 @@ function nonBlankString(value: unknown): value is string {
 }
 
 /**
- * One finding item, or null when it cannot be stored: title, category and
+ * One finding item, or null when it is unusable: title, category and
  * description must be non-blank strings and severity one of FindingSeverity
  * (case-insensitive). The recommendation is optional, like the nullable
  * Finding.recommendation column: a missing, blank or non-string one is stored
@@ -415,9 +415,10 @@ function stripSurroundingCodeFence(raw: string): string {
  * AiMalformedCompletionError, handled like a refusal, when the response is
  * not JSON, not an object, or has no `findings` array, so a malformed answer
  * is a failed focus rather than "no findings". `{"findings": []}` is a valid
- * empty answer. A malformed item is dropped, but if the model returned items
- * and none of them is usable the response is rejected: dropping every item
- * would otherwise turn it into an empty answer.
+ * empty answer. Any unusable item rejects the whole response: dropping it
+ * would let a partly malformed answer count as a successful focus, and a
+ * replace-style run would then delete the findings it should have kept. A
+ * missing or blank recommendation does not make an item unusable.
  */
 export function parseFindingsResponse(raw: string): RawFinding[] {
   let parsed: unknown;
@@ -430,7 +431,7 @@ export function parseFindingsResponse(raw: string): RawFinding[] {
   const items = (parsed as { findings?: unknown }).findings;
   if (!Array.isArray(items)) throw new AiMalformedCompletionError();
   const findings = items.map(parseFindingItem).filter((f): f is RawFinding => f !== null);
-  if (items.length > 0 && findings.length === 0) throw new AiMalformedCompletionError();
+  if (findings.length !== items.length) throw new AiMalformedCompletionError();
   return findings;
 }
 

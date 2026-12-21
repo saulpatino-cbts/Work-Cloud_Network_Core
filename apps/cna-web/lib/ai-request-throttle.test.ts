@@ -39,7 +39,10 @@ vi.mock("@/lib/prisma", () => ({
   },
 }));
 vi.mock("@/lib/ai-engine", () => ({ assertAiEngineReady: mocks.assertAiEngineReady }));
-vi.mock("@/lib/openai", () => ({ analyzeEngagement: mocks.analyzeEngagement }));
+vi.mock("@/lib/openai", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/openai")>()),
+  analyzeEngagement: mocks.analyzeEngagement,
+}));
 vi.mock("@/lib/api-client", () => ({ apiHeaders: (h: Record<string, string>) => h }));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
 
@@ -379,5 +382,26 @@ describe("runAllAnalysis makes no writes when any focus is refused (PR #305 revi
     expect(result.success).toBeUndefined();
     expect(result.error).toMatch(/a partial run does not replace them; existing AI findings were kept/);
     expectNoWrites();
+  });
+
+  it("names the failed foci by their fixed labels, never the error text", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    mocks.analyzeEngagement.mockReset();
+    mocks.analyzeEngagement.mockImplementation(async ({ focus }: { focus: string }) => {
+      if (focus === "zero_trust" || focus === "resilience") throw new Error("provider said customer-secret-text");
+      return focus === "general" ? [FINDING] : [];
+    });
+
+    const result = await runAllAnalysis(null, form());
+
+    expect(result.error).toMatch(/^2 of 11 analysis types failed \(Zero Trust, Resilience Assumptions\)/);
+    expect(result.error).not.toContain("customer-secret-text");
+    expect(errorSpy).toHaveBeenCalledWith(
+      "[runAllAnalysis][error]",
+      { failedFoci: ["Zero Trust", "Resilience Assumptions"] },
+      expect.anything(),
+    );
+    expect(JSON.stringify(errorSpy.mock.calls)).not.toContain("customer-secret-text");
+    errorSpy.mockRestore();
   });
 });

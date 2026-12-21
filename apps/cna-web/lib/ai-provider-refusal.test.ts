@@ -259,14 +259,26 @@ describe("malformed findings responses reject like a refusal (PR #305 review)", 
     expect(parseFindingsResponse('{"findings": []}')).toEqual([]);
   });
 
-  it("drops a malformed item but keeps the usable ones (documented item rule)", () => {
+  // Documented item rule: any unusable item rejects the whole response, so a
+  // partly malformed answer is a failed focus, never a partial success.
+  it.each([
+    ["a blank title", { ...VALID, title: "  " }],
+    ["a missing title", { ...VALID, title: undefined }],
+    ["an unknown severity", { ...VALID, severity: "SEVERE" }],
+    ["a missing category", { ...VALID, category: undefined }],
+    ["a non-string description", { ...VALID, description: 42 }],
+    ["a null item", null],
+    ["a non-object item", "finding"],
+  ])("rejects the whole response when one item is unusable (%s), even beside a valid one", (_name, bad) => {
+    const raw = JSON.stringify({ findings: [VALID, bad] });
+    expect(() => parseFindingsResponse(raw)).toThrow(AiMalformedCompletionError);
+  });
+
+  it("accepts an optional field's wrong type and normalises severity (documented item rule)", () => {
     const raw = JSON.stringify({
       findings: [
         VALID,
-        { ...VALID, title: "  " },
-        { ...VALID, severity: "SEVERE" },
         { ...VALID, recommendation: 3 },
-        null,
         { ...VALID, title: "Lower-case severity", severity: "medium", msLearnLinks: "not-an-array" },
       ],
     });
@@ -275,6 +287,18 @@ describe("malformed findings responses reject like a refusal (PR #305 review)", 
       { ...VALID, recommendation: null },
       { ...VALID, title: "Lower-case severity", severity: "MEDIUM" },
     ]);
+  });
+
+  it("runAllAnalysis keeps the existing AI findings when every focus mixes a valid and an unusable item", async () => {
+    mocks.anthropicCreate.mockResolvedValue(
+      anthropicText(JSON.stringify({ findings: [VALID, { ...VALID, severity: "SEVERE" }] })),
+    );
+
+    const result = await runAllAnalysis(null, form());
+
+    expect(result.error).toMatch(/analysis types failed/);
+    expect(mocks.transaction).not.toHaveBeenCalled();
+    expect(mocks.findingDeleteMany).not.toHaveBeenCalled();
   });
 
   it("keeps an item without a recommendation, storing a null recommendation", () => {

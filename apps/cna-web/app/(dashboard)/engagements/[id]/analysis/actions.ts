@@ -4,7 +4,7 @@ import { assertAiEngineReady } from "@/lib/ai-engine";
 import { aiEngineRefusalMessage, isAiEngineRefusal } from "@/lib/ai-engine-preflight";
 import { authorizeEngagement, denialMessage } from "@/lib/engagement-authz";
 import { prisma } from "@/lib/prisma";
-import { analyzeEngagement, type AnalysisFocus } from "@/lib/openai";
+import { analyzeEngagement, FOCUS_LABELS, type AnalysisFocus } from "@/lib/openai";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { safeErrorFields } from "@/lib/safe-error-log";
 import { revalidatePath } from "next/cache";
@@ -237,11 +237,14 @@ export async function runAllAnalysis(
   // and report the failure. With no prior AI findings nothing is deleted, so
   // the partial set is still written (PR #305 review).
   if (failed > 0 && (unique.length === 0 || priorAiFindings.length > 0)) {
+    // The fixed labels of the failed foci, so an operator can see which one
+    // keeps failing; never error text (PR #305 review).
+    const failedFoci = ALL_FOCUSES.filter((_, i) => settled[i].status === "rejected").map((f) => FOCUS_LABELS[f]);
     const first = settled.find((r): r is PromiseRejectedResult => r.status === "rejected");
-    console.error("[runAllAnalysis][error]", safeErrorFields(first?.reason));
+    console.error("[runAllAnalysis][error]", { failedFoci }, safeErrorFields(first?.reason));
     const outcome = unique.length === 0 ? "the rest produced no findings" : "a partial run does not replace them";
     return {
-      error: `${failed} of ${settled.length} analysis types failed and ${outcome}; existing AI findings were kept. Check active AI engine connectivity and run the analysis again.`,
+      error: `${failed} of ${settled.length} analysis types failed (${failedFoci.join(", ")}) and ${outcome}; existing AI findings were kept. Check active AI engine connectivity and run the analysis again.`,
     };
   }
 

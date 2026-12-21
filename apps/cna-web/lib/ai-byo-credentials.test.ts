@@ -36,12 +36,14 @@ vi.mock("./ai-provider-clients", async (importOriginal) => ({
 
 import { prisma } from "./prisma";
 import { BYO_PROBE_BUDGET } from "./ai-provider-clients";
+import type { ByoProvider } from "./ai-engine-rules";
 
 import {
   BYO_ACK_STALE_MESSAGE,
   BYO_DATA_EGRESS_ACK_KEY,
   ByoAckStaleError,
   byoCredentialVersion,
+  byoCredentialVersionInput,
   clearByoApiKey,
   clearByoDataEgressAck,
   getAcknowledgedByoKeyBlob,
@@ -187,16 +189,34 @@ describe("BYO data-egress acknowledgement store (CORE #179, F-01)", () => {
   const ANTHROPIC_BLOB = "anthropic-ciphertext";
   const sha256 = (value: string) => createHash("sha256").update(value, "utf8").digest("hex");
   const ANTHROPIC_VERSION = sha256(VERSION_INPUT_ANTHROPIC);
-  // Hard-coded so a change to the hash input in either tier breaks a test.
-  // Not secrets: SHA-256 of the fixed placeholder strings above. Written in
-  // 8-hex chunks because this repo's detect-secrets gate disables the inline
-  // allowlist pragma and a full 64-hex literal trips the hex-entropy detector.
-  const PINNED_ANTHROPIC_VERSION = [
-    "dd19bb8d", "7e3b95ff", "af38d77c", "7a04f585", "9a0c7b36", "838eaac5", "b7ea5bbb", "86ab7201",
-  ].join("");
-  const PINNED_TWO_PROVIDERS_NO_KEYS_VERSION = [
-    "8a4aef4f", "9f440fd6", "8207bca0", "310a1cf8", "502efedb", "47591cb4", "cb0f3c9f", "e44ba24b",
-  ].join("");
+  // Canonical inputs pinned verbatim in BOTH tiers (the same strings are in
+  // tests/unit/test_chat_byo_credentials.py): unique sorted providers, blob
+  // trimmed, missing key = empty value, newline-joined.
+  const CANONICAL_VECTORS: Array<{
+    name: string;
+    providers: ByoProvider[];
+    blobs: Record<string, string>;
+    canonical: string;
+  }> = [
+    {
+      name: "one provider with a stored key",
+      providers: ["anthropic"],
+      blobs: { "ai.byo.anthropic.apiKey": ANTHROPIC_BLOB },
+      canonical: "anthropic:anthropic-ciphertext",
+    },
+    {
+      name: "two providers, unsorted, no keys stored",
+      providers: ["openai", "anthropic"],
+      blobs: {},
+      canonical: "anthropic:\nopenai:",
+    },
+    {
+      name: "duplicate providers, padded blob, one key missing",
+      providers: ["openai", "anthropic", "openai"],
+      blobs: { "ai.byo.openai.apiKey": "  openai-ciphertext\n" },
+      canonical: "anthropic:\nopenai:openai-ciphertext",
+    },
+  ];
 
   function ackJson(providers: unknown, credentialVersion?: string, extra: Record<string, unknown> = {}) {
     return JSON.stringify({
@@ -229,11 +249,10 @@ describe("BYO data-egress acknowledgement store (CORE #179, F-01)", () => {
     expect(byoCredentialVersion(["openai", "anthropic"], new Map())).toBe(sha256("anthropic:\nopenai:"));
   });
 
-  it("matches the pinned cross-tier digests (same literals as test_chat_byo_credentials.py)", () => {
-    expect(byoCredentialVersion(["anthropic"], new Map([["ai.byo.anthropic.apiKey", ANTHROPIC_BLOB]]))).toBe(
-      PINNED_ANTHROPIC_VERSION,
-    );
-    expect(byoCredentialVersion(["openai", "anthropic"], new Map())).toBe(PINNED_TWO_PROVIDERS_NO_KEYS_VERSION);
+  it.each(CANONICAL_VECTORS)("pins the cross-tier canonical input: $name", ({ providers, blobs, canonical }) => {
+    const map = new Map(Object.entries(blobs));
+    expect(byoCredentialVersionInput(providers, map)).toBe(canonical);
+    expect(byoCredentialVersion(providers, map)).toBe(sha256(canonical));
   });
 
   it("reads the ack and every allowed key blob in one query", async () => {

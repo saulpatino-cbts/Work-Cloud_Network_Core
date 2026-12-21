@@ -213,19 +213,31 @@ function sameProviders(a: readonly string[], b: readonly string[]): boolean {
 }
 
 /**
- * Fingerprint of the stored key blobs the ack covers: sha256 over
- * `<provider>:<encrypted blob>` lines for the sorted providers (missing key =
- * empty blob). Encryption uses a random IV, so every save changes it. Must
- * match apps/cna-api/routers/chat.py _byo_credential_version().
+ * Canonical input of the credential version: `<provider>:<encrypted blob>`
+ * lines, joined by newlines, for the unique sorted providers (blob trimmed,
+ * missing key = empty blob). Must produce the same string as
+ * apps/cna-api/routers/chat.py _byo_credential_version_input(); both test
+ * suites pin the same canonical strings.
+ */
+export function byoCredentialVersionInput(
+  providers: readonly ByoProvider[],
+  blobs: ReadonlyMap<string, string | null | undefined>,
+): string {
+  return ackProviders(providers)
+    .map((provider) => `${provider}:${(blobs.get(byoSettingKey(provider, "apiKey")) ?? "").trim()}`)
+    .join("\n");
+}
+
+/**
+ * Fingerprint of the stored key blobs the ack covers: SHA-256 hex of
+ * byoCredentialVersionInput(). Encryption uses a random IV, so every save
+ * changes it.
  */
 export function byoCredentialVersion(
   providers: readonly ByoProvider[],
   blobs: ReadonlyMap<string, string | null | undefined>,
 ): string {
-  const lines = ackProviders(providers).map(
-    (provider) => `${provider}:${(blobs.get(byoSettingKey(provider, "apiKey")) ?? "").trim()}`,
-  );
-  return createHash("sha256").update(lines.join("\n"), "utf8").digest("hex");
+  return createHash("sha256").update(byoCredentialVersionInput(providers, blobs), "utf8").digest("hex");
 }
 
 type ByoEgressSnapshot = ByoAckBinding & {

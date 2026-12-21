@@ -198,16 +198,24 @@ def _load_ai_settings(byo_providers: tuple[str, ...] = ()) -> dict[str, str]:
         return {}
 
 
-def _byo_credential_version(settings: dict[str, str], providers: tuple[str, ...]) -> str:
-    """Fingerprint of the stored key blobs an ack covers — sha256 over
-    ``<provider>:<encrypted blob>`` lines for the sorted providers (missing key
-    = empty blob). Must match apps/cna-web/lib/ai-byo-credentials.ts
-    byoCredentialVersion(); both sides pin the same test vector."""
-    lines = [
+def _byo_credential_version_input(settings: dict[str, str], providers: tuple[str, ...]) -> str:
+    """Canonical input of the credential version: ``<provider>:<encrypted blob>``
+    lines, joined by newlines, for the unique sorted providers (blob stripped,
+    missing key = empty blob). Must produce the same string as
+    apps/cna-web/lib/ai-byo-credentials.ts byoCredentialVersionInput(); both
+    test suites pin the same canonical strings."""
+    return "\n".join(
         f"{provider}:{(settings.get(_byo_setting_key(provider, 'apiKey')) or '').strip()}"
         for provider in sorted(set(providers))
-    ]
-    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+    )
+
+
+def _byo_credential_version(settings: dict[str, str], providers: tuple[str, ...]) -> str:
+    """Fingerprint of the stored key blobs an ack covers: SHA-256 hex of
+    _byo_credential_version_input()."""
+    return hashlib.sha256(
+        _byo_credential_version_input(settings, providers).encode("utf-8")
+    ).hexdigest()
 
 
 def _byo_data_egress_acknowledged(settings: dict[str, str], providers: tuple[str, ...]) -> bool:

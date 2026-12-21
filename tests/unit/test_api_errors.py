@@ -225,6 +225,15 @@ def test_scrub_provider_keys_short_runs_after_word_chars_stay_unmasked(text: str
     assert scrub_provider_keys(text) == text
 
 
+def test_scrub_provider_keys_masks_key_length_run_inside_long_resource_name():
+    # Deliberate trade-off (CORE #179): a run of 32+ key characters after
+    # ``sk-`` is masked even inside a resource name, erring on the safe side.
+    name = "disk-replication-target-westeurope-production-cluster-0001"
+    scrubbed = scrub_provider_keys(f"resource {name} not found")
+    assert "replication-target-westeurope-production-cluster-0001" not in scrubbed
+    assert scrubbed == "resource disk-***REDACTED*** not found"
+
+
 def test_key_in_exception_is_scrubbed_from_server_log(caplog: pytest.LogCaptureFixture):
     logger = logging.getLogger("cna-api.test.scrub")
     with caplog.at_level(logging.ERROR, logger="cna-api.test.scrub"):

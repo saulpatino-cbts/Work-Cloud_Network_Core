@@ -106,6 +106,45 @@ def test_system_prompt_empty_findings():
     assert "(no findings recorded for this engagement)" in prompt
 
 
+# ── provider text stored by earlier runs (CORE #312) ─────────────────────────
+
+# A blocked-subscription finding a run before CORE #312 stored: its description
+# quotes Azure's error, whose resource-group name has the rule-id shape.
+_PROVIDER_SENTINELS = ("RG-SECRET-312", "SENTINEL-312", "0f0e-sentinel")
+_LEGACY_BLOCKED_FINDING = {
+    "id": "f-blocked",
+    "title": "Discovery blocked for subscription 'Prod'",
+    "severity": "HIGH",
+    "category": "Access Control",
+    "description": (
+        "The service principal lacks permissions to discover subscription sub-1. "
+        "Reason: (AuthorizationFailed) The client 'SENTINEL-312' does not have authorization "
+        "over scope '/subscriptions/0000/resourceGroups/RG-SECRET-312/providers/"
+        "Microsoft.Network'. Correlation 0f0e-sentinel. Network topology is unknown."
+    ),
+}
+
+
+def test_rule_id_is_never_inferred_from_stored_provider_text():
+    ctx = build_grounding_context(ENG, [_LEGACY_BLOCKED_FINDING])
+    assert ctx.findings[0].rule_id == ""
+
+
+def test_rule_id_is_still_inferred_from_an_ordinary_description():
+    finding = _finding(title="Subnet has no NSG", description="Fails AZ-NET-002 on snet-app.")
+    assert build_grounding_context(ENG, [finding]).findings[0].rule_id == "AZ-NET-002"
+
+
+def test_system_prompt_holds_no_stored_provider_text():
+    ctx = build_grounding_context(ENG, [_LEGACY_BLOCKED_FINDING, _finding()])
+    prompt = build_system_prompt(ctx)
+    assert "Discovery blocked for subscription 'Prod'" in prompt
+    for sentinel in _PROVIDER_SENTINELS:
+        assert sentinel not in prompt
+    citations = extract_citations("See RG-SECRET-312 and AZ-NET-002.", ctx)
+    assert [c.rule_id for c in citations] == ["AZ-NET-002"]
+
+
 # ── citations ────────────────────────────────────────────────────────────────
 
 

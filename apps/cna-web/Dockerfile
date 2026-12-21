@@ -14,13 +14,13 @@
 # Deliberately NOT given PUBLISH_CACHE_BUST: the artifact is immutable at its
 # digest, so rebuilding the layer every run would re-download 54 MiB for a
 # byte-identical result.
-FROM node:26.15.0-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS drawio-webapp
+FROM node:26.15.1-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS drawio-webapp
 WORKDIR /src
 COPY scripts/drawio-webapp.pin.mjs scripts/fetch-drawio-webapp.mjs ./scripts/
 RUN node scripts/fetch-drawio-webapp.mjs /drawio
 
 # ── Stage 1: deps ────────────────────────────────────────────────────────────
-FROM node:26.15.0-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS deps
+FROM node:26.15.1-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS deps
 WORKDIR /app
 
 # Install native build tools (needed by some optional Prisma packages).
@@ -44,7 +44,7 @@ RUN npm ci --legacy-peer-deps
 # --legacy-peer-deps as in the deps stage above; `npm ci` is lockfile-only and
 # fails rather than silently re-resolving, so this tree and the deps tree are
 # the same resolution minus the dev set.
-FROM node:26.15.0-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS prod-deps
+FROM node:26.15.1-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS prod-deps
 WORKDIR /app
 
 RUN apk add --no-cache libc6-compat
@@ -53,7 +53,7 @@ COPY package.json package-lock.json* ./
 RUN npm ci --omit=dev --legacy-peer-deps
 
 # ── Stage 3: builder ─────────────────────────────────────────────────────────
-FROM node:26.15.0-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS builder
+FROM node:26.15.1-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS builder
 WORKDIR /app
 
 COPY --from=deps /app/node_modules ./node_modules
@@ -75,7 +75,7 @@ RUN npm run build
 # Standalone image used exclusively to run `prisma migrate deploy` once per
 # deployment (via workflow 210). Keeping CLI deps out of the runtime image avoids
 # chasing Prisma's transitive dep tree (effect, fast-check, etc.) across upgrades.
-FROM node:26.15.0-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS migrator
+FROM node:26.15.1-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS migrator
 # Licence statement (board CORE #184; tests/unit/test_image_licence_label.py): Apache-2.0, the repository LICENSE.
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 WORKDIR /app
@@ -140,7 +140,7 @@ USER nextjs
 CMD ["./prisma/migrate.sh"]
 
 # ── Stage 5: runner ──────────────────────────────────────────────────────────
-FROM node:26.15.0-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS runner
+FROM node:26.15.1-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS runner
 # Licence statement (board CORE #184; tests/unit/test_image_licence_label.py): Apache-2.0, the repository LICENSE; no font file ships.
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 WORKDIR /app

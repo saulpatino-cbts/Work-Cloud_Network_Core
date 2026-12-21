@@ -15,6 +15,8 @@ const mocks = vi.hoisted(() => ({
   executeRaw: vi.fn(),
   fetch: vi.fn(),
   rateLimit: vi.fn(),
+  txOptions: [] as unknown[],
+  txLocks: [] as number[],
 }));
 
 vi.mock("@/lib/engagement-authz", () => ({
@@ -31,7 +33,12 @@ vi.mock("@/lib/prisma", () => {
     prisma: {
       cloudCredential: { findUnique: mocks.credFindUnique, findMany: mocks.credFindMany },
       discoveryJob,
-      $transaction: async (fn: (t: typeof tx) => unknown) => fn(tx),
+      // Records each transaction's options and how many advisory locks ran inside it.
+      $transaction: async (fn: (t: typeof tx) => unknown, options?: unknown) => {
+        mocks.txOptions.push(options);
+        const start = mocks.executeRaw.mock.calls.length;
+        try { return await fn(tx); } finally { mocks.txLocks.push(mocks.executeRaw.mock.calls.length - start); }
+      },
     },
   };
 });
@@ -49,6 +56,7 @@ import {
   CANCEL_LEGACY_JOB_MESSAGE,
   DISCOVERY_INTERRUPTED_MESSAGE, DISCOVERY_NEVER_STARTED_MESSAGE, deadQueuedWhere, deadRunningWhere,
   discoveryReapOutcome, reapStaleDiscoveryJobs, type DiscoveryLeaseRow,
+  CLAIM_TX_MAX_WAIT_MS, CLAIM_TX_TIMEOUT_MS,
 } from "./discovery-jobs";
 import { LEASE_MS, LEGACY_STALE_MS } from "./job-lease";
 import { CANCEL_RETRY_LABEL, cancelButtonLabel } from "./discovery-cancel-label";
@@ -77,6 +85,8 @@ const response = (status: number, body: unknown = {}) => ({
 
 beforeEach(() => {
   vi.resetAllMocks();
+  mocks.txOptions.length = 0;
+  mocks.txLocks.length = 0;
   vi.stubGlobal("fetch", mocks.fetch);
   vi.stubEnv("CNA_API_INTERNAL_URL", "http://cna-api.invalid");
   mocks.authorize.mockResolvedValue({ ok: true, userId: "u1" });
@@ -232,9 +242,12 @@ describe("discoveryReapOutcome (pure)", () => {
     expect(discoveryReapOutcome(row({ heartbeatAt: ago(LEASE_MS - 1), updatedAt: ago(LEGACY_STALE_MS * 2) }), NOW)).toBeNull();
   });
 
-  it("falls back to updatedAt with the legacy window when there is no heartbeat", () => {
+  it("never expires a heartbeat-less (legacy) RUNNING job — the API's reaper owns it", () => {
     expect(discoveryReapOutcome(row({ heartbeatAt: null, updatedAt: ago(LEASE_MS + 1) }), NOW)).toBeNull();
-    expect(discoveryReapOutcome(row({ heartbeatAt: null, updatedAt: ago(LEGACY_STALE_MS + 1) }), NOW)).toBe("INTERRUPTED");
+    expect(discoveryReapOutcome(row({ heartbeatAt: null, updatedAt: ago(LEGACY_STALE_MS * 10) }), NOW)).toBeNull();
+    expect(discoveryReapOutcome(
+      row({ heartbeatAt: null, updatedAt: ago(LEGACY_STALE_MS * 10), cancelRequestedAt: ago(LEASE_MS) }), NOW,
+    )).toBeNull();
   });
 
   it("turns a dead job with a pending cancel into CANCELLED", () => {
@@ -262,14 +275,29 @@ describe("reapStaleDiscoveryJobs (conditional writes)", () => {
       { where: { AND: [{ id: "job-1" }, deadQueuedWhere(NOW)] },
         data: { status: "FAILED", errorMessage: DISCOVERY_NEVER_STARTED_MESSAGE, completedAt: NOW } },
     ]);
+    // Leased rows only: `lt` never matches NULL, and `not: null` says so explicitly.
     expect(deadRunningWhere(NOW)).toEqual({
       status: "RUNNING",
-      OR: [
-        { heartbeatAt: { lt: new Date(NOW.getTime() - LEASE_MS) } },
-        { heartbeatAt: null, updatedAt: { lt: new Date(NOW.getTime() - LEGACY_STALE_MS) } },
-      ],
+      heartbeatAt: { not: null, lt: new Date(NOW.getTime() - LEASE_MS) },
     });
+    expect(JSON.stringify(deadRunningWhere(NOW))).not.toContain("updatedAt");
     expect(deadQueuedWhere(NOW)).toEqual({ status: "QUEUED", createdAt: { lt: new Date(NOW.getTime() - LEASE_MS) } });
+  });
+});
+
+describe("claimDiscoveryJobs — one short transaction per credential", () => {
+  it("claims each credential in its own transaction with explicit timeout/maxWait", async () => {
+    const credB = { ...CRED, id: "cred-b" };
+    mocks.credFindMany.mockResolvedValue([credB, CRED]);
+    await startAllDiscovery(ENG);
+
+    expect(mocks.txOptions).toEqual([
+      { timeout: CLAIM_TX_TIMEOUT_MS, maxWait: CLAIM_TX_MAX_WAIT_MS },
+      { timeout: CLAIM_TX_TIMEOUT_MS, maxWait: CLAIM_TX_MAX_WAIT_MS },
+    ]);
+    // exactly one advisory lock per transaction, in sorted credential order
+    expect(mocks.executeRaw.mock.calls.map((c) => c[1])).toEqual(["cred-a", "cred-b"]);
+    expect(mocks.txLocks).toEqual([1, 1]);
   });
 });
 

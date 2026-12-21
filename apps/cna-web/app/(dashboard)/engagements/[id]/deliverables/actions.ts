@@ -13,10 +13,12 @@ import type { DeliverableType } from "@prisma/client";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { apiHeaders } from "@/lib/api-client";
 import {
+  completeDeliverableWithEngagement,
   createDeliverablesExclusive,
   finishDeliverable,
   isLeaseStale,
   leaseClaimFields,
+  ownedWhere,
   reapStaleDeliverables,
   withDeliverableHeartbeat,
   writeIfOwned,
@@ -25,6 +27,9 @@ import {
 // CORE #164: shown when a generation of the requested type is still live.
 const GENERATION_IN_PROGRESS_MESSAGE =
   "An assessment of this type is already being generated for this engagement. Wait for it to finish, then generate again.";
+
+// Engagement update applied when a generated assessment completes.
+const ENGAGEMENT_REVIEW_UPDATE = { status: "REVIEW" } as const;
 
 // ─── Multi-subscription topology merge ────────────────────────────────────────
 // Each CloudCredential is one subscription sync group. We take the latest
@@ -134,17 +139,17 @@ async function runComprehensiveInBackground(
       const content = await generateComprehensiveReport(ctx, persistProgress);
       const fileName = `comprehensive_assessment-${Date.now()}.md`;
       const blobPath = await uploadDeliverable(engagementId, fileName, content);
-      const finished = await finishDeliverable(deliverableId, "COMPLETED", {
-        content, blobPath, progressLog: JSON.stringify(steps),
-      });
+      // CORE #164: guarded COMPLETED and engagement → REVIEW commit together.
+      const finished = await completeDeliverableWithEngagement(
+        deliverableId,
+        { content, blobPath, progressLog: JSON.stringify(steps) },
+        engagementId,
+        ENGAGEMENT_REVIEW_UPDATE,
+      );
       if (!finished) {
         await discardOrphanBlob(deliverableId, blobPath, engagementId);
         return;
       }
-      await prisma.engagement.update({
-        where: { id: engagementId },
-        data: { status: "REVIEW" },
-      });
     } catch (err) {
       console.error("[runComprehensiveInBackground][error]", err);
       await finishDeliverable(deliverableId, "FAILED", {
@@ -384,31 +389,61 @@ export async function generateDeliverable(
     return { success: true };
   }
 
-  try {
-    content = await generateDeliverableContent(deliverableCtx);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.error("[generateDeliverable][error]", err);
-    if (msg.includes("401") || msg.includes("PermissionDenied") || msg.includes("lacks the required")) {
-      return { error: "AI generation failed: the web app is missing the required 'Cognitive Services User' access on the active AI resource." };
+  // CORE #164: single-shot types share the duplicate guard with Generate All —
+  // claim a leased RUNNING row under the per-engagement lock (stale rows reaped
+  // first), generate inline with a heartbeat, then finish guarded.
+  const claimed = await createDeliverablesExclusive(engagementId, [type as DeliverableType], (tx) =>
+    tx.deliverable.create({
+      data: {
+        engagementId,
+        title,
+        type: type as DeliverableType,
+        status: "RUNNING",
+        progressLog: "[]",
+        ...leaseClaimFields(),
+      },
+      select: { id: true },
+    }),
+  );
+  if (!claimed.ok) return { error: GENERATION_IN_PROGRESS_MESSAGE };
+  const rowId = claimed.value.id;
+  // Before: a failed single-shot left no row. Keep that — remove our own claim.
+  const releaseClaim = () => prisma.deliverable.deleteMany({ where: ownedWhere(rowId) }).catch(() => null);
+
+  const outcome = await withDeliverableHeartbeat(rowId, async (): Promise<{ error?: string; success?: boolean }> => {
+    try {
+      content = await generateDeliverableContent(deliverableCtx);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error("[generateDeliverable][error]", err);
+      await releaseClaim();
+      if (msg.includes("401") || msg.includes("PermissionDenied") || msg.includes("lacks the required")) {
+        return { error: "AI generation failed: the web app is missing the required 'Cognitive Services User' access on the active AI resource." };
+      }
+      return { error: "AI generation failed. Please check the server logs for details." };
     }
-    return { error: "AI generation failed. Please check the server logs for details." };
-  }
 
-  const fileName = `${type.toLowerCase()}-${Date.now()}.md`;
-  const blobPath = await uploadDeliverable(engagementId, fileName, content);
+    const fileName = `${type.toLowerCase()}-${Date.now()}.md`;
+    let blobPath: string;
+    try {
+      blobPath = await uploadDeliverable(engagementId, fileName, content);
+    } catch (err) {
+      await releaseClaim();
+      throw err;
+    }
 
-  await prisma.deliverable.create({
-    data: { engagementId, title, type: type as DeliverableType, blobPath, content },
-  });
-
-  await prisma.engagement.update({
-    where: { id: engagementId },
-    data: { status: "REVIEW" },
+    const finished = await completeDeliverableWithEngagement(
+      rowId, { content, blobPath }, engagementId, ENGAGEMENT_REVIEW_UPDATE,
+    );
+    if (!finished) {
+      await discardOrphanBlob(rowId, blobPath, engagementId);
+      return { error: "This generation was interrupted before it finished. Generate it again." };
+    }
+    return { success: true };
   });
 
   revalidatePath(`/engagements/${engagementId}`);
-  return { success: true };
+  return outcome;
 }
 
 // ─── Generate all assessment types ────────────────────────────────────────────

@@ -137,6 +137,37 @@ export function finishDeliverable(
   return writeIfOwned(id, { ...data, status }, db);
 }
 
+/** Thrown inside a transaction to roll it back when the guarded finish matched no row. */
+class LeaseLostError extends Error {
+  constructor(id: string) {
+    super(`deliverable ${id}: lease lost before completion`);
+  }
+}
+
+/**
+ * Guarded COMPLETED plus the engagement update, in ONE transaction: the
+ * engagement changes only if this process still owned the row (exactly one row
+ * updated); otherwise everything rolls back and false is returned (lost lease).
+ */
+export async function completeDeliverableWithEngagement(
+  id: string,
+  data: Omit<Prisma.DeliverableUpdateManyMutationInput, "status">,
+  engagementId: string,
+  engagementData: Prisma.EngagementUpdateInput,
+): Promise<boolean> {
+  try {
+    await prisma.$transaction(async (tx) => {
+      const res = await tx.deliverable.updateMany({ where: ownedWhere(id), data: { ...data, status: "COMPLETED" } });
+      if (res.count !== 1) throw new LeaseLostError(id);
+      await tx.engagement.update({ where: { id: engagementId }, data: engagementData });
+    });
+    return true;
+  } catch (err) {
+    if (err instanceof LeaseLostError) return false;
+    throw err;
+  }
+}
+
 /**
  * Renew the lease every HEARTBEAT_MS while `work` runs; stop renewing once the
  * row is no longer ours (0 rows updated). The interval is always cleared.

@@ -14,7 +14,7 @@
 // runner never overwrite each other.
 import type { DiscoveryJob, DiscoveryJobStatus, Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
-import { LEASE_MS, LEGACY_STALE_MS } from "@/lib/job-lease";
+import { LEASE_MS } from "@/lib/job-lease";
 
 /** Statuses that count as "a discovery is already in flight for this credential". */
 export const ACTIVE_DISCOVERY_STATUSES: readonly DiscoveryJobStatus[] = ["QUEUED", "RUNNING"];
@@ -36,10 +36,12 @@ export interface DiscoveryLeaseRow {
 }
 
 /**
- * Pure: classify a job. RUNNING is dead when its heartbeat expired (LEASE_MS),
- * or — with no heartbeat (older API image) — when untouched for LEGACY_STALE_MS;
- * a dead job whose cancel was requested becomes CANCELLED. QUEUED is dead once
- * older than LEASE_MS: the start POST never landed.
+ * Pure: classify a job. RUNNING is dead when its heartbeat expired (LEASE_MS);
+ * a dead job whose cancel was requested becomes CANCELLED. A RUNNING job with
+ * no heartbeat (started by an older API image) is never expired here: its
+ * cutoff is the API's CNA_STALE_JOB_MINUTES, which the web does not read, so
+ * the API's own reaper owns it. QUEUED is dead once older than LEASE_MS: the
+ * start POST never landed.
  */
 export function discoveryReapOutcome(row: DiscoveryLeaseRow, now: Date = new Date()): DiscoveryReapOutcome {
   const t = now.getTime();
@@ -47,22 +49,14 @@ export function discoveryReapOutcome(row: DiscoveryLeaseRow, now: Date = new Dat
     return row.createdAt.getTime() < t - LEASE_MS ? "NEVER_STARTED" : null;
   }
   if (row.status !== "RUNNING") return null;
-  const dead = row.heartbeatAt
-    ? row.heartbeatAt.getTime() < t - LEASE_MS
-    : row.updatedAt.getTime() < t - LEGACY_STALE_MS;
-  if (!dead) return null;
+  // Legacy (heartbeat-less) RUNNING rows are left to the API's reaper.
+  if (!row.heartbeatAt || row.heartbeatAt.getTime() >= t - LEASE_MS) return null;
   return row.cancelRequestedAt ? "CANCELLED" : "INTERRUPTED";
 }
 
-/** The RUNNING half of discoveryReapOutcome as a Prisma filter. */
+/** The RUNNING half of discoveryReapOutcome as a Prisma filter (leased rows only). */
 export function deadRunningWhere(now: Date = new Date()): Prisma.DiscoveryJobWhereInput {
-  return {
-    status: "RUNNING",
-    OR: [
-      { heartbeatAt: { lt: new Date(now.getTime() - LEASE_MS) } },
-      { heartbeatAt: null, updatedAt: { lt: new Date(now.getTime() - LEGACY_STALE_MS) } },
-    ],
-  };
+  return { status: "RUNNING", heartbeatAt: { not: null, lt: new Date(now.getTime() - LEASE_MS) } };
 }
 
 /** The QUEUED half of discoveryReapOutcome as a Prisma filter. */
@@ -159,22 +153,31 @@ export async function claimInTx(
   return { credentialId, job, reused: false };
 }
 
+/** Upper bound for one credential's claim transaction (lock, reap, reuse-or-create). */
+export const CLAIM_TX_TIMEOUT_MS = 10_000;
+/** How long a claim may wait for a pooled connection before failing. */
+export const CLAIM_TX_MAX_WAIT_MS = 5_000;
+/** Explicit interactive-transaction options for a claim, instead of Prisma's 5 s default. */
+export const CLAIM_TX_OPTIONS = { timeout: CLAIM_TX_TIMEOUT_MS, maxWait: CLAIM_TX_MAX_WAIT_MS } as const;
+
 /**
- * Claim one discovery job per credential, reusing any active job. Locks are
- * taken in sorted credential order so two concurrent bulk starts cannot
- * deadlock. Returns results in the order of `credentialIds`.
+ * Claim one discovery job per credential, reusing any active job. Each
+ * credential is claimed in its own short transaction holding exactly one
+ * advisory lock, so a large bulk start never runs one long transaction and two
+ * concurrent bulk starts cannot deadlock. Returns results in the order of
+ * `credentialIds`.
  */
 export async function claimDiscoveryJobs(
   engagementId: string,
   credentialIds: readonly string[],
 ): Promise<ClaimedDiscoveryJob[]> {
-  const byId = await prisma.$transaction(async (tx) => {
-    const out = new Map<string, ClaimedDiscoveryJob>();
-    for (const credentialId of [...new Set(credentialIds)].sort()) {
-      out.set(credentialId, await claimInTx(tx, engagementId, credentialId));
-    }
-    return out;
-  });
+  const byId = new Map<string, ClaimedDiscoveryJob>();
+  for (const credentialId of [...new Set(credentialIds)].sort()) {
+    byId.set(
+      credentialId,
+      await prisma.$transaction((tx) => claimInTx(tx, engagementId, credentialId), CLAIM_TX_OPTIONS),
+    );
+  }
   return credentialIds.map((id) => {
     const claimed = byId.get(id);
     if (!claimed) throw new Error("discovery job claim missing for a credential");

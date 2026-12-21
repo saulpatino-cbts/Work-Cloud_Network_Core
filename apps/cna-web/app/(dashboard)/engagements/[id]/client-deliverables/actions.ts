@@ -13,7 +13,9 @@ import {
 } from "@/lib/storage";
 import { sanitizeBackendDetail } from "@/lib/summarize-error";
 import { apiHeaders } from "@/lib/api-client";
-import { finishDeliverable, leaseClaimFields, withDeliverableHeartbeat, writeIfOwned } from "@/lib/job-lease";
+import {
+  createDeliverablesExclusive, finishDeliverable, leaseClaimFields, withDeliverableHeartbeat, writeIfOwned,
+} from "@/lib/job-lease";
 import { recordAuditEvent } from "@/lib/audit";
 import {
   boundPortalTtlHours,
@@ -68,6 +70,11 @@ async function getMergedTopologyJson(engagementId: string): Promise<string | nul
 }
 
 // ─── Create Interactive Assessment with AI-generated content ──────────────────
+
+const INTERACTIVE_TYPE = "INTERACTIVE_ASSESSMENT" as const;
+// CORE #164: shown when an interactive assessment is still generating.
+const INTERACTIVE_IN_PROGRESS_MESSAGE =
+  "An interactive assessment is already being generated for this engagement. Wait for it to finish, then generate again.";
 
 // The interactive assessment is the sectioned comprehensive report, so it goes
 // through the same multi-pass orchestrator the deliverables page uses. That is
@@ -181,24 +188,30 @@ export async function createInteractiveAssessment(
     })),
   };
 
-  // Replace any previous interactive assessment with a fresh RUNNING row so the
-  // presentation site stays gated until this generation finishes.
-  await prisma.deliverable.deleteMany({
-    where: { engagementId, type: "INTERACTIVE_ASSESSMENT" },
+  // CORE #164: one live interactive generation per engagement. Under the
+  // per-engagement lock (stale rows reaped first), refuse while one is RUNNING;
+  // otherwise replace the previous (terminal) row with a fresh leased RUNNING
+  // row in the same transaction, so the presentation site stays gated until
+  // this generation finishes and a live run's row is never deleted under it.
+  const created = await createDeliverablesExclusive(engagementId, [INTERACTIVE_TYPE], async (tx) => {
+    await tx.deliverable.deleteMany({
+      where: { engagementId, type: INTERACTIVE_TYPE, status: { not: "RUNNING" } },
+    });
+    return tx.deliverable.create({
+      data: {
+        engagementId,
+        type: INTERACTIVE_TYPE,
+        title,
+        status: "RUNNING",
+        progressLog: "[]",
+        publishedAt: new Date(),
+        publishedBy: gate.userId,
+        ...leaseClaimFields(),
+      },
+    });
   });
-
-  const record = await prisma.deliverable.create({
-    data: {
-      engagementId,
-      type: "INTERACTIVE_ASSESSMENT",
-      title,
-      status: "RUNNING",
-      progressLog: "[]",
-      publishedAt: new Date(),
-      publishedBy: gate.userId,
-      ...leaseClaimFields(),
-    },
-  });
+  if (!created.ok) return { error: INTERACTIVE_IN_PROGRESS_MESSAGE };
+  const record = created.value;
 
   after(() => runInteractiveAssessmentInBackground(record.id, engagementId, ctx));
 

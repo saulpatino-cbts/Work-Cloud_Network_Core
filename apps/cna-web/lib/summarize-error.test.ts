@@ -82,6 +82,20 @@ describe("cloud-aware error summaries", () => {
     expect(summarizeErrorText(reason, "azure")).toBe(reason);
   });
 
+  // CORE #312 review: only the leading category decides the advice.
+  it("shows the auth_failed advice for mixed 401/403 failures", () => {
+    const reason =
+      "auth_failed: Azure rejected the discovery credential. Then re-run discovery. Affected collectors: vnets: auth_failed, nsgs: access_denied.";
+    const summary = summarizeErrorText(reason, "azure");
+    expect(summary).toBe(reason);
+    expect(summary).not.toMatch(/^Access denied by Azure/);
+  });
+
+  it("does not treat a later access_denied in a throttled reason as a denial", () => {
+    const reason = "throttled: Re-run discovery later. Affected collectors: vnets: throttled, nsgs: access_denied.";
+    expect(summarizeErrorText(reason, "azure")).toBe(reason);
+  });
+
   it("still renders free-text reasons stored by earlier runs", () => {
     expect(summarizeErrorText("Network client creation failed: timeout\ntrace", "azure")).toBe(
       "Network client creation failed: timeout",

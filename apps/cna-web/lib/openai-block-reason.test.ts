@@ -1,11 +1,13 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("@/lib/ai-engine", () => ({ generateAiCompletion: vi.fn() }));
+const { generateAiCompletion } = vi.hoisted(() => ({ generateAiCompletion: vi.fn() }));
+vi.mock("@/lib/ai-engine", () => ({ generateAiCompletion }));
 
-import { LEGACY_BLOCK_REASON_PLACEHOLDER, promptSafeBlockReason, summarizeTopology } from "./openai";
+import { blockedFindingPromptDescription, BLOCKED_FINDING_UNKNOWN_REASON } from "./discovery-block";
+import { generateDeliverableContent, LEGACY_BLOCK_REASON_PLACEHOLDER, promptSafeBlockReason, summarizeTopology } from "./openai";
 
-// CORE #312 review M1: a block_reason stored before categorised reasons existed
-// holds raw provider text and must not reach the model prompt.
+// CORE #312: no stored block_reason text — free text from earlier runs, or the
+// suffix after a category — may reach the model prompt.
 const LEAKED = "AuthorizationFailed: client 'SENTINEL-312' on /subscriptions/0000-sentinel";
 
 function blockedTopology(blockReason: string | null): string {
@@ -23,9 +25,15 @@ describe("block_reason in the model prompt", () => {
     expect(prompt).toContain(`[BLOCKED: ${LEGACY_BLOCK_REASON_PLACEHOLDER}]`);
   });
 
-  it("passes a categorised reason through unchanged", () => {
+  it("sends only the category of a categorised reason", () => {
     const reason = "access_denied: Grant the service principal the Reader role on this subscription, then re-run discovery.";
-    expect(summarizeTopology(blockedTopology(reason))).toContain(`[BLOCKED: ${reason}]`);
+    expect(summarizeTopology(blockedTopology(reason))).toContain("[BLOCKED: access_denied]");
+  });
+
+  it("never forwards the text after a matching category", () => {
+    const prompt = summarizeTopology(blockedTopology(`other: ${LEAKED}`));
+    expect(prompt).not.toContain("SENTINEL-312");
+    expect(prompt).toContain("[BLOCKED: other]");
   });
 
   it("keeps the default for a missing reason", () => {
@@ -33,9 +41,39 @@ describe("block_reason in the model prompt", () => {
   });
 
   it.each(["access_denied", "opt_in_required", "throttled", "auth_failed", "other"])(
-    "accepts the %s category",
+    "reduces the %s category to its name",
     (category) => {
-      expect(promptSafeBlockReason(`${category}: static text.`)).toBe(`${category}: static text.`);
+      expect(promptSafeBlockReason(`${category}: ${LEAKED}`)).toBe(category);
     },
   );
+});
+
+describe("blocked-subscription findings in the deliverable prompt", () => {
+  beforeEach(() => {
+    generateAiCompletion.mockReset().mockResolvedValue("# Report");
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));
+  });
+
+  it("redacts the stored description of a blocked finding from an earlier run", async () => {
+    await generateDeliverableContent({
+      type: "EXECUTIVE_SUMMARY",
+      title: "Exec",
+      clientOrg: "Org",
+      engagementName: "Eng",
+      findings: [
+        {
+          id: "f1",
+          title: "Discovery blocked for subscription 'Prod'",
+          severity: "HIGH",
+          category: "Access Control",
+          description: `The service principal lacks permissions to discover subscription sub-1. Reason: ${LEAKED}. Network topology is unknown for this subscription.`,
+          recommendation: null,
+          aiGenerated: false,
+        },
+      ],
+    });
+    const prompt = JSON.stringify(generateAiCompletion.mock.calls[0][0]);
+    expect(prompt).not.toContain("SENTINEL-312");
+    expect(prompt).toContain(blockedFindingPromptDescription(BLOCKED_FINDING_UNKNOWN_REASON));
+  });
 });

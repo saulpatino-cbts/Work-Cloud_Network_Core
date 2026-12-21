@@ -25,6 +25,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import cached_property
+from http import HTTPStatus
 
 import boto3
 import botocore.exceptions
@@ -121,6 +122,8 @@ _REGION_ACCESS_DENIED_CODES = frozenset(
 _REGION_OPT_IN_CODES = frozenset({"OptInRequired"})
 #: Same list the retry wrapper treats as throttling (``cna.core.throttle``).
 _REGION_THROTTLE_CODES = BOTO_THROTTLE_CODES
+#: A 429 is throttling whatever the code says, including a code not listed above.
+_REGION_THROTTLE_STATUSES = frozenset({HTTPStatus.TOO_MANY_REQUESTS})
 #: The code AWS returns for an invalid or expired credential: fatal, not per region.
 _AUTH_FAILURE_CODE = "AuthFailure"
 
@@ -144,13 +147,13 @@ AWS_REGION_BLOCK_REMEDIATION: dict[str, str] = {
 }
 
 
-def aws_region_error_category(code: str) -> str:
-    """The fixed category for an AWS error ``code`` that blocked a region."""
+def aws_region_error_category(code: str, status: int | None = None) -> str:
+    """The fixed category for an AWS error ``code`` / HTTP ``status`` that blocked a region."""
     if code in _REGION_ACCESS_DENIED_CODES:
         return ACCESS_DENIED
     if code in _REGION_OPT_IN_CODES:
         return OPT_IN_REQUIRED
-    if code in _REGION_THROTTLE_CODES:
+    if code in _REGION_THROTTLE_CODES or status in _REGION_THROTTLE_STATUSES:
         return THROTTLED
     return OTHER
 
@@ -758,7 +761,9 @@ class AWSDiscovery:
                 raise CNAAuthError(
                     f"Auth failure in {account_id}/{region}: the credential was rejected."
                 ) from e
-            category = aws_region_error_category(code)
+            category = aws_region_error_category(
+                code, e.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            )
             logger.log(
                 logging.ERROR if category == OTHER else logging.WARNING,
                 "Region %s/%s blocked (%s): %s — %s",

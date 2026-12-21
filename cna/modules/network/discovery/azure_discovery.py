@@ -122,9 +122,11 @@ _AZURE_THROTTLE_STATUSES = frozenset({HTTPStatus.TOO_MANY_REQUESTS})
 #: Static remediation per category, stored in ``AzureSubscriptionTopology.block_reason``.
 AZURE_BLOCK_REMEDIATION: dict[str, str] = {
     AUTH_FAILED: (
-        "Azure rejected the discovery credential. Check the service principal's "
-        "client secret or certificate is current and belongs to this tenant, then "
-        "re-run discovery."
+        "Azure rejected the discovery credential. For a service principal, check its "
+        "client secret or certificate is current and belongs to this tenant. For "
+        "DefaultAzureCredential (managed identity, workload identity or environment "
+        "credentials), check the identity is enabled for this appliance and can sign "
+        "in to this tenant. Then re-run discovery."
     ),
     ACCESS_DENIED: (
         f"Grant the service principal the {AZURE_DISCOVERY_REQUIRED_ROLE} role on this "
@@ -2382,7 +2384,9 @@ class AzureDiscovery:
                         fm.nat_rule_hits_24h = int(total)
             except AzureError as e:
                 fm.collection_error = azure_error_category(e)
-                logger.debug("[%s] Firewall metrics for %s failed: %s", sub_id, fw.name, e)
+                logger.warning(
+                    "[%s] Firewall metrics for %s failed: %s", sub_id, fw.name, log_safe(e)
+                )
             metrics.firewall_metrics.append(fm)
 
     def _collect_lb_metrics(self, sub_id, load_balancers, monitor, timespan, metrics) -> None:
@@ -2414,7 +2418,9 @@ class AzureDiscovery:
                     )
             except AzureError as e:
                 lm.collection_error = azure_error_category(e)
-                logger.debug("[%s] LB SNAT metrics for %s failed: %s", sub_id, lb.name, e)
+                logger.warning(
+                    "[%s] LB SNAT metrics for %s failed: %s", sub_id, lb.name, log_safe(e)
+                )
             metrics.lb_metrics.append(lm)
 
     def _collect_er_metrics(self, sub_id, er_circuits, monitor, timespan, metrics) -> None:
@@ -2451,7 +2457,7 @@ class AzureDiscovery:
                             )
             except AzureError as e:
                 em.collection_error = azure_error_category(e)
-                logger.debug("[%s] ER metrics for %s failed: %s", sub_id, erc.name, e)
+                logger.warning("[%s] ER metrics for %s failed: %s", sub_id, erc.name, log_safe(e))
             metrics.er_circuit_metrics.append(em)
 
     def _collect_ddos_metrics(self, sub_id, public_ips, monitor, timespan, metrics) -> None:
@@ -2644,7 +2650,9 @@ class AzureDiscovery:
                     self._apply_appgw_metric(metric, agm)
             except AzureError as e:
                 agm.collection_error = azure_error_category(e)
-                logger.debug("[%s] App GW metrics for %s failed: %s", sub_id, ag.name, e)
+                logger.warning(
+                    "[%s] App GW metrics for %s failed: %s", sub_id, ag.name, log_safe(e)
+                )
             metrics.appgw_metrics.append(agm)
 
     @staticmethod

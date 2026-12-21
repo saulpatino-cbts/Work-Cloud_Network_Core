@@ -20,19 +20,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `access_denied`, `opt_in_required`, `throttled`, `other`) plus static
   remediation text, defined in `cna/modules/network/discovery/provider_errors.py`
   with per-provider remediation constants; the raw text goes to the server-side
-  logger only, with CR and LF escaped so it cannot forge log lines. Azure 401 and
-  `ClientAuthenticationError` are `auth_failed` (fix the credential), not an RBAC
-  denial; the AWS region throttle codes are the retry wrapper's own list. The AWS
+  logger only, with CR and LF escaped so it cannot forge log lines; per-item
+  metric failures log it at WARNING. Azure 401 and
+  `ClientAuthenticationError` are `auth_failed` (fix the credential — a service
+  principal secret or certificate, or the managed or workload identity
+  `DefaultAzureCredential` resolves to), not an RBAC denial; the AWS region
+  throttle codes are the retry wrapper's own list, and an AWS HTTP 429 is
+  `throttled` whatever its code. The AWS
   `AuthFailure` exception and the four Azure credential-rejected `CNAAuthError`
   messages no longer quote the provider either: they are fixed texts pointing at
   the discovery logs, with the SDK error chained as the cause, so the CLI's
-  `Auth error:` line now shows the fixed text. The web summary shows an AWS
-  region's stored remediation instead of the assume-role advice, maps the Azure
-  `access_denied` category to the existing access-denied advice, and still
-  renders free-text reasons stored by earlier runs. Those legacy reasons are no
-  longer sent to the AI model: `summarizeTopology` passes only categorised
-  reasons and replaces anything else with `blocked (see discovery logs)`.
-  Backfilling legacy reasons in stored topologies is a follow-up.
+  `Auth error:` line now shows the fixed text. The web summary decides the advice
+  from a reason's leading category only (so mixed 401/403 failures show the
+  `auth_failed` advice): Azure `access_denied` maps to the existing
+  access-denied advice, every other category shows its stored remediation, and
+  free-text reasons stored by earlier runs still render. The inventory banner and
+  the blocked-subscription finding `apps/cna-api` records are category-aware
+  (re-run later when throttled, fix the credential on `auth_failed`, grant Reader
+  on `access_denied`, see the logs otherwise); the finding's description names
+  the category and never copies the stored reason. Nothing stored reaches an AI
+  model: `summarizeTopology` sends a reason's category alone (or `blocked (see
+  discovery logs)` for legacy text), and the deliverable, comprehensive-report
+  and chat prompts rebuild a blocked-subscription finding's description from
+  fixed text and at most its category. Backfilling legacy reasons and finding
+  descriptions in stored data is a follow-up.
 
 - **Stored credentials can now be re-keyed: versioned keyring and re-encrypt job
   (CORE #165, T-707, DATA-006).** One static `CREDENTIAL_ENCRYPTION_KEY` meant a

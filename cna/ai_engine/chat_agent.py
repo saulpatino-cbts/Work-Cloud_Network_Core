@@ -63,6 +63,7 @@ from tenacity import (
 )
 
 from cna.core.throttle import classify_transient
+from cna.modules.network.discovery.provider_errors import prompt_safe_finding_description
 
 logger = logging.getLogger("cna.chat_agent")
 
@@ -529,7 +530,7 @@ def build_grounding_context(  # noqa: PLR0913
                 traffic_direction=str(
                     f.get("traffic_direction") or f.get("trafficDirection") or ""
                 ),
-                description=str(f.get("description") or "")[:600],
+                description=prompt_safe_finding_description(title, f.get("description"))[:600],
                 est_monthly_cost_usd=float(cost) if cost is not None else None,
             )
         )

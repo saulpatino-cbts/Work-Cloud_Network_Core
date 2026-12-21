@@ -5,6 +5,7 @@
 // sees data it shouldn't ground on, and per-call context stays small.
 // ──────────────────────────────────────────────────────────────────────────────
 
+import { promptSafeFindingDescription } from "@/lib/discovery-block";
 import { classifyTrafficDirection, type FindingLike } from "@/lib/derive-stat-masters";
 
 export interface ReportFinding extends FindingLike {
@@ -60,7 +61,7 @@ function formatFindings(findings: ReportFinding[], heading: string): string | nu
     if (typeof f.estCostImpact === "number" && f.estCostImpact > 0) {
       lines.push(`  Est. monthly cost impact: $${f.estCostImpact} [VERIFY]`);
     }
-    if (f.description) lines.push(`  Description: ${f.description}`);
+    if (f.description) lines.push(`  Description: ${promptSafeFindingDescription(f.title, f.description)}`);
     if (f.recommendation) lines.push(`  Recommendation: ${f.recommendation}`);
   }
   return lines.join("\n").slice(0, MAX_SLICE_CHARS);

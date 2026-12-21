@@ -9,15 +9,32 @@ const MAX_LEN = 220;
 // cna/api_errors.py deliberately omits the SDK cause from this message.
 const AWS_SANITIZED_DOWNSTREAM_ERROR = "A downstream AWS service request failed. See the API logs for details.";
 const AWS_AUTHORIZATION_ERROR = /\b(?:AccessDenied(?:Exception)?|UnauthorizedOperation)\b|not authorized to perform|access denied/i;
-// Legacy free-text Azure reasons, and the `access_denied` category (CORE #312).
-const AZURE_AUTHORIZATION_ERROR = /AuthorizationFailed|does not have authorization|\baccess_denied\b/i;
+const AZURE_ACCESS_DENIED_ADVICE = `Access denied by Azure — grant the service principal ${AZURE_DISCOVERY_REQUIRED_ROLE} on this subscription, then re-run discovery.`;
+// Legacy free-text Azure reasons only (stored before CORE #312). A categorised
+// reason is classified by its leading category alone, never by a substring.
+const AZURE_AUTHORIZATION_ERROR = /AuthorizationFailed|does not have authorization/i;
 // A discovery block_reason in the "<category>: <static remediation>" form
 // (cna/modules/network/discovery/provider_errors.py, CORE #312). Reasons stored
 // by earlier runs are free provider text and do not match.
-export const DISCOVERY_REASON_CATEGORY = /^(?:access_denied|opt_in_required|throttled|auth_failed|other): /;
+export const DISCOVERY_REASON_CATEGORIES = [
+  "auth_failed",
+  "access_denied",
+  "opt_in_required",
+  "throttled",
+  "other",
+] as const;
+export type DiscoveryReasonCategory = (typeof DISCOVERY_REASON_CATEGORIES)[number];
+export const DISCOVERY_REASON_CATEGORY = new RegExp(`^(${DISCOVERY_REASON_CATEGORIES.join("|")}): `);
 
 export function isCategorizedBlockReason(reason: string): boolean {
   return DISCOVERY_REASON_CATEGORY.test(reason);
+}
+
+// The leading category of a stored reason, or null for free (legacy) text.
+export function blockReasonCategory(reason: unknown): DiscoveryReasonCategory | null {
+  if (typeof reason !== "string") return null;
+  const match = DISCOVERY_REASON_CATEGORY.exec(reason);
+  return match ? (match[1] as DiscoveryReasonCategory) : null;
 }
 
 function boundedFirstLine(text: string): string {
@@ -38,16 +55,19 @@ export function summarizeErrorText(reason: string, cloud: ApplianceCloud = "azur
   if (firstLine === AWS_SANITIZED_DOWNSTREAM_ERROR) {
     return `${AWS_SANITIZED_DOWNSTREAM_ERROR} Check AWS service health and region settings before retrying.`;
   }
-  // An AWS region was blocked after the role was assumed: its stored
-  // remediation is the right advice, not the assume-role trust-policy text.
-  if (cloud === "aws" && isCategorizedBlockReason(firstLine)) {
+  // A categorised reason: only its leading category decides the advice. Azure
+  // access_denied gets the canonical Reader advice; every other category (and
+  // every AWS one — the role was already assumed) shows its stored remediation.
+  const category = blockReasonCategory(firstLine);
+  if (category) {
+    if (cloud === "azure" && category === "access_denied") return AZURE_ACCESS_DENIED_ADVICE;
     return boundedFirstLine(firstLine);
   }
   if (cloud === "aws" && AWS_AUTHORIZATION_ERROR.test(text)) {
     return "Access denied by AWS — check the discovery role’s trust policy and the caller’s permission to assume it. If role assumption succeeds, check the role’s read permissions for the denied operation.";
   }
   if (cloud === "azure" && AZURE_AUTHORIZATION_ERROR.test(text)) {
-    return `Access denied by Azure — grant the service principal ${AZURE_DISCOVERY_REQUIRED_ROLE} on this subscription, then re-run discovery.`;
+    return AZURE_ACCESS_DENIED_ADVICE;
   }
   return boundedFirstLine(firstLine);
 }

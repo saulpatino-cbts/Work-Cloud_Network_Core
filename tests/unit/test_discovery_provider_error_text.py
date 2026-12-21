@@ -49,9 +49,11 @@ from cna.modules.network.discovery.provider_errors import (
     OPT_IN_REQUIRED,
     OTHER,
     THROTTLED,
+    block_reason_category,
     format_block_reason,
     log_safe,
     primary_category,
+    prompt_safe_finding_description,
 )
 
 #: Shaped like what a provider message can carry: an account id, an ARN and a
@@ -171,6 +173,23 @@ class TestAwsRegionBlockReason:
         assert SENTINEL_MARKER not in str(excinfo.value)
         assert SENTINEL in _logged(caplog)
 
+    def test_http_429_with_an_unknown_code_blocks_as_throttled(self, aws_discovery, caplog):
+        caplog.set_level(logging.WARNING, logger="cna.discovery.aws")
+        session = MagicMock()
+        session.client.return_value.get_paginator.side_effect = botocore.exceptions.ClientError(
+            {
+                "Error": {"Code": "SlowDownPlease", "Message": SENTINEL},
+                "ResponseMetadata": {"HTTPStatusCode": 429},
+            },
+            "DescribeVpcs",
+        )
+
+        topo = aws_discovery._discover_region(session, "123456789012", "us-east-1")
+
+        assert topo.block_reason == format_block_reason(
+            THROTTLED, AWS_REGION_BLOCK_REMEDIATION[THROTTLED]
+        )
+
     def test_every_category_has_remediation(self):
         assert set(AWS_REGION_BLOCK_REMEDIATION) == {
             ACCESS_DENIED,
@@ -200,6 +219,15 @@ class TestCategories:
 
     def test_aws_region_throttle_codes_are_the_retry_wrappers(self):
         assert all(aws_region_error_category(c) == THROTTLED for c in BOTO_THROTTLE_CODES)
+
+    def test_aws_http_429_is_throttled_whatever_the_code(self):
+        # PR #316 review: an unrecognised code with HTTP 429 is still throttling.
+        assert aws_region_error_category("SomethingNew", 429) == THROTTLED
+        assert aws_region_error_category("", 429) == THROTTLED
+        # Explicit code mappings still win.
+        assert aws_region_error_category("AccessDenied", 429) == ACCESS_DENIED
+        assert aws_region_error_category("OptInRequired", 429) == OPT_IN_REQUIRED
+        assert aws_region_error_category("SomethingNew", 500) == OTHER
 
     def test_aws_access_denied_remediation_names_scp_and_region_restrictions(self):
         remediation = AWS_REGION_BLOCK_REMEDIATION[ACCESS_DENIED]
@@ -234,6 +262,46 @@ class TestCategories:
         assert set(AZURE_BLOCK_REMEDIATION) == {AUTH_FAILED, ACCESS_DENIED, THROTTLED, OTHER}
         assert "credential" in AZURE_BLOCK_REMEDIATION[AUTH_FAILED]
         assert "role" not in AZURE_BLOCK_REMEDIATION[AUTH_FAILED]
+
+    def test_auth_failed_remediation_covers_every_credential_kind(self):
+        # PR #316 review: not only a service-principal secret.
+        remediation = AZURE_BLOCK_REMEDIATION[AUTH_FAILED]
+        assert "service principal" in remediation
+        assert "DefaultAzureCredential" in remediation
+        assert "managed identity" in remediation
+
+    @pytest.mark.parametrize(
+        ("reason", "category"),
+        [
+            ("auth_failed: x. Affected collectors: vnets: access_denied.", AUTH_FAILED),
+            ("throttled: Re-run later.", THROTTLED),
+            ("other: " + SENTINEL, OTHER),
+            ("AuthorizationFailed: access_denied: " + SENTINEL, None),
+            ("access_denied without separator", None),
+            (None, None),
+        ],
+    )
+    def test_block_reason_category_reads_the_leading_category_only(self, reason, category):
+        assert block_reason_category(reason) == category
+
+    def test_prompt_safe_description_redacts_a_legacy_blocked_finding(self):
+        legacy = (
+            "The service principal lacks permissions to discover subscription sub-1. "
+            f"Reason: {SENTINEL}. Network topology is unknown for this subscription."
+        )
+        safe = prompt_safe_finding_description("Discovery blocked for subscription 'Prod'", legacy)
+        assert SENTINEL_MARKER not in safe
+        assert "see the discovery logs" in safe
+
+    def test_prompt_safe_description_keeps_only_a_category(self):
+        earlier = f"… Reason: other: {SENTINEL}. Network topology is unknown."
+        safe = prompt_safe_finding_description("Discovery blocked for subscription 'P'", earlier)
+        assert SENTINEL_MARKER not in safe
+        assert "(other)" in safe
+
+    def test_prompt_safe_description_leaves_other_findings_alone(self):
+        assert prompt_safe_finding_description("NSG allows RDP", "Port 3389") == "Port 3389"
+        assert prompt_safe_finding_description("NSG allows RDP", None) == ""
 
     def test_log_safe_escapes_line_breaks(self):
         assert log_safe("a\r\nb\nc") == "a\\r\\nb\\nc"
@@ -430,6 +498,25 @@ class TestAzureCollectionError:
         ]
         assert errors == [ACCESS_DENIED] * 4
         assert SENTINEL_MARKER not in metrics.model_dump_json()
+
+    def test_metric_item_failures_log_the_detail_at_warning(self, azure_discovery, caplog):
+        # PR #316 review: the provider detail is visible at the default level,
+        # as one escaped line.
+        caplog.set_level(logging.WARNING, logger="cna.discovery.azure")
+        monitor = MagicMock()
+        monitor.metrics.list.side_effect = _http(403, message=SENTINEL + "\nforged line")
+        metrics = NetworkMetrics()
+        item = _Arm(id="res-1", name="res-1", bandwidth_mbps=100)
+
+        azure_discovery._collect_firewall_metrics("sub-1", [item], monitor, "ts", metrics)
+        azure_discovery._collect_lb_metrics("sub-1", [item], monitor, "ts", metrics)
+        azure_discovery._collect_er_metrics("sub-1", [item], monitor, "ts", metrics)
+        azure_discovery._collect_appgw_metrics("sub-1", [item], monitor, "ts", metrics)
+
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 4
+        assert all(SENTINEL in r.getMessage() for r in warnings)
+        assert all("\n" not in r.getMessage() for r in warnings)
 
     def test_monitor_client_failure_records_category_not_text(self, azure_discovery, caplog):
         caplog.set_level(logging.WARNING, logger="cna.discovery.azure")

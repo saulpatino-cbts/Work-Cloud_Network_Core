@@ -1,17 +1,19 @@
 import type { FindingSeverity } from "@prisma/client";
 
 import { generateAiCompletion } from "@/lib/ai-engine";
-import { isCategorizedBlockReason } from "@/lib/summarize-error";
+import { promptSafeFindingDescription } from "@/lib/discovery-block";
+import { blockReasonCategory } from "@/lib/summarize-error";
 
 // Sent instead of a block_reason stored by a run before CORE #312: those hold
 // raw provider text (account/subscription ids, ARNs, request ids) that must not
-// reach a third-party model. Categorised reasons carry only static text.
+// reach a third-party model. A categorised reason is sent as its category
+// alone: the stored text after the category is not trusted either.
 export const LEGACY_BLOCK_REASON_PLACEHOLDER = "blocked (see discovery logs)";
 const MISSING_BLOCK_REASON = "insufficient permissions";
 
 export function promptSafeBlockReason(reason: unknown): string {
   if (typeof reason !== "string" || !reason.trim()) return MISSING_BLOCK_REASON;
-  return isCategorizedBlockReason(reason) ? reason : LEGACY_BLOCK_REASON_PLACEHOLDER;
+  return blockReasonCategory(reason) ?? LEGACY_BLOCK_REASON_PLACEHOLDER;
 }
 
 export interface RawFinding {
@@ -567,7 +569,7 @@ ${outputInstruction}`;
     for (const f of group) {
       parts.push(`Finding: ${f.title}`);
       parts.push(`  Category: ${f.category}`);
-      parts.push(`  Description: ${f.description}`);
+      parts.push(`  Description: ${promptSafeFindingDescription(f.title, f.description)}`);
       if (f.recommendation) parts.push(`  Recommendation: ${f.recommendation}`);
       parts.push(`  Source: ${f.aiGenerated ? "AI Analysis" : "Live Discovery"}`);
     }

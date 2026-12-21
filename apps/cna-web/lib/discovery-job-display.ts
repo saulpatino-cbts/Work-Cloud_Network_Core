@@ -91,8 +91,10 @@ export function displaySafeProgressLine(line: string): string {
   return best.rule.isFixed(tail, best.match) ? line : line.slice(0, cut) + best.rule.redacted(tail);
 }
 
-// Where a plain-text log entry starts: a "[hh:mm:ss UTC] " timestamp or "[<sub>] ".
-const ENTRY_START = /^\[/;
+// Where a plain-text log entry starts: the "[hh:mm:ss UTC] " timestamp the
+// writer (apps/cna-api/main.py) puts on every entry. Any other line, even one
+// starting with "[", is a continuation of the entry before it.
+const ENTRY_START = /^\[\d{2}:\d{2}:\d{2} UTC\] /;
 
 // One progress entry, which may span lines (a multi-line exception message).
 // Its first line goes through displaySafeProgressLine. Its continuation lines
@@ -128,7 +130,8 @@ export function displaySafeProgressLog(progressLog: string | null): string | nul
     return redactPlainText(progressLog);
   }
   if (!Array.isArray(parsed)) return redactPlainText(progressLog);
-  const lines = parsed.map((entry) => (typeof entry === "string" ? entry : String(entry)));
+  // No writer stores a non-string entry; its contents are not shown.
+  const lines = parsed.map((entry) => (typeof entry === "string" ? entry : PROGRESS_SEE_LOGS));
   const shown = lines.map(displaySafeProgressEntry);
   const unchanged = parsed.every((entry, i) => typeof entry === "string" && shown[i] === entry);
   return unchanged ? progressLog : JSON.stringify(shown);

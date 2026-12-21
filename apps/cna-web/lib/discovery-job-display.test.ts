@@ -204,6 +204,21 @@ describe("displaySafeProgressLog (CORE #319)", () => {
     expect(displaySafeProgressEntry(CURRENT_LINES[2])).toBe(CURRENT_LINES[2]);
   });
 
+  // A continuation line that starts with "[" does not begin a new entry: only
+  // the writer's "[hh:mm:ss UTC] " timestamp does.
+  it("keeps a bracketed continuation line inside its entry", () => {
+    const log = [`${T}[Prod] BGP data skipped: failed`, `[${SENTINELS[2]}]`, CURRENT_LINES[0]].join("\n");
+    const shown = displaySafeProgressLog(log);
+    expectNoSentinel(shown);
+    expect(shown).toBe([`${T}[Prod] BGP data skipped: ${PROGRESS_SEE_LOGS}`, CURRENT_LINES[0]].join("\n"));
+  });
+
+  it("does not show the contents of a non-string JSON entry", () => {
+    const shown = displaySafeProgressLog(JSON.stringify([CURRENT_LINES[0], [SENTINELS[1]], { m: SENTINELS[0] }]));
+    expectNoSentinel(shown);
+    expect(JSON.parse(shown as string)).toEqual([CURRENT_LINES[0], PROGRESS_SEE_LOGS, PROGRESS_SEE_LOGS]);
+  });
+
   it("returns a current plain-text log unchanged", () => {
     const log = CURRENT_LINES.join("\n");
     expect(displaySafeProgressLog(log)).toBe(log);

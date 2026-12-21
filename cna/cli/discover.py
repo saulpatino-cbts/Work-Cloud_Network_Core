@@ -74,6 +74,7 @@ def discover_aws(  # noqa: PLR0913
         --org-role arn:aws:iam::123456789012:role/CNA-ReadOnly \\
         --resume
     """
+    from cna.core.auth import AwsCredentialSource, CredentialSourceError
     from cna.core.exceptions import CNAAuthError
     from cna.modules.network.discovery.aws_discovery import AWSDiscovery, DiscoveryOptions
 
@@ -84,6 +85,8 @@ def discover_aws(  # noqa: PLR0913
 
     opts = DiscoveryOptions(
         org_role_arn=org_role,
+        # The operator's own credential chain; the CLI never stores a key.
+        credential_source=AwsCredentialSource.AMBIENT,
         external_id=external_id,
         regions=region_list,
         account_ids=account_list,
@@ -109,6 +112,10 @@ def discover_aws(  # noqa: PLR0913
 
     except CNAAuthError as e:
         click.echo(f"\u274c Auth error: {e}", err=True)
+        sys.exit(1)
+    except CredentialSourceError as e:
+        # e.g. an --org-role that is not a strict role ARN (cna.core.auth).
+        click.echo(f"\u274c Credential error: {e}", err=True)
         sys.exit(1)
     except KeyboardInterrupt:
         click.echo("\n\u26a0 Discovery interrupted. Run with --resume to continue.", err=True)

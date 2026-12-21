@@ -54,6 +54,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certifi
 # Named so tests/unit/test_image_security_upgrade.py can find the shipped stage; the build target is unchanged (it
 # is the last stage, which 200-build-images.yml and 300-test-codebase.yml build without a `target`).
 FROM python:3.15.3-slim-trixie@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d AS final
+# Licence statement (board CORE #184; tests/unit/test_image_licence_label.py): Apache-2.0, the repository LICENSE; no font file ships.
+LABEL org.opencontainers.image.licenses="Apache-2.0"
 
 # Non-root user — uid/gid 1001 (matches root Dockerfile's cna user).
 RUN groupadd --gid 1001 cna \

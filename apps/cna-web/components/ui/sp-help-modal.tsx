@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useRef, useEffect } from "react";
+import type { ApplianceCloud } from "@/lib/ai-engine-rules";
 
 import {
   AZURE_BGP_CUSTOM_ROLE_NAME,
@@ -13,7 +14,8 @@ import {
   describeMissingWithoutBgpActions,
 } from "@/lib/azure-discovery-permissions";
 
-export function SpHelpModal() {
+export function SpHelpModal({ cloud = "azure" }: { cloud?: ApplianceCloud }) {
+  const isAws = cloud === "aws";
   const [open, setOpen] = useState(false);
   const dialogRef = useRef<HTMLDialogElement>(null);
 
@@ -61,11 +63,12 @@ export function SpHelpModal() {
             <div className="sticky top-0 flex items-center justify-between border-b border-gray-200 dark:border-navy-700 bg-white dark:bg-navy-900 px-6 py-4">
               <div>
                 <h2 id="sp-modal-title" className="text-base font-semibold text-gray-900 dark:text-navy-50">
-                  Creating an Azure Service Principal
+                  {isAws ? "Setting up AWS Discovery Access" : "Creating an Azure Service Principal"}
                 </h2>
                 <p className="mt-0.5 text-xs text-gray-500 dark:text-navy-400">
-                  A Service Principal lets CNA read your Azure tenant without
-                  using a personal account.
+                  {isAws
+                    ? "CNA assumes a read-only discovery role in the target account, using the appliance's own AWS identity or an access key."
+                    : "A Service Principal lets CNA read your Azure tenant without using a personal account."}
                 </p>
               </div>
               <button
@@ -91,6 +94,38 @@ export function SpHelpModal() {
             </div>
 
             {/* Body */}
+            {isAws ? (
+              <div className="space-y-4 px-6 py-5 text-sm text-gray-700 dark:text-navy-200">
+                <ol className="list-decimal space-y-2 pl-5">
+                  <li>
+                    In the target account, use an IAM role with the read permissions needed for discovery.
+                    Its trust policy must allow the caller to assume it, and the caller needs permission
+                    to call <code>sts:AssumeRole</code> for that role.
+                  </li>
+                  <li>
+                    <span className="font-medium">Appliance identity</span> (AWS-hosted appliance,
+                    recommended): the caller is the appliance&apos;s ECS task role, so no key is stored. Put
+                    that role&apos;s ARN (from the appliance administrator) as the trust policy&apos;s
+                    principal. The form generates this connection&apos;s external ID and shows it read-only;
+                    copy that value into the trust policy as a <code>StringEquals</code> condition on{" "}
+                    <code>sts:ExternalId</code>, exactly as shown. The management-account role also needs{" "}
+                    <code>organizations:ListAccounts</code>.
+                  </li>
+                  <li>
+                    <span className="font-medium">Access key</span> (Azure-hosted appliance, or fallback):
+                    ask your AWS administrator for a dedicated scanner-user key, never a root user key, and
+                    enter the access key ID and secret. An external ID is recommended.
+                  </li>
+                  <li>Enter the role ARN and use Test Connection before saving.</li>
+                </ol>
+                <ExternalLink href="https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_common-scenarios_third-party.html">
+                  AWS IAM documentation: access to accounts owned by third parties (external ID)
+                </ExternalLink>
+                <ExternalLink href="https://docs.aws.amazon.com/IAM/latest/UserGuide/tutorial_cross-account-with-roles.html">
+                  AWS IAM documentation: access across AWS accounts using roles
+                </ExternalLink>
+              </div>
+            ) : (
             <div className="space-y-6 px-6 py-5 text-sm text-gray-700 dark:text-navy-200">
 
               {/* What is an SP */}
@@ -238,6 +273,7 @@ export function SpHelpModal() {
                 </ExternalLink>
               </p>
             </div>
+            )}
 
             {/* Footer */}
             <div className="sticky bottom-0 flex justify-end border-t border-gray-200 dark:border-navy-700 bg-white dark:bg-navy-900 px-6 py-3">

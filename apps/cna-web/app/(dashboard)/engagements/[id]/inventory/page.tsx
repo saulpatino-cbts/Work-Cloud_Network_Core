@@ -4,6 +4,8 @@ import { notFound } from "next/navigation";
 import Link from "next/link";
 import { EmptyState } from "@/components/ui/empty-state";
 import { summarizeErrorText } from "@/lib/summarize-error";
+import { blockedBannerAdvice } from "@/lib/discovery-block";
+import { normalizeApplianceCloud } from "@/lib/ai-engine-rules";
 import { AZURE_DISCOVERY_REQUIRED_ROLE } from "@/lib/azure-discovery-permissions";
 
 interface PageProps {
@@ -306,6 +308,18 @@ export default async function InventoryPage({ params }: PageProps) {
   if (!engagement) notFound();
   await requireEngagement(id, "engagement:readInternal");
 
+  if (normalizeApplianceCloud(process.env.CNA_APPLIANCE_CLOUD) === "aws") {
+    return (
+      <EmptyState title="AWS network inventory is not available here">
+        This inventory view only supports Azure subscription data. To visualize discovered
+        AWS network topology, use the{" "}
+        <Link href={`/engagements/${id}/diagram`} className="text-teal-600 hover:underline dark:text-teal-400">
+          Diagram Workspace
+        </Link>.
+      </EmptyState>
+    );
+  }
+
   let topology: Topology | null = null;
   let jobDate: Date | null = null;
   try {
@@ -370,6 +384,7 @@ export default async function InventoryPage({ params }: PageProps) {
 
   // ── Flatten all-subscription data ──────────────────────────────────────────
   const subs = topology.subscriptions;
+  const bannerAdvice = blockedBannerAdvice(subs.filter((s) => s.discovery_blocked).map((s) => s.block_reason));
   const allVnets     = subs.flatMap((s) => (s.vnets ?? []).map((v) => ({ ...v, _sub: s.subscription_name ?? s.subscription_id })));
   const allSubnets   = allVnets.flatMap((v) => (v.subnets ?? []).map((s) => ({ ...s, _vnet: v.name, _loc: v.location, _sub: v._sub })));
   const allNsgs      = subs.flatMap((s) => (s.nsgs ?? []).map((n) => ({ ...n, _sub: s.subscription_name ?? s.subscription_id })));
@@ -421,11 +436,15 @@ export default async function InventoryPage({ params }: PageProps) {
       {subs.some((s) => s.discovery_blocked) && (
         <div className="rounded-xl border border-red-800/40 bg-red-900/20 p-4">
           <p className="text-sm font-semibold text-red-400">Discovery blocked on {subs.filter((s) => s.discovery_blocked).length} subscription(s)</p>
-          <p className="mt-1 text-xs text-red-400/80">
-            The service principal was found and authenticated, but ARM returned an error when listing network resources.
-            The most common cause is a missing <strong>{AZURE_DISCOVERY_REQUIRED_ROLE}</strong> role on the subscription or its resource groups.
-            Check the error below and re-run discovery after granting access.
-          </p>
+          {bannerAdvice ? (
+            <p className="mt-1 text-xs text-red-400/80">{bannerAdvice}</p>
+          ) : (
+            <p className="mt-1 text-xs text-red-400/80">
+              The service principal was found and authenticated, but ARM returned an error when listing network resources.
+              The most common cause is a missing <strong>{AZURE_DISCOVERY_REQUIRED_ROLE}</strong> role on the subscription or its resource groups.
+              Check the error below and re-run discovery after granting access.
+            </p>
+          )}
           {subs.filter((s) => s.discovery_blocked && s.block_reason).map((s) => (
             <div key={s.subscription_id} className="mt-2 rounded border border-red-300/60 bg-red-50 p-2 text-xs text-red-700 dark:border-red-800/40 dark:bg-red-950/40 dark:text-red-400">
               <span className="font-semibold">{s.subscription_name ?? s.subscription_id}: </span>

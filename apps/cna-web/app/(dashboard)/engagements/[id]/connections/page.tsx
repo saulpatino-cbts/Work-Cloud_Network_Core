@@ -1,7 +1,9 @@
 import { prisma } from "@/lib/prisma";
 import { requireEngagement } from "@/lib/engagement-authz";
+import { serverApplianceCloud } from "@/lib/aws-auth-mode";
 import { notFound } from "next/navigation";
 import { CredentialForm } from "../cloud-credentials/credential-form";
+import { isRunnableCredential } from "@/lib/discovery-readiness";
 import { ConnectionsPanel } from "./connections-panel";
 
 interface PageProps {
@@ -17,6 +19,9 @@ export default async function ConnectionsPage({ params }: PageProps) {
   });
   if (!engagement) notFound();
   await requireEngagement(id, "engagement:readInternal");
+  // The same strict rule as the server actions: it decides whether the form
+  // offers appliance identity (PR #307 review).
+  const cloud = serverApplianceCloud();
 
   let credentials: Awaited<ReturnType<typeof prisma.cloudCredential.findMany>> = [];
   let jobs: Awaited<ReturnType<typeof prisma.discoveryJob.findMany>> = [];
@@ -46,6 +51,7 @@ export default async function ConnectionsPage({ params }: PageProps) {
     errorMessage: j.errorMessage,
     progressLog: j.progressLog,
     credentialId: j.credentialId,
+    cancelRequestedAt: j.cancelRequestedAt,
   }));
 
   return (
@@ -60,7 +66,7 @@ export default async function ConnectionsPage({ params }: PageProps) {
           sync group — or an AWS access key plus the read-only role for cross-account
           discovery. Auth credentials are encrypted at rest.
         </p>
-        <CredentialForm engagementId={id} />
+        <CredentialForm engagementId={id} cloud={cloud} />
       </section>
 
       {/* ── Cloud connections ── */}
@@ -76,6 +82,7 @@ export default async function ConnectionsPage({ params }: PageProps) {
 
         <ConnectionsPanel
           engagementId={id}
+          cloud={cloud}
           credentials={credentials.map((c) => ({
             id: c.id,
             label: c.label,
@@ -84,6 +91,8 @@ export default async function ConnectionsPage({ params }: PageProps) {
             subscriptionIds: c.subscriptionIds,
             awsRoleArn: c.awsRoleArn,
             awsRegions: c.awsRegions,
+            // Only the verdict reaches the client, not the fields behind it.
+            runnable: isRunnableCredential(c),
           }))}
           jobs={jobsForPanel}
         />

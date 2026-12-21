@@ -7,6 +7,8 @@
 // ──────────────────────────────────────────────────────────────────────────────
 
 import { generateAiCompletion } from "@/lib/ai-engine";
+import { AiEngineUnavailableError } from "@/lib/ai-engine-rules";
+import { safeErrorFields } from "@/lib/safe-error-log";
 import type { DeliverableContext } from "@/lib/openai";
 import { fetchMsLearnContext, summarizeTopology } from "@/lib/openai";
 import {
@@ -87,11 +89,15 @@ async function runSection(
       await onProgress?.({ stepId: spec.id, label: spec.title, status: "done" });
       return { spec, markdown, summary: summaryMatch?.[1]?.trim() ?? null };
     } catch (err) {
+      // A configuration refusal (no data-egress acknowledgement, no key) is
+      // not a section failure: retrying cannot fix it and a placeholder would
+      // publish an empty report. Fail the whole generation (CORE #179).
+      if (err instanceof AiEngineUnavailableError) throw err;
       if (attempt === 1) {
         await delay(RETRY_DELAY_MS);
         continue;
       }
-      console.error(`[report-orchestrator] section ${spec.id} failed twice:`, err);
+      console.error(`[report-orchestrator] section ${spec.id} failed twice:`, safeErrorFields(err));
       await onProgress?.({ stepId: spec.id, label: spec.title, status: "failed" });
       return {
         spec,
@@ -206,8 +212,10 @@ export async function generateComprehensiveReport(
       batch.map((spec) => runSection(spec, input, meta, environmentSnapshot, msLearnContext, onProgress)),
     );
     for (const s of settled) {
-      // runSection handles its own failures — a rejection here is a bug guard.
+      // runSection handles its own failures except an engine configuration
+      // refusal, which fails the report instead of becoming a placeholder.
       if (s.status === "fulfilled") results.push(s.value);
+      else if (s.reason instanceof AiEngineUnavailableError) throw s.reason;
     }
   }
   results.sort((a, b) => a.spec.number - b.spec.number);
@@ -242,7 +250,8 @@ export async function generateComprehensiveReport(
     if (!execSummary) throw new Error("empty completion");
     await onProgress?.({ stepId: "executive", label: "Executive Summary", status: "done" });
   } catch (err) {
-    console.error("[report-orchestrator] executive summary failed:", err);
+    if (err instanceof AiEngineUnavailableError) throw err;
+    console.error("[report-orchestrator] executive summary failed:", safeErrorFields(err));
     execSummary = `## 1. Executive Summary\n\n[REVIEW REQUIRED] Automated synthesis of the executive summary failed. Author this section manually from the domain sections below before publishing.`;
     await onProgress?.({ stepId: "executive", label: "Executive Summary", status: "failed" });
   }

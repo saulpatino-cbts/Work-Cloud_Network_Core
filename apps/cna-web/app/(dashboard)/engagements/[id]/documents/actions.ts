@@ -189,6 +189,15 @@ export async function runAllComplianceChecks(
 
   const allRaw = settled.flatMap((r) => (r.status === "fulfilled" ? r.value : []));
 
+  // An engine refusal in any check (for example the acknowledgement withdrawn
+  // while the calls ran) ends the run before any write, even when other checks
+  // succeeded, and is reported instead of a success (PR #305 review).
+  const refused = settled.find(
+    (r): r is PromiseRejectedResult => r.status === "rejected" && isAiEngineRefusal(r.reason),
+  );
+  const refusal = refused ? await aiEngineRefusalMessage(refused.reason) : null;
+  if (refusal) return { error: refusal };
+
   const seen = new Set(existingFindings.map((f) => f.title.toLowerCase()));
   const unique = allRaw.filter((f) => {
     const key = f.title.toLowerCase();
@@ -213,11 +222,6 @@ export async function runAllComplianceChecks(
 
   const failed = settled.filter((r) => r.status === "rejected").length;
   if (failed > 0 && unique.length === 0) {
-    const refused = settled.find(
-      (r): r is PromiseRejectedResult => r.status === "rejected" && isAiEngineRefusal(r.reason),
-    );
-    const refusal = refused ? await aiEngineRefusalMessage(refused.reason) : null;
-    if (refusal) return { error: refusal };
     return { error: `All ${failed} compliance checks failed. Check active AI engine connectivity.` };
   }
 

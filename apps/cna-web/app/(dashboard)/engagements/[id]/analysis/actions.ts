@@ -205,14 +205,18 @@ export async function runAllAnalysis(
   const allRaw = settled.flatMap((r) => (r.status === "fulfilled" ? r.value : []));
   const failed = settled.filter((r) => r.status === "rejected").length;
 
+  // An engine refusal in any focus (for example the acknowledgement withdrawn
+  // while the calls ran) ends the run before any write, even when other foci
+  // succeeded: a partial set must not replace the AI findings (PR #305 review).
+  const refused = settled.find(
+    (r): r is PromiseRejectedResult => r.status === "rejected" && isAiEngineRefusal(r.reason),
+  );
+  const refusal = refused ? await aiEngineRefusalMessage(refused.reason, ANALYSIS_LABEL) : null;
+  if (refusal) return { error: refusal };
+
   // Every focus failed: leave the existing AI findings and the engagement
   // status exactly as they were (CORE #179, M-1).
   if (failed === settled.length) {
-    const refused = settled.find(
-      (r): r is PromiseRejectedResult => r.status === "rejected" && isAiEngineRefusal(r.reason),
-    );
-    const refusal = refused ? await aiEngineRefusalMessage(refused.reason, ANALYSIS_LABEL) : null;
-    if (refusal) return { error: refusal };
     const first = settled.find((r): r is PromiseRejectedResult => r.status === "rejected");
     console.error("[runAllAnalysis][error]", safeErrorFields(first?.reason));
     return { error: `All ${failed} analysis types failed. Check active AI engine connectivity.` };
@@ -227,13 +231,17 @@ export async function runAllAnalysis(
     return true;
   });
 
-  // A partially failed run that produced nothing new is not a replacement:
-  // keep the existing AI findings and status and report the failure.
-  if (failed > 0 && unique.length === 0) {
+  // A partially failed run is not a replacement when it has something to lose:
+  // the AI findings are not tagged by focus, so replacing them would delete
+  // the failed foci's findings too. Keep the existing AI findings and status
+  // and report the failure. With no prior AI findings nothing is deleted, so
+  // the partial set is still written (PR #305 review).
+  if (failed > 0 && (unique.length === 0 || priorAiFindings.length > 0)) {
     const first = settled.find((r): r is PromiseRejectedResult => r.status === "rejected");
     console.error("[runAllAnalysis][error]", safeErrorFields(first?.reason));
+    const outcome = unique.length === 0 ? "the rest produced no findings" : "a partial run does not replace them";
     return {
-      error: `${failed} of ${settled.length} analysis types failed and the rest produced no findings; existing AI findings were kept. Check active AI engine connectivity.`,
+      error: `${failed} of ${settled.length} analysis types failed and ${outcome}; existing AI findings were kept. Check active AI engine connectivity and run the analysis again.`,
     };
   }
 

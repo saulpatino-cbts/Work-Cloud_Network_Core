@@ -322,3 +322,62 @@ describe("analysis discloses an engine configuration error to admins only (PR #3
     expect(mocks.analyzeEngagement).not.toHaveBeenCalled();
   });
 });
+
+// PR #305 review: one focus succeeding while another raised an engine refusal
+// (for example the acknowledgement withdrawn during the parallel calls)
+// replaced every AI finding with the partial set and reported success.
+describe("runAllAnalysis makes no writes when any focus is refused (PR #305 review)", () => {
+  const FINDING = { title: "T1", severity: "HIGH", category: "c", description: "d", recommendation: "r" };
+
+  function expectNoWrites() {
+    expect(mocks.transaction).not.toHaveBeenCalled();
+    expect(mocks.findingDeleteMany).not.toHaveBeenCalled();
+    expect(mocks.findingCreateMany).not.toHaveBeenCalled();
+    expect(mocks.engagementUpdate).not.toHaveBeenCalled();
+  }
+
+  beforeEach(() => {
+    mocks.findingFindMany.mockImplementation(async (args: { where: { aiGenerated?: boolean } }) =>
+      args.where.aiGenerated === true ? [{ id: "old-1" }] : [],
+    );
+    mocks.analyzeEngagement.mockRejectedValue(new AiEngineUnavailableError(CONFIG_DETAIL));
+    mocks.analyzeEngagement.mockResolvedValueOnce([FINDING]);
+  });
+
+  it("gives non-admins the generic refusal for a mixed success and refusal run", async () => {
+    const result = await runAllAnalysis(null, form());
+
+    expect(result).toEqual({ error: "AI analysis is not available right now. Contact an administrator." });
+    expectNoWrites();
+  });
+
+  it("gives admins the refusal detail for a mixed success and refusal run", async () => {
+    mocks.requireSession.mockResolvedValue({ id: "a1", email: "a1@example.test", platformRole: "ADMIN" });
+
+    const result = await runAllAnalysis(null, form());
+
+    expect(result).toEqual({ error: `AI analysis is unavailable: ${CONFIG_DETAIL}` });
+    expectNoWrites();
+  });
+
+  it("refuses even when there are no prior AI findings to lose", async () => {
+    mocks.findingFindMany.mockResolvedValue([]);
+
+    const result = await runAllAnalysis(null, form());
+
+    expect(result.success).toBeUndefined();
+    expectNoWrites();
+  });
+
+  it("keeps the existing AI findings when a partial run fails for another reason", async () => {
+    mocks.analyzeEngagement.mockReset();
+    mocks.analyzeEngagement.mockRejectedValue(new Error("boom"));
+    mocks.analyzeEngagement.mockResolvedValueOnce([FINDING]);
+
+    const result = await runAllAnalysis(null, form());
+
+    expect(result.success).toBeUndefined();
+    expect(result.error).toMatch(/a partial run does not replace them; existing AI findings were kept/);
+    expectNoWrites();
+  });
+});

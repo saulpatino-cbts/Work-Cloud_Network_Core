@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => ({
   engagementFindUnique: vi.fn(),
   engagementUpdate: vi.fn(),
   findingFindMany: vi.fn(),
+  findingCreateMany: vi.fn(),
   transaction: vi.fn(),
   generateComprehensiveReport: vi.fn(),
   generateDeliverableContent: vi.fn(),
@@ -41,7 +42,7 @@ vi.mock("@/lib/prisma", () => ({
       update: vi.fn(),
     },
     engagement: { findUnique: mocks.engagementFindUnique, update: mocks.engagementUpdate },
-    finding: { findMany: mocks.findingFindMany },
+    finding: { findMany: mocks.findingFindMany, createMany: mocks.findingCreateMany },
     ingestedDocument: { findMany: vi.fn().mockResolvedValue([]) },
     cloudCredential: { findMany: vi.fn().mockResolvedValue([]) },
     discoveryJob: { findFirst: vi.fn().mockResolvedValue(null), findMany: vi.fn().mockResolvedValue([]) },
@@ -281,5 +282,48 @@ describe("engine refusals follow the admin-only disclosure rule wherever they ar
     asAdmin();
     expect((await createInteractiveAssessment("e1")).error).toBe(`AI generation is unavailable: ${CONFIG}`);
     expectNothingWritten();
+  });
+});
+
+// PR #305 review: a compliance run where one check succeeded and another raised
+// an engine refusal wrote the partial findings and reported success.
+describe("runAllComplianceChecks makes no writes when any check is refused (PR #305 review)", () => {
+  const FINDING = { title: "New gap", severity: "HIGH", category: "c", description: "d", recommendation: "r" };
+
+  beforeEach(() => {
+    mocks.assertAiEngineReady.mockResolvedValue("anthropic");
+    vi.mocked(prisma.ingestedDocument.findMany).mockResolvedValue([
+      { fileName: "a.txt", parsedText: "x" },
+    ] as never);
+    mocks.findingFindMany.mockResolvedValue([]);
+    mocks.analyzeEngagement.mockRejectedValue(new AiEngineUnavailableError(ACK_DETAIL));
+    mocks.analyzeEngagement.mockResolvedValueOnce([FINDING]);
+  });
+
+  it("gives non-admins the generic refusal and writes nothing", async () => {
+    const result = await runAllComplianceChecks(null, form());
+
+    expect(result).toEqual({ error: "AI generation is not available right now. Contact an administrator." });
+    expect(mocks.findingCreateMany).not.toHaveBeenCalled();
+  });
+
+  it("gives admins the refusal detail and writes nothing", async () => {
+    mocks.requireSession.mockResolvedValue({ id: "a1", email: "a1@example.test", platformRole: "ADMIN" });
+
+    const result = await runAllComplianceChecks(null, form());
+
+    expect(result).toEqual({ error: `AI generation is unavailable: ${ACK_DETAIL}` });
+    expect(mocks.findingCreateMany).not.toHaveBeenCalled();
+  });
+
+  it("still adds the partial findings when a check fails for another reason", async () => {
+    mocks.analyzeEngagement.mockReset();
+    mocks.analyzeEngagement.mockRejectedValue(new Error("boom"));
+    mocks.analyzeEngagement.mockResolvedValueOnce([FINDING]);
+
+    const result = await runAllComplianceChecks(null, form());
+
+    expect(result).toEqual({ success: true, count: 1 });
+    expect(mocks.findingCreateMany).toHaveBeenCalledTimes(1);
   });
 });

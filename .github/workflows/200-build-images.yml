@@ -112,6 +112,23 @@ jobs:
             raw_tag: api-latest
             sha_prefix: api-sha-
     steps:
+      # CORE #175. Publishing is main-only, and that includes the untagged,
+      # signed digests these jobs push: refuse before any registry token is
+      # requested. A dispatched branch run executes the branch's copy of this
+      # file, so this step only stops an accidental dispatch; the control that
+      # holds against an edited copy is the Docker Hub OIDC connection's
+      # rulesets: no ruleset may grant Image Push to a branch other than
+      # `...:ref:refs/heads/main` (GitHub mints the `sub` claim, so a branch run
+      # cannot present it). 310's `v*` tag pushes need their own tag ruleset.
+      - name: Require the default branch
+        env:
+          RUN_REF: ${{ github.ref }}
+        run: |
+          if [ "$RUN_REF" != "refs/heads/main" ]; then
+            echo "::error::200 publishes from refs/heads/main only (this run is on '${RUN_REF}'); dispatch it from main."
+            exit 1
+          fi
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
@@ -355,6 +372,16 @@ jobs:
       tags_web: ${{ steps.digest.outputs.tags_web }}
       tags_migrator: ${{ steps.digest.outputs.tags_migrator }}
     steps:
+      # CORE #175: see the same step in build-images.
+      - name: Require the default branch
+        env:
+          RUN_REF: ${{ github.ref }}
+        run: |
+          if [ "$RUN_REF" != "refs/heads/main" ]; then
+            echo "::error::200 publishes from refs/heads/main only (this run is on '${RUN_REF}'); dispatch it from main."
+            exit 1
+          fi
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
@@ -693,12 +720,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     needs: [build-images, build-web]
-    # Publishing is main-only. A workflow_dispatch from a feature branch still
-    # builds, pushes by digest and signs, so a pipeline change can be proven end
-    # to end, but it must not move `*-latest`, rewrite the manifest or notify the
+    # Publishing is main-only. Since CORE #175 the build jobs refuse a non-main
+    # ref before they log in, so a feature-branch dispatch fails there; this
+    # condition remains so that, even if a branch copy of the file drops that
+    # step, it does not move `*-latest`, rewrite the manifest or notify the
     # appliances (which also verify against the `@refs/heads/main` identity that a
     # branch run cannot satisfy). publish-build-manifest and notify-appliances
-    # depend on this job, so they are skipped with it.
+    # depend on this job, so they are skipped with it. Prove a pipeline change
+    # with 300-test-codebase's image builds, which push nothing.
     if: github.ref == 'refs/heads/main'
     permissions:
       contents: read

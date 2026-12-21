@@ -11,6 +11,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`200-build-images` requests a registry token only on `refs/heads/main` (CORE #175).**
+  A `workflow_dispatch` from a feature branch used to build, push by digest and sign
+  all four images (only `tag-images` was main-only). `build-images` and `build-web`
+  now refuse any other ref in their first step, before checkout and before the
+  Docker Hub OIDC login; `tests/unit/test_build_workflow_ref_guard.py` fails if a
+  job that logs in has neither a main-only job condition nor a guard ahead of its
+  first login. A branch run executes the branch's copy of the file, so this stops an
+  accidental dispatch only: the control that holds is the Docker Hub OIDC
+  connection's rulesets. The owner action recorded on #175: the push ruleset's
+  subject claim becomes
+  `repo:saulpatino-cbts@170048591/Work-Cloud_Network_Core@1370837717:ref:refs/heads/main`
+  (this repository uses GitHub's immutable subject claims), and because
+  `310-release-version` logs in on `v*` tag pushes, a second ruleset
+  `…:ref:refs/tags/v*` with Image Push keeps releases working, paired with a GitHub
+  tag ruleset restricting who may create `v*` tags (Docker docs,
+  <https://docs.docker.com/security/authentication/oidc-connections/rulesets-claims/>,
+  checked 2026-12-21).
+
 - **A release tag must match the tree before anything is built (`310-release-version`).**
   310 used to build and push an image for any `v*.*.*` tag on any commit. A new
   `preflight` job, holding only `contents: read` and no OIDC token, now runs

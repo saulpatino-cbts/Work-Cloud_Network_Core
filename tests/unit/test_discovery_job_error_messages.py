@@ -538,3 +538,34 @@ def test_every_valid_role_arn_fills_a_refusal_template(role_arn: str) -> None:
             )
             assert _allowed(message), message
             assert _allowed(f"{message} Fix: {refusal['remediation']}")
+
+
+_REJECTED_ROLE_ARNS = [
+    _expand(v["value"])
+    for v in json.loads(
+        (_REPO_ROOT / "tests" / "fixtures" / "aws_credential_vectors.json").read_text(
+            encoding="utf-8"
+        )
+    )["role_arns"]
+    if not v["ok"] and v["value"] is not None
+]
+
+
+# The other direction: a refusal naming an ARN the validators reject (a 65-char
+# name, an over-long path, a wildcard, a space, an empty path segment) is not
+# shown, so the slot is no wider than the role grammar.
+@pytest.mark.parametrize("role_arn", _REJECTED_ROLE_ARNS, ids=lambda v: repr(v)[:60])
+def test_a_rejected_role_arn_does_not_fill_a_refusal_template(role_arn: str) -> None:
+    from cna.core.auth import CredentialSourceError, parse_aws_role_arn
+
+    with pytest.raises(CredentialSourceError):
+        parse_aws_role_arn(role_arn)
+    for category, refusal in _AWS_REFUSALS.items():
+        for template in refusal["messages"]:
+            if _ROLE_FIELD not in template:
+                continue
+            message = (
+                f"AWS discovery refused ({category}): {template.replace(_ROLE_FIELD, role_arn)}"
+            )
+            assert not _allowed(message), message
+            assert not _allowed(f"{message} Fix: {refusal['remediation']}")

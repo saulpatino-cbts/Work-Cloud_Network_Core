@@ -43,7 +43,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   list of known collectors); `other: <provider text>` is rebuilt from the
   category alone. AWS refusal and stored-credential messages must match a whole
   writer template (a role ARN, a credential mode and the fixed remediation
-  only), not just their prefix. An `errorMessage` is
+  only), not just their prefix; the role ARN follows the credential validators'
+  grammar and limits, so any role they accept still displays. A plain-text
+  log entry starts only at the writer's `[hh:mm:ss UTC] ` timestamp, so a
+  bracketed continuation such as `[RequestId: …]` stays redacted with its
+  entry. The API's `unauthorized` 401 detail displays as is. An `errorMessage` is
   shown as is only when it is on an allow-list of the messages today's code
   writes (`tests/fixtures/discovery_job_error_messages.json`, which a Python
   test pins against every writer in the API, and which also requires every

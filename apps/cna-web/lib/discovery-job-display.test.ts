@@ -60,7 +60,8 @@ import {
   displaySafeProgressLine,
   displaySafeProgressLog,
 } from "./discovery-job-display";
-import { MAX_LEN, summarizeErrorText } from "./summarize-error";
+import { parseAwsRoleArn } from "./aws-auth-mode";
+import { MAX_LEN, sanitizeBackendDetail, summarizeErrorText } from "./summarize-error";
 
 // Shared vectors (tests/fixtures/discovery_block_reasons.json): the block_reason
 // strings the backend stores, pinned against the Python constants.
@@ -213,6 +214,20 @@ describe("displaySafeProgressLog (CORE #319)", () => {
     expect(shown).toBe([`${T}[Prod] BGP data skipped: ${PROGRESS_SEE_LOGS}`, CURRENT_LINES[0]].join("\n"));
   });
 
+  // CORE #319 review (PRRT_kwDOUbVS1c7HPIPr): the reviewer's exact case, a
+  // bracketed continuation that is not the writer's timestamp.
+  it("keeps the reviewer's bracketed RequestId continuation inside its entry", () => {
+    const head = `${T}[Prod] BGP data skipped: failed`;
+    const redacted = `${T}[Prod] BGP data skipped: ${PROGRESS_SEE_LOGS}`;
+    const continuation = "[RequestId: SENTINEL-319]";
+    const plain = displaySafeProgressLog([head, continuation, CURRENT_LINES[0]].join("\n"));
+    expect(plain).not.toContain("SENTINEL-319");
+    expect(plain).toBe([redacted, CURRENT_LINES[0]].join("\n"));
+    const json = displaySafeProgressLog(JSON.stringify([`${head}\n${continuation}`, CURRENT_LINES[0]]));
+    expect(json).not.toContain("SENTINEL-319");
+    expect(JSON.parse(json ?? "[]")).toEqual([redacted, CURRENT_LINES[0]]);
+  });
+
   it("does not show the contents of a non-string JSON entry", () => {
     const shown = displaySafeProgressLog(JSON.stringify([CURRENT_LINES[0], [SENTINELS[1]], { m: SENTINELS[0] }]));
     expectNoSentinel(shown);
@@ -333,7 +348,64 @@ describe("displaySafeJobError (CORE #319)", () => {
   });
 });
 
+// CORE #319 review (PRRT_kwDOUbVS1c7HPIQK): a refusal naming any role ARN the
+// credential validators accept is shown; one naming a rejected ARN is not.
+type Encoded = string | null | { repeat: string; count: number } | { concat: Encoded[] };
+function expandVector(value: Encoded): string | null {
+  if (value === null || typeof value === "string") return value;
+  if ("repeat" in value) return value.repeat.repeat(value.count);
+  return value.concat.map((part) => expandVector(part) ?? "").join("");
+}
+const ROLE_VECTORS = (
+  JSON.parse(readFileSync(findFixture("aws_credential_vectors.json"), "utf-8")) as {
+    role_arns: Array<{ value: Encoded; ok: boolean }>;
+  }
+).role_arns.map(({ value, ok }) => [expandVector(value) ?? "", ok] as const);
+
+describe("AWS refusals name any valid role ARN (CORE #319)", () => {
+  it.each(ROLE_VECTORS)("%s → shown: %s", (arn, ok) => {
+    expect(parseAwsRoleArn(arn) !== null).toBe(ok);
+    for (const [category, { messages, remediation }] of Object.entries(AWS_REFUSALS)) {
+      for (const template of messages.filter((m) => m.includes("{role}"))) {
+        const message = `AWS discovery refused (${category}): ${template.split("{role}").join(arn)}`;
+        for (const text of [message, `${message} Fix: ${remediation}`]) {
+          expect(displaySafeJobError(text, "aws") === text).toBe(ok);
+        }
+      }
+    }
+  });
+
+  it("includes the reviewer's role ARN", () => {
+    const arn = "arn:aws:iam::123456789012:role/team!network/Scanner";
+    expect(ROLE_VECTORS).toContainEqual([arn, true]);
+    const message = `AWS discovery refused (assume_role_denied): AssumeRole failed for ${arn}: access denied.`;
+    expect(displaySafeJobError(message, "aws")).toBe(message);
+  });
+
+  it("rejects a long adversarial path quickly", () => {
+    const arn = `arn:aws:iam::123456789012:role/${"a/".repeat(300)}${"r".repeat(70)}`;
+    const message = `AWS discovery refused (assume_role_denied): AssumeRole failed for ${arn}: access denied.`;
+    const started = performance.now();
+    expect(displaySafeJobError(message, "aws")).not.toBe(message);
+    expect(performance.now() - started).toBeLessThan(250);
+  });
+});
+
 describe("the errorMessage allow-list mirrors the writers (CORE #319)", () => {
+  // CORE #319 review (PRRT_kwDOUbVS1c7HPIQ0): BearerTokenMiddleware's 401 body,
+  // stored by the web dispatch through sanitizeBackendDetail.
+  it("allows the bearer-token middleware's detail as the web stores it", () => {
+    const source = readFileSync(join(process.cwd(), "..", "cna-api", "auth.py"), "utf-8");
+    const detail = /JSONResponse\(\{"detail": "([^"]+)"\}, status_code=401\)/.exec(source)?.[1];
+    expect(detail).toBe("unauthorized");
+    // The body Starlette's JSONResponse sends, as startFailureMessage receives it.
+    const stored = sanitizeBackendDetail(JSON.stringify({ detail }), "Discovery failed to start (API error 401).", "azure");
+    expect(stored).toBe(detail);
+    for (const cloud of ["azure", "aws"] as const) {
+      expect(displaySafeJobError(stored, cloud)).toBe(stored);
+    }
+  });
+
   it("matches the shared fixture", () => {
     expect([...FIXED_JOB_ERRORS].sort()).toEqual([...JOB_MESSAGES.exact].sort());
     expect(FIXED_JOB_ERROR_PATTERNS.map((p) => p.source)).toEqual(JOB_MESSAGES.patterns);

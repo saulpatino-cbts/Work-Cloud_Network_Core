@@ -56,8 +56,13 @@ vi.mock("@/lib/engagement-authz", () => ({
 vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: vi.fn().mockResolvedValue(true) }));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
 
-import { AiEmptyCompletionError, AiProviderRefusalError, generateAiCompletion } from "./ai-engine";
-import { analyzeEngagement, generateDeliverableContent } from "./openai";
+import {
+  AiEmptyCompletionError,
+  AiMalformedCompletionError,
+  AiProviderRefusalError,
+  generateAiCompletion,
+} from "./ai-engine";
+import { analyzeEngagement, generateDeliverableContent, parseFindingsResponse } from "./openai";
 import { runAllAnalysis } from "../app/(dashboard)/engagements/[id]/analysis/actions";
 import { runAllComplianceChecks } from "../app/(dashboard)/engagements/[id]/documents/actions";
 
@@ -211,5 +216,112 @@ describe("blank completions reject like a refusal (PR #305 review)", () => {
         findings: [],
       } as unknown as Parameters<typeof generateDeliverableContent>[0]),
     ).rejects.toBeInstanceOf(AiEmptyCompletionError);
+  });
+});
+
+// PR #305 review: a non-empty but malformed answer such as `{}` passed the
+// blank check, and analyzeEngagement turned a missing `findings` into []. A run
+// where every focus returned that shape deleted the existing AI findings. The
+// findings schema is now validated, and a malformed answer rejects like a refusal.
+describe("malformed findings responses reject like a refusal (PR #305 review)", () => {
+  const VALID = {
+    title: "Open management port",
+    severity: "HIGH",
+    category: "Access Control",
+    description: "RDP is reachable from the internet.",
+    recommendation: "1. Restrict the NSG rule.",
+  };
+  const anthropicText = (text: string) => ({ stop_reason: "end_turn", content: [{ type: "text", text }] });
+
+  it.each([
+    ["an empty object", "{}"],
+    ["invalid JSON", "not json at all"],
+    ["a JSON array", "[]"],
+    ["JSON null", "null"],
+    ["a non-array findings field", '{"findings": {"title": "x"}}'],
+    ["a null findings field", '{"findings": null}'],
+    ["only unusable items", '{"findings": [{}, 1, "x", {"title": "t", "severity": "SEVERE"}]}'],
+  ])("rejects %s", (_name, raw) => {
+    const error = (() => {
+      try {
+        parseFindingsResponse(raw);
+      } catch (e) {
+        return e;
+      }
+      return null;
+    })();
+    expect(error).toBeInstanceOf(AiMalformedCompletionError);
+    expect(error).toBeInstanceOf(AiProviderRefusalError);
+    expect((error as Error).message).toBe("The AI response did not match the expected findings format.");
+  });
+
+  it("accepts an explicit empty findings array as a valid empty answer", () => {
+    expect(parseFindingsResponse('{"findings": []}')).toEqual([]);
+  });
+
+  it("drops a malformed item but keeps the usable ones (documented item rule)", () => {
+    const raw = JSON.stringify({
+      findings: [
+        VALID,
+        { ...VALID, title: "  " },
+        { ...VALID, severity: "SEVERE" },
+        { ...VALID, recommendation: 3 },
+        null,
+        { ...VALID, title: "Lower-case severity", severity: "medium", msLearnLinks: "not-an-array" },
+      ],
+    });
+    expect(parseFindingsResponse(raw)).toEqual([
+      VALID,
+      { ...VALID, title: "Lower-case severity", severity: "MEDIUM" },
+    ]);
+  });
+
+  it("never quotes the response in the error", () => {
+    const error = (() => {
+      try {
+        parseFindingsResponse('{"summary": "customer-text-marker"}');
+      } catch (e) {
+        return e as Error;
+      }
+      return null;
+    })();
+    expect(error?.message).not.toContain("customer-text-marker");
+  });
+
+  it("analyzeEngagement rejects {} rather than resolving to no findings", async () => {
+    mocks.anthropicCreate.mockResolvedValue(anthropicText("{}"));
+    await expect(
+      analyzeEngagement({ topologyJson: null, documents: [{ fileName: "a.txt", text: "x" }], existingFindings: [], focus: "general" }),
+    ).rejects.toBeInstanceOf(AiMalformedCompletionError);
+  });
+
+  it("runAllAnalysis keeps the existing AI findings when every focus returns {}", async () => {
+    mocks.anthropicCreate.mockResolvedValue(anthropicText("{}"));
+
+    const result = await runAllAnalysis(null, form());
+
+    expect(result.success).toBeUndefined();
+    expect(result.error).toMatch(/analysis types failed/);
+    expect(mocks.transaction).not.toHaveBeenCalled();
+    expect(mocks.findingDeleteMany).not.toHaveBeenCalled();
+  });
+
+  it("runAllAnalysis keeps the existing AI findings when every focus returns only unusable items", async () => {
+    mocks.anthropicCreate.mockResolvedValue(anthropicText('{"findings": [{}]}'));
+
+    const result = await runAllAnalysis(null, form());
+
+    expect(result.error).toMatch(/analysis types failed/);
+    expect(mocks.findingDeleteMany).not.toHaveBeenCalled();
+  });
+
+  it("runAllComplianceChecks reports a failure when every check returns {}", async () => {
+    mocks.anthropicCreate.mockResolvedValue(anthropicText("{}"));
+
+    const result = await runAllComplianceChecks(null, form());
+
+    expect(result.success).toBeUndefined();
+    expect(result.error).toBeTruthy();
+    expect(mocks.findingCreateMany).not.toHaveBeenCalled();
   });
 });

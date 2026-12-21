@@ -454,6 +454,20 @@ export class AiEmptyCompletionError extends AiProviderRefusalError {
   }
 }
 
+/**
+ * The completion was not the JSON shape the caller asked for (PR #305 review):
+ * invalid JSON, not an object, or no `findings` array. Handled exactly like a
+ * refusal, which it extends: `{}` would otherwise parse as "no findings" and
+ * let a replace-style run delete the existing AI findings. The message is
+ * fixed and never quotes the response.
+ */
+export class AiMalformedCompletionError extends AiProviderRefusalError {
+  constructor() {
+    super("The AI provider", "malformed response");
+    this.message = "The AI response did not match the expected findings format.";
+  }
+}
+
 /** Provider name used in completion errors; never configuration detail. */
 const COMPLETION_PROVIDER_LABEL: Record<AiEngineId, string> = {
   anthropic: "Anthropic",

@@ -1,6 +1,6 @@
 import type { FindingSeverity } from "@prisma/client";
 
-import { generateAiCompletion } from "@/lib/ai-engine";
+import { AiMalformedCompletionError, generateAiCompletion } from "@/lib/ai-engine";
 import { promptSafeFindingDescription } from "@/lib/discovery-block";
 import { blockReasonCategory } from "@/lib/summarize-error";
 import { createUntrustedFraming } from "@/lib/prompt-delimiters";
@@ -351,8 +351,70 @@ ${FINDING_SCHEMA}`;
     maxCompletionTokens: 8000,
   });
 
-  const parsed = JSON.parse(raw || "{}") as { findings?: RawFinding[] };
-  return parsed.findings ?? [];
+  return parseFindingsResponse(raw);
+}
+
+const FINDING_SEVERITIES: ReadonlySet<string> = new Set<FindingSeverity>([
+  "CRITICAL",
+  "HIGH",
+  "MEDIUM",
+  "LOW",
+  "INFORMATIONAL",
+]);
+
+function nonBlankString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+/**
+ * One finding item, or null when it cannot be stored: title, category,
+ * description and recommendation must be non-blank strings and severity one
+ * of FindingSeverity (case-insensitive). Optional fields of the wrong type are
+ * left out rather than failing the item.
+ */
+function parseFindingItem(item: unknown): RawFinding | null {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+  const f = item as Record<string, unknown>;
+  const severity = typeof f.severity === "string" ? f.severity.trim().toUpperCase() : "";
+  if (!FINDING_SEVERITIES.has(severity)) return null;
+  if (!nonBlankString(f.title) || !nonBlankString(f.category)) return null;
+  if (!nonBlankString(f.description) || !nonBlankString(f.recommendation)) return null;
+  const finding: RawFinding = {
+    title: f.title,
+    severity: severity as FindingSeverity,
+    category: f.category,
+    description: f.description,
+    recommendation: f.recommendation,
+  };
+  if (Array.isArray(f.msLearnLinks) && f.msLearnLinks.every((link) => typeof link === "string")) {
+    finding.msLearnLinks = f.msLearnLinks as string[];
+  }
+  if (typeof f.frameworkMapping === "string") finding.frameworkMapping = f.frameworkMapping;
+  return finding;
+}
+
+/**
+ * The findings in a json_object completion (PR #305 review). Throws
+ * AiMalformedCompletionError, handled like a refusal, when the response is
+ * not JSON, not an object, or has no `findings` array, so a malformed answer
+ * is a failed focus rather than "no findings". `{"findings": []}` is a valid
+ * empty answer. A malformed item is dropped, but if the model returned items
+ * and none of them is usable the response is rejected: dropping every item
+ * would otherwise turn it into an empty answer.
+ */
+export function parseFindingsResponse(raw: string): RawFinding[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new AiMalformedCompletionError();
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new AiMalformedCompletionError();
+  const items = (parsed as { findings?: unknown }).findings;
+  if (!Array.isArray(items)) throw new AiMalformedCompletionError();
+  const findings = items.map(parseFindingItem).filter((f): f is RawFinding => f !== null);
+  if (items.length > 0 && findings.length === 0) throw new AiMalformedCompletionError();
+  return findings;
 }
 
 // ── Deliverable generation ────────────────────────────────────────────────────

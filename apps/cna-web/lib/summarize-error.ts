@@ -16,7 +16,9 @@ export const CATEGORIZED_REASON_MAX_LEN = 1000;
 // cna/api_errors.py deliberately omits the SDK cause from this message.
 const AWS_SANITIZED_DOWNSTREAM_ERROR = "A downstream AWS service request failed. See the API logs for details.";
 const AWS_AUTHORIZATION_ERROR = /\b(?:AccessDenied(?:Exception)?|UnauthorizedOperation)\b|not authorized to perform|access denied/i;
-const AZURE_ACCESS_DENIED_ADVICE = `Access denied by Azure — grant the service principal ${AZURE_DISCOVERY_REQUIRED_ROLE} on this subscription, then re-run discovery.`;
+export const AZURE_ACCESS_DENIED_ADVICE = `Access denied by Azure — grant the service principal ${AZURE_DISCOVERY_REQUIRED_ROLE} on this subscription, then re-run discovery.`;
+export const AWS_ACCESS_DENIED_ADVICE =
+  "Access denied by AWS — check the discovery role’s trust policy and the caller’s permission to assume it. If role assumption succeeds, check the role’s read permissions for the denied operation.";
 // Legacy free-text Azure reasons only (stored before CORE #312). A categorised
 // reason is classified by its leading category alone, never by a substring.
 const AZURE_AUTHORIZATION_ERROR = /AuthorizationFailed|does not have authorization/i;
@@ -100,7 +102,7 @@ export function fixedErrorSummary(reason: string, cloud: ApplianceCloud): string
     return boundedFirstLine(firstLine, CATEGORIZED_REASON_MAX_LEN);
   }
   if (cloud === "aws" && AWS_AUTHORIZATION_ERROR.test(text)) {
-    return "Access denied by AWS — check the discovery role’s trust policy and the caller’s permission to assume it. If role assumption succeeds, check the role’s read permissions for the denied operation.";
+    return AWS_ACCESS_DENIED_ADVICE;
   }
   if (cloud === "azure" && AZURE_AUTHORIZATION_ERROR.test(text)) {
     return AZURE_ACCESS_DENIED_ADVICE;

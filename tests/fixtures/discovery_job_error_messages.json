@@ -16,7 +16,9 @@
     "job not found",
     "Discovery was interrupted — start it again.",
     "The discovery service is busy — try again shortly.",
-    "CNA_API_INTERNAL_URL is not configured."
+    "CNA_API_INTERNAL_URL is not configured.",
+    "Access denied by Azure — grant the service principal Reader on this subscription, then re-run discovery.",
+    "Access denied by AWS — check the discovery role’s trust policy and the caller’s permission to assume it. If role assumption succeeds, check the role’s read permissions for the denied operation."
   ],
   "patterns": [
     "^AWS discovery refused \\((?:assume_role_denied|own_account_refused|external_id_not_enforced|trust_probe_failed|list_accounts_denied)\\): ",

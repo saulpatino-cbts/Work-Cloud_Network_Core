@@ -40,6 +40,124 @@ def _allowed(message: str) -> bool:
     return message in _EXACT or any(pattern.search(message) for pattern in _PATTERNS)
 
 
+# The open tails of "AWS discovery refused (<category>): " and "Re-save this AWS
+# credential on Cloud Credentials: " are safe only while every AwsAssumeRoleError
+# and CredentialSourceError is built from fixed text. These are the only values
+# an f-string message or remediation may format (ast.unparse form): the role ARN
+# (the operator's own input), the probe text built from it, the mode name, and
+# module constants. Never an exception, str(e) or a botocore .response.
+_REFUSAL_SOURCES = (
+    _REPO_ROOT / "cna" / "modules" / "network" / "discovery" / "aws_discovery.py",
+    _REPO_ROOT / "cna" / "core" / "auth.py",
+)
+_REFUSAL_ERRORS = frozenset({"AwsAssumeRoleError", "CredentialSourceError"})
+_ALLOWED_FORMATTED_VALUES = frozenset(
+    {
+        "role",
+        "role_arn",
+        "self.opts.org_role_arn",
+        "accepted",
+        "source.value",
+        "' / '.join(AWS_PARTITIONS)",
+        "APPLIANCE_CLOUD_ENV",
+        "APPLIANCE_CLOUD_AWS",
+    }
+)
+# `accepted` is a loop variable over these functions' own f-strings; every
+# f-string in them is held to the same allowlist.
+_FUNCTIONS_FEEDING_LOCALS = frozenset({"refuse_unsafe_appliance_trust"})
+
+
+def _module_constant_names(tree: ast.Module) -> set[str]:
+    """Upper-case module names bound to string text built from no call or attribute."""
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets, value = node.targets, node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets, value = [node.target], node.value
+        else:
+            continue
+        textual = isinstance(value, ast.Constant | ast.JoinedStr | ast.BinOp) and not any(
+            isinstance(part, ast.Call | ast.Attribute | ast.Subscript) for part in ast.walk(value)
+        )
+        if textual:
+            names.update(t.id for t in targets if isinstance(t, ast.Name) and t.id.isupper())
+    return names
+
+
+def _fstring_violations(node: ast.JoinedStr) -> list[str]:
+    return [
+        ast.unparse(part.value)
+        for part in node.values
+        if isinstance(part, ast.FormattedValue)
+        and ast.unparse(part.value) not in _ALLOWED_FORMATTED_VALUES
+    ]
+
+
+def _refusal_arg_violations(arg: ast.expr, constants: set[str]) -> list[str]:
+    """Why ``arg`` is not fixed text; empty when it is."""
+    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+        return []
+    if isinstance(arg, ast.Name) and (arg.id in constants or arg.id in _ALLOWED_FORMATTED_VALUES):
+        return []
+    if isinstance(arg, ast.JoinedStr):
+        return _fstring_violations(arg)
+    return [ast.unparse(arg)]
+
+
+def _refusal_violations(source: str) -> list[str]:
+    tree = ast.parse(source)
+    constants = _module_constant_names(tree)
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in _REFUSAL_ERRORS
+        ):
+            for arg in [*node.args, *(kw.value for kw in node.keywords)]:
+                violations += [
+                    f"line {node.lineno}: {v}" for v in _refusal_arg_violations(arg, constants)
+                ]
+        if isinstance(node, ast.FunctionDef) and node.name in _FUNCTIONS_FEEDING_LOCALS:
+            for inner in ast.walk(node):
+                if isinstance(inner, ast.JoinedStr):
+                    violations += [f"line {inner.lineno}: {v}" for v in _fstring_violations(inner)]
+    return violations
+
+
+def _refusal_constructions(source: str) -> int:
+    return sum(
+        1
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in _REFUSAL_ERRORS
+    )
+
+
+@pytest.mark.parametrize("path", _REFUSAL_SOURCES, ids=lambda p: p.name)
+def test_refusal_errors_are_built_from_fixed_text(path):
+    source = path.read_text(encoding="utf-8")
+    assert _refusal_constructions(source) > 0
+    assert _refusal_violations(source) == []
+
+
+@pytest.mark.parametrize(
+    "construction",
+    [
+        'AwsAssumeRoleError(f"AssumeRole failed: {e}", category="x")',
+        'AwsAssumeRoleError("denied", category="x", remediation=str(e))',
+        'AwsAssumeRoleError(f"{role}: {e.response}", category="x")',
+        "CredentialSourceError(e)",
+        'CredentialSourceError("bad", remediation=f"{exc}")',
+    ],
+)
+def test_refusal_check_catches_provider_text(construction):
+    assert _refusal_violations(construction) != []
+
+
 def _module_str_constants(tree: ast.Module) -> dict[str, str]:
     constants: dict[str, str] = {}
     for node in tree.body:

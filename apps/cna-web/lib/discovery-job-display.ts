@@ -8,7 +8,12 @@
 // one of the fixed categories or remediations the backend writes now.
 import { AZURE_BLOCK_REMEDIATION, escapeRegExp } from "./discovery-block";
 import type { ApplianceCloud } from "./ai-engine-rules";
-import { DISCOVERY_REASON_CATEGORIES, fixedErrorSummary } from "./summarize-error";
+import {
+  AWS_ACCESS_DENIED_ADVICE,
+  AZURE_ACCESS_DENIED_ADVICE,
+  DISCOVERY_REASON_CATEGORIES,
+  fixedErrorSummary,
+} from "./summarize-error";
 
 // What replaces a redacted progress-line tail.
 export const PROGRESS_SEE_LOGS = "see the discovery logs";
@@ -135,6 +140,9 @@ export const FIXED_JOB_ERRORS: ReadonlySet<string> = new Set([
   "Discovery was interrupted — start it again.",
   "The discovery service is busy — try again shortly.",
   "CNA_API_INTERNAL_URL is not configured.",
+  // The fixed advice displaySafeJobError itself shows for legacy authorization text.
+  AZURE_ACCESS_DENIED_ADVICE,
+  AWS_ACCESS_DENIED_ADVICE,
 ]);
 
 // Messages built from fixed parts. The AWS refusal (_aws_refusal_message in

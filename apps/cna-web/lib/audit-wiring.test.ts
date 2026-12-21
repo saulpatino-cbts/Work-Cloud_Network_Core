@@ -166,8 +166,11 @@ describe("clearByoApiKeyAction", () => {
   it("records the provider whose key was removed, never the key", async () => {
     const form = new FormData();
     form.set("provider", "anthropic");
+    mocks.clearByoApiKey.mockResolvedValue({ ackWithdrawn: false });
 
-    await expect(clearByoApiKeyAction(null, form)).resolves.toEqual({ success: "Key removed." });
+    await expect(clearByoApiKeyAction(null, form)).resolves.toEqual({
+      success: expect.stringMatching(/^Key removed and the data-egress acknowledgement withdrawn\./),
+    });
 
     expect(mocks.clearByoApiKey).toHaveBeenCalledWith("anthropic");
     expect(auditRow()).toMatchObject({
@@ -175,6 +178,23 @@ describe("clearByoApiKeyAction", () => {
       actorId: "user-a",
       actorEmail: "admin@example.invalid",
       metadata: { provider: "anthropic" },
+    });
+  });
+
+  it("also records the acknowledgement withdrawal when the clear removed one (CORE #179, R-2)", async () => {
+    const form = new FormData();
+    form.set("provider", "anthropic");
+    mocks.clearByoApiKey.mockResolvedValue({ ackWithdrawn: true });
+
+    await clearByoApiKeyAction(null, form);
+
+    const rows = mocks.auditCreate.mock.calls.map((c) => (c[0] as { data: Record<string, unknown> }).data);
+    expect(rows.map((r) => r.action)).toEqual(["ai.byo-key.clear", "ai.byo-egress-ack.clear"]);
+    expect(rows[1]).toMatchObject({
+      actorId: "user-a",
+      targetType: "AppSetting",
+      targetId: "ai.byo.dataEgressAck",
+      metadata: { reason: "key-change", provider: "anthropic" },
     });
   });
 });

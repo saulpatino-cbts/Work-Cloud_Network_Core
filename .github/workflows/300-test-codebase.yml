@@ -398,6 +398,55 @@ jobs:
           fi
           echo "OK: ${{ matrix.key }} runs as $USER"
 
+      # CORE #251. Before merge, prove the web image starts and answers
+      # /api/health in both CNA_WEB_TLS_MODE settings: default (plain HTTP,
+      # unchanged) and self-signed (HTTPS on the same port, certificate generated
+      # at start). No database: 503 means the process is up. 200 repeats both
+      # checks on the published digest before signing.
+      - name: Smoke test — web /api/health over HTTP (default) and HTTPS (self-signed)
+        if: matrix.key == 'web'
+        env:
+          SMOKE_DEADLINE_SECONDS: "90"
+          SMOKE_POLL_SECONDS: "2"
+        run: |
+          CONTAINERS=(cna-web-smoke-off cna-web-smoke-tls cna-web-smoke-bad)
+          cleanup() { docker rm -f "${CONTAINERS[@]}" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          probe() {
+            local name="$1" mode="$2" url="$3" status=000 deadline
+            docker run -d --name "$name" -e CNA_WEB_TLS_MODE="$mode" \
+              -e DATABASE_URL="postgresql://smoke@127.0.0.1:5432/none?sslmode=disable" \
+              -e NEXTAUTH_SECRET="ci-smoke-secret-not-real" \
+              -p 127.0.0.1:3000:3000 cna-ci:web >/dev/null
+            # Poll until it answers, the container stops, or the deadline passes.
+            deadline=$((SECONDS + SMOKE_DEADLINE_SECONDS))
+            while [ "$SECONDS" -lt "$deadline" ]; do
+              status=$(curl -sk --max-time 5 -o /dev/null -w "%{http_code}" "$url" || true)
+              case "$status" in 200|503) break ;; esac
+              [ "$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null)" = "true" ] || break
+              sleep "$SMOKE_POLL_SECONDS"
+            done
+            docker logs "$name" || true
+            docker rm -f "$name" >/dev/null
+            if [ "$status" != "200" ] && [ "$status" != "503" ]; then
+              echo "::error::web smoke (CNA_WEB_TLS_MODE='${mode}') got status '${status}' from ${url}"
+              exit 1
+            fi
+            echo "OK: CNA_WEB_TLS_MODE='${mode}' ${url} -> ${status}"
+          }
+          probe cna-web-smoke-off "" http://127.0.0.1:3000/api/health
+          probe cna-web-smoke-tls self-signed https://127.0.0.1:3000/api/health
+          # An invalid mode must fail closed: the entrypoint exits 1 before
+          # anything listens (a hang would be killed by `timeout` as 124).
+          rc=0
+          timeout 60 docker run --name cna-web-smoke-bad -e CNA_WEB_TLS_MODE=on cna-ci:web || rc=$?
+          docker rm -f cna-web-smoke-bad >/dev/null 2>&1 || true
+          if [ "$rc" != "1" ]; then
+            echo "::error::CNA_WEB_TLS_MODE=on did not fail closed (exit ${rc})"
+            exit 1
+          fi
+          echo "OK: invalid CNA_WEB_TLS_MODE fails closed"
+
       # TODO.md T-716. tests/unit/test_export_pipeline.py::TestRealDrawioExport
       # skips wherever `drawio` is absent, which is every runner and every
       # developer machine — so the headless export chain (draw.io desktop +
@@ -458,6 +507,28 @@ jobs:
             exit 1
           fi
           echo "OK: none present"
+
+      # CORE #165. The credential re-encrypt job ships in the web image as
+      # type-stripped .ts plus an .mjs entry point that imports @prisma/client;
+      # nothing else exercises that path. `--help` proves every module resolves
+      # and loads (the imports are static); running with no keyring proves the
+      # job refuses (exit 2) before it opens any database connection.
+      - name: Smoke test — web image's credential re-encrypt job loads
+        if: matrix.key == 'web'
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint node cna-ci:web \
+            credential-tools/scripts/reencrypt-credentials.mjs --help
+          set +e
+          docker run --rm --entrypoint node -e CREDENTIAL_ENCRYPTION_KEY= cna-ci:web \
+            credential-tools/scripts/reencrypt-credentials.mjs
+          status=$?
+          set -e
+          if [ "$status" -ne 2 ]; then
+            echo "FAIL: expected exit 2 (refused: no keyring), got $status"
+            exit 1
+          fi
+          echo "OK: refused without a keyring"
 
   # ------------------------------------------------------------------
   # 5c. Prisma migrations against a real PostgreSQL (TODO.md T-716)

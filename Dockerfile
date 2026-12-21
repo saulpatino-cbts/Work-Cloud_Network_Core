@@ -81,7 +81,10 @@ LABEL org.opencontainers.image.title="CNA Platform" \
       org.opencontainers.image.description="Cloud Network Assessment CLI" \
       org.opencontainers.image.version="${CNA_VERSION}" \
       org.opencontainers.image.source="https://github.com/saulpatino-cbts/Work-Cloud_Network_Core" \
-      org.opencontainers.image.licenses="Proprietary"
+      org.opencontainers.image.licenses="Apache-2.0"
+# licenses (board CORE #184): the repository LICENSE, Apache-2.0. No font file ships in this image: the right to
+# redistribute the CBTS Aeonik typeface is unverified, so it was removed. tests/unit/test_image_licence_label.py
+# pins the label and fails if any font file returns to the tree.
 
 # draw.io desktop CLI + xvfb for headless diagram export (.drawio -> .svg).
 # The wrapper shadows /usr/bin/drawio on PATH and supplies xvfb-run,

@@ -2,14 +2,36 @@
 
 import { useRef, useState } from "react";
 import Link from "next/link";
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
+
+import { safeChatLink } from "@/lib/chat-links";
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Grounded copilot chat panel (Phase G). Non-streaming v1: each send POSTs the
 // full message list to /api/engagements/[id]/chat and renders the answer with
 // citation chips linking to the findings page.
 // ──────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Answers are model output over customer-controlled data (CORE #179, F-11):
+ * links outside the allowlist render as plain text, and images never load, so
+ * an injected answer cannot beacon data to another host.
+ */
+const CHAT_MARKDOWN_COMPONENTS: Components = {
+  a: ({ href, children }) => {
+    const link = safeChatLink(href);
+    if (!link) return <span>{children}</span>;
+    return link.external ? (
+      <a href={link.href} target="_blank" rel="noopener noreferrer nofollow">
+        {children}
+      </a>
+    ) : (
+      <a href={link.href}>{children}</a>
+    );
+  },
+  img: ({ alt }) => <span>{alt ? `[image: ${alt}]` : "[image]"}</span>,
+};
 
 type Citation = {
   rule_id: string;
@@ -124,7 +146,9 @@ export function ChatPanel({ engagementId }: { engagementId: string }) {
             >
               {turn.role === "assistant" ? (
                 <div className="prose prose-sm dark:prose-invert max-w-none [&_p]:my-1.5 [&_ul]:my-1.5 [&_li]:my-0.5">
-                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{turn.content}</ReactMarkdown>
+                  <ReactMarkdown remarkPlugins={[remarkGfm]} components={CHAT_MARKDOWN_COMPONENTS}>
+                    {turn.content}
+                  </ReactMarkdown>
                 </div>
               ) : (
                 turn.content

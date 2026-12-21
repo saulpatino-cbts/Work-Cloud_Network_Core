@@ -16,6 +16,26 @@
 // `apps/cna-web` logs headers without it.
 import { safeRequestHeaders } from "@/lib/log-redaction";
 
+// CORE #165: one warn-only keyring check at server start (see
+// lib/credential-keyring-check.ts for why it never throws). Node runtime only:
+// lib/crypto.ts needs node:crypto.
+export async function register() {
+  if (process.env.NEXT_RUNTIME === "nodejs") {
+    const { logCredentialKeyringCheck } = await import("./lib/credential-keyring-check");
+    logCredentialKeyringCheck();
+    // CORE #179 (PR #305 review): a provider-set change withdraws the BYO
+    // data-egress acknowledgement even if nothing reads it before a revert.
+    // Bounded by BYO_ACK_STARTUP_TIMEOUT_MS and never throws; audited when it
+    // withdraws. Logs the error class only.
+    try {
+      const { withdrawByoAckOnStartup } = await import("./lib/ai-byo-credentials");
+      await withdrawByoAckOnStartup();
+    } catch (error) {
+      console.warn("[byo-ack] startup provider check skipped:", (error as Error)?.constructor?.name ?? "Error");
+    }
+  }
+}
+
 export async function onRequestError(
   err: unknown,
   request: { path: string; method: string; headers?: Record<string, string | string[]> },

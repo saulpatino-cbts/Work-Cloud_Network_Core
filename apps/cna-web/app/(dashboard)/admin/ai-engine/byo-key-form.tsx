@@ -80,6 +80,12 @@ export function ByoKeyForm({
         </form>
       )}
       <Feedback state={clearState} />
+      {configured && (
+        <p className="text-xs text-navy-500 dark:text-navy-300">
+          Replacing or clearing a key here does not revoke it. Revoke the old key in the {label}{" "}
+          console as well, so a copy left in a backup or log cannot be used.
+        </p>
+      )}
     </div>
   );
 }

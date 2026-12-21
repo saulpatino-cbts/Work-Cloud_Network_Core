@@ -7,11 +7,10 @@ import type { ApplianceCloud } from "./ai-engine-rules";
 
 // Free text (legacy reasons, backend detail) is cut to one short line.
 export const MAX_LEN = 220;
-// A categorised reason is the backend's own fixed remediation, not provider
-// text, so it gets a bound that fits the longest the backend writes (Azure
-// auth_failed with every Phase 1 collector listed is 803 characters; see
-// tests/fixtures/discovery_block_reasons.json) and still caps a tampered or
-// corrupted stored value.
+// A categorised reason is shown only when it is exactly the backend's own fixed
+// text (isCanonicalBlockReason); this bound fits the longest the backend writes
+// (Azure auth_failed with every Phase 1 collector listed is 803 characters; see
+// tests/fixtures/discovery_block_reasons.json).
 export const CATEGORIZED_REASON_MAX_LEN = 1000;
 // cna/api_errors.py deliberately omits the SDK cause from this message.
 const AWS_SANITIZED_DOWNSTREAM_ERROR = "A downstream AWS service request failed. See the API logs for details.";
@@ -44,6 +43,80 @@ export function blockReasonCategory(reason: unknown): DiscoveryReasonCategory | 
   if (typeof reason !== "string") return null;
   const match = DISCOVERY_REASON_CATEGORY.exec(reason);
   return match ? (match[1] as DiscoveryReasonCategory) : null;
+}
+
+// AZURE_BLOCK_REMEDIATION in cna/modules/network/discovery/azure_discovery.py:
+// the fixed remediation an Azure block_reason and the progress log carry after
+// the category (pinned by tests/fixtures/discovery_block_reasons.json).
+export const AZURE_BLOCK_REMEDIATION: Readonly<Record<string, string>> = {
+  auth_failed:
+    "Azure rejected the discovery credential. For a service principal, check its client secret or certificate is current and belongs to this tenant. For DefaultAzureCredential (managed identity, workload identity or environment credentials), check the identity is enabled for this appliance and can sign in to this tenant. Then re-run discovery.",
+  access_denied: "Grant the service principal the Reader role on this subscription, then re-run discovery.",
+  throttled: "Azure Resource Manager throttled discovery. Re-run discovery later.",
+  other: "An unexpected Azure API error occurred. See the API logs for details, then re-run discovery.",
+};
+// AWS_REGION_BLOCK_REMEDIATION in cna/modules/network/discovery/aws_discovery.py
+// (pinned by the same fixture).
+export const AWS_BLOCK_REMEDIATION: Readonly<Record<string, string>> = {
+  access_denied:
+    "The discovery role may not read this region's network resources. Grant it read access to EC2, Direct Connect, Network Firewall and WAF, then re-run discovery. Otherwise an SCP or region restriction denies it; remove the region from the discovery regions if so.",
+  opt_in_required:
+    "The region is not enabled for this account. Enable it, or remove it from the discovery regions, then re-run discovery.",
+  throttled: "AWS throttled discovery in this region. Re-run discovery later.",
+  other: "An unexpected AWS API error blocked this region. See the API logs for details, then re-run discovery.",
+};
+// The Phase 1 collectors an Azure block_reason may list after "Affected
+// collectors:" (the _run(...) calls in azure_discovery.py; pinned by
+// azure_all_collectors_failed in the fixture).
+export const AZURE_PHASE1_COLLECTORS = [
+  "public_ips",
+  "nsgs",
+  "route_tables",
+  "nat_gateways",
+  "vnets",
+  "virtual_wans",
+  "route_servers",
+  "firewalls",
+  "application_gateways",
+  "load_balancers",
+  "virtual_network_gateways",
+  "private_endpoints",
+  "bastion_hosts",
+  "private_dns_zones",
+  "express_route_circuits",
+] as const;
+
+function escapeForRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function canonicalReasons(remediation: Readonly<Record<string, string>>): string {
+  return Object.entries(remediation)
+    .map(([category, text]) => escapeForRegExp(`${category}: ${text}`))
+    .join("|");
+}
+
+// "<collector>: <category>" for a known Phase 1 collector and category.
+const COLLECTOR_CATEGORY_PAIR = `(?:${AZURE_PHASE1_COLLECTORS.join("|")}): (?:${DISCOVERY_REASON_CATEGORIES.join("|")})`;
+// Exactly the block_reason values the backend writes (format_block_reason with
+// the remediation maps above; Azure optionally lists the failed collectors).
+// Nothing else — in particular no "<category>: <provider text>" — matches.
+const CANONICAL_BLOCK_REASON = new RegExp(
+  `^(?:(?:${canonicalReasons(AWS_BLOCK_REMEDIATION)})|(?:${canonicalReasons(AZURE_BLOCK_REMEDIATION)})` +
+    `(?: Affected collectors: ${COLLECTOR_CATEGORY_PAIR}(?:; ${COLLECTOR_CATEGORY_PAIR})*\\.)?)$`,
+);
+
+// True for a block_reason exactly as today's backend writes it (CORE #319).
+export function isCanonicalBlockReason(reason: string): boolean {
+  return reason.length <= CATEGORIZED_REASON_MAX_LEN && CANONICAL_BLOCK_REASON.test(reason);
+}
+
+// The fixed "<category>: <remediation>" for `category`, rebuilt from the
+// constants alone: the cloud's own remediation, else the other cloud's (every
+// category has one in at least one map). Nothing is copied from stored text.
+export function rebuiltBlockReason(category: DiscoveryReasonCategory, cloud: ApplianceCloud): string {
+  const [own, other] = cloud === "aws" ? [AWS_BLOCK_REMEDIATION, AZURE_BLOCK_REMEDIATION] : [AZURE_BLOCK_REMEDIATION, AWS_BLOCK_REMEDIATION];
+  return `${category}: ${own[category] ?? other[category]}`;
 }
 
 function boundedFirstLine(text: string, maxLen: number = MAX_LEN): string {
@@ -94,12 +167,15 @@ export function fixedErrorSummary(reason: string, cloud: ApplianceCloud): string
     return `${AWS_SANITIZED_DOWNSTREAM_ERROR} Check AWS service health and region settings before retrying.`;
   }
   // A categorised reason: only its leading category decides the advice. Azure
-  // access_denied gets the canonical Reader advice; every other category (and
-  // every AWS one — the role was already assumed) shows its stored remediation.
+  // access_denied gets the canonical Reader advice. Any other reason is shown
+  // only when it is exactly what the backend writes (the AWS role was already
+  // assumed, so its access_denied keeps the region remediation); anything else
+  // after the category — provider text in a tampered or legacy row — is never
+  // echoed: the fixed reason is rebuilt from the category (CORE #319).
   const category = blockReasonCategory(firstLine);
   if (category) {
     if (cloud === "azure" && category === "access_denied") return AZURE_ACCESS_DENIED_ADVICE;
-    return boundedFirstLine(firstLine, CATEGORIZED_REASON_MAX_LEN);
+    return isCanonicalBlockReason(firstLine) ? firstLine : rebuiltBlockReason(category, cloud);
   }
   if (cloud === "aws" && AWS_AUTHORIZATION_ERROR.test(text)) {
     return AWS_ACCESS_DENIED_ADVICE;

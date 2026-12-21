@@ -35,7 +35,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `GET /api/discovery-jobs/[jobId]` show a pre-CORE #312 progress-log line
   (`… skipped: <error>`, `WARNING — <collector>: HTTP <status> — <error>`,
   `Metrics: <error>`, `NOT accessible — <error>`, `BLOCKED — <reason>`) with its
-  provider text replaced by "see the discovery logs". An `errorMessage` is
+  provider text replaced by "see the discovery logs"; an entry's continuation
+  lines are redacted with it, so a multi-line error cannot leak a `RequestId:`
+  on the next line. A `BLOCKED — ` reason, and a category reason on the
+  inventory, is shown as is only when it is a complete canonical reason (the
+  category, its fixed remediation and, for Azure, an `Affected collectors:`
+  list of known collectors); `other: <provider text>` is rebuilt from the
+  category alone. AWS refusal and stored-credential messages must match a whole
+  writer template (a role ARN, a credential mode and the fixed remediation
+  only), not just their prefix. An `errorMessage` is
   shown as is only when it is on an allow-list of the messages today's code
   writes (`tests/fixtures/discovery_job_error_messages.json`, which a Python
   test pins against every writer in the API, and which also requires every

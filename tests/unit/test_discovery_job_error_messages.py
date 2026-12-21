@@ -36,8 +36,45 @@ _DYNAMIC_WRITER_ARGS = frozenset({"sanitized.client_message", "error_message"})
 _START_DETAIL_CONSTANTS = ("_DISCOVERY_BUSY_ERROR", "_RESTARTING_JOB_ERROR")
 
 
+# The AWS refusals, as whole templates (apps/cna-web/lib/aws-refusal-messages.ts).
+_ROLE_FIELD = "{role}"
+_MODE_FIELD = "{mode}"
+_AWS_REFUSALS: dict[str, dict] = _MESSAGES["aws_refusals"]
+_CREDENTIAL_REFUSALS: list[str] = _MESSAGES["aws_credential_refusals"]
+_CREDENTIAL_MODE_REFUSED: str = _MESSAGES["aws_credential_mode_refused"]
+_CREDENTIAL_MODES: list[str] = _MESSAGES["aws_credential_modes"]
+_ROLE_ARN = _MESSAGES["aws_role_arn_pattern"]
+_STORED_CREDENTIAL_PREFIX = "Re-save this AWS credential on Cloud Credentials:"
+
+
+def _template_pattern(template: str) -> str:
+    return _ROLE_ARN.join(re.escape(part) for part in template.split(_ROLE_FIELD))
+
+
+_AWS_REFUSAL_RE = re.compile(
+    "|".join(
+        re.escape(f"AWS discovery refused ({category}): ")
+        + "(?:"
+        + "|".join(_template_pattern(m) for m in refusal["messages"])
+        + ")"
+        + f"(?:{re.escape(' Fix: ' + refusal['remediation'])})?"
+        for category, refusal in _AWS_REFUSALS.items()
+    )
+)
+_CREDENTIAL_REFUSED_MESSAGES = frozenset(
+    f"{_STORED_CREDENTIAL_PREFIX} {body.replace(_MODE_FIELD, mode)}"
+    for body in [*_CREDENTIAL_REFUSALS, _CREDENTIAL_MODE_REFUSED]
+    for mode in _CREDENTIAL_MODES
+)
+
+
 def _allowed(message: str) -> bool:
-    return message in _EXACT or any(pattern.search(message) for pattern in _PATTERNS)
+    return (
+        message in _EXACT
+        or any(pattern.search(message) for pattern in _PATTERNS)
+        or _AWS_REFUSAL_RE.fullmatch(message) is not None
+        or message in _CREDENTIAL_REFUSED_MESSAGES
+    )
 
 
 # The open tails of "AWS discovery refused (<category>): " and "Re-save this AWS
@@ -158,6 +195,138 @@ def test_refusal_check_catches_provider_text(construction):
     assert _refusal_violations(construction) != []
 
 
+# How each allowed formatted value renders in a template: the role ARN becomes
+# {role}, the mode {mode}; module constants take their value.
+def _template_values() -> dict[str, str]:
+    from cna.core import auth
+
+    return {
+        "role": _ROLE_FIELD,
+        "role_arn": _ROLE_FIELD,
+        "self.opts.org_role_arn": _ROLE_FIELD,
+        "source.value": _MODE_FIELD,
+        "' / '.join(AWS_PARTITIONS)": " / ".join(auth.AWS_PARTITIONS),
+        "APPLIANCE_CLOUD_ENV": auth.APPLIANCE_CLOUD_ENV,
+        "APPLIANCE_CLOUD_AWS": auth.APPLIANCE_CLOUD_AWS,
+    }
+
+
+def _render(node: ast.expr, constants: dict[str, str], locals_: dict[str, list[str]]) -> list[str]:
+    """Every text ``node`` can produce, its formatted values as template fields."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return [node.value]
+    if isinstance(node, ast.Name) and node.id in constants:
+        return [constants[node.id]]
+    if isinstance(node, ast.Name) and node.id in locals_:
+        return locals_[node.id]
+    assert isinstance(node, ast.JoinedStr), ast.unparse(node)
+    texts = [""]
+    for part in node.values:
+        if isinstance(part, ast.FormattedValue):
+            options = (
+                _render(part.value, constants, locals_)
+                if (isinstance(part.value, ast.Name) and part.value.id in locals_)
+                else [_template_values()[ast.unparse(part.value)]]
+            )
+        else:
+            options = _render(part, constants, locals_)
+        texts = [text + option for text in texts for option in options]
+    return texts
+
+
+def _probe_texts(tree: ast.Module, constants: dict[str, str]) -> dict[str, list[str]]:
+    """``accepted``: the second element of each probe in refuse_unsafe_appliance_trust."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name in _FUNCTIONS_FEEDING_LOCALS:
+            for inner in ast.walk(node):
+                if (
+                    isinstance(inner, ast.AnnAssign)
+                    and isinstance(inner.target, ast.Name)
+                    and inner.target.id == "probes"
+                    and isinstance(inner.value, ast.Tuple)
+                ):
+                    return {
+                        "accepted": [
+                            text
+                            for probe in inner.value.elts
+                            for text in _render(probe.elts[1], constants, {})
+                        ]
+                    }
+    raise AssertionError("refuse_unsafe_appliance_trust probes not found")
+
+
+def _keyword(call: ast.Call, name: str) -> ast.expr:
+    return next(kw.value for kw in call.keywords if kw.arg == name)
+
+
+def test_every_aws_refusal_construction_is_a_pinned_template():
+    path = _REFUSAL_SOURCES[0]
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    constants = _module_str_constants(tree)
+    locals_ = _probe_texts(tree, constants)
+    built: dict[str, dict] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "AwsAssumeRoleError":
+            category = _render(_keyword(node, "category"), constants, {})[0]
+            entry = built.setdefault(category, {"messages": [], "remediation": None})
+            entry["messages"] += _render(node.args[0], constants, locals_)
+            (remediation,) = _render(_keyword(node, "remediation"), constants, {})
+            assert entry["remediation"] in (None, remediation), category
+            entry["remediation"] = remediation
+    assert built == _AWS_REFUSALS
+
+
+def test_every_credential_refusal_construction_is_a_pinned_template():
+    tree = ast.parse(_REFUSAL_SOURCES[1].read_text(encoding="utf-8"))
+    constants = _module_str_constants(tree)
+    built = [
+        f"{message} {remediation}"
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "CredentialSourceError"
+        for message in _render(node.args[0], constants, {})
+        for remediation in _render(_keyword(node, "remediation"), constants, {})
+    ]
+    assert sorted(built) == sorted(_CREDENTIAL_REFUSALS)
+
+
+def test_credential_mode_refusal_is_the_pinned_template(main_tree):
+    rendered = [
+        text
+        for node in ast.walk(main_tree)
+        if isinstance(node, ast.JoinedStr)
+        and any(
+            isinstance(p, ast.Constant) and "is not accepted by the API" in str(p.value)
+            for p in node.values
+        )
+        for text in _render(node, {}, {})
+    ]
+    assert rendered == [_CREDENTIAL_MODE_REFUSED]
+
+
+def test_credential_modes_are_the_enum_values():
+    from cna.core.auth import AwsCredentialSource
+
+    assert _CREDENTIAL_MODES == [mode.value for mode in AwsCredentialSource]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        f"{_STORED_CREDENTIAL_PREFIX} RequestId: 5e1f-SENTINEL-319",
+        f"{_STORED_CREDENTIAL_PREFIX} AWS credential mode LEAK is not accepted by the API.",
+        "AWS discovery refused (assume_role_denied): RequestId: 5e1f-SENTINEL-319",
+        "AWS discovery refused (assume_role_denied): AssumeRole failed for "
+        "arn:aws:iam::123456789012:role/R: access denied. Fix: RequestId: SENTINEL",
+        "AWS discovery refused (list_accounts_denied): arn:aws:iam::123456789012:role/R "
+        "may not call organizations:ListAccounts. RequestId: SENTINEL",
+        "AWS discovery refused (own_account_refused): arn:aws:iam::12345:role/R is in this "
+        "appliance's own AWS account; refusing to assume it.",
+    ],
+)
+def test_refusal_shaped_provider_text_is_not_allowed(message):
+    assert not _allowed(message)
+
+
 def _module_str_constants(tree: ast.Module) -> dict[str, str]:
     constants: dict[str, str] = {}
     for node in tree.body:
@@ -267,15 +436,49 @@ class TestAwsRefusalMessages:
             aws_discovery.TRUST_PROBE_FAILED,
             aws_discovery.LIST_ACCOUNTS_DENIED,
         }
-        exc = aws_discovery.AwsAssumeRoleError(
-            "arn:aws:iam::123456789012:role/CNADiscovery is refused.",
-            category=category,
-            remediation="Fix the role.",
-        )
-        message = api_main._aws_refusal_message(exc)
-        assert message is not None
-        assert _allowed(message)
+        refusal = _AWS_REFUSALS[category]
+        for template in refusal["messages"]:
+            text = template.replace(_ROLE_FIELD, "arn:aws:iam::123456789012:role/CNADiscovery")
+            for remediation in (refusal["remediation"], ""):
+                exc = aws_discovery.AwsAssumeRoleError(
+                    text, category=category, remediation=remediation
+                )
+                message = api_main._aws_refusal_message(exc)
+                assert message is not None
+                assert _allowed(message)
+            tampered = aws_discovery.AwsAssumeRoleError(
+                text, category=category, remediation="RequestId: SENTINEL"
+            )
+            assert not _allowed(api_main._aws_refusal_message(tampered))
 
-    def test_start_detail_prefix_is_allowed(self, api_main):
-        prefix = api_main.STORED_AWS_CREDENTIAL_REFUSED_PREFIX
-        assert _allowed(f"{prefix} AWS credential mode AMBIENT is not accepted by the API.")
+    def test_start_detail_prefix_is_the_pinned_prefix(self, api_main):
+        assert api_main.STORED_AWS_CREDENTIAL_REFUSED_PREFIX == _STORED_CREDENTIAL_PREFIX
+
+    @pytest.mark.parametrize(
+        ("mode", "role_arn", "key_id", "secret", "external_id"),
+        [
+            ("AMBIENT", "arn:aws:iam::123456789012:role/R", None, None, None),
+            ("ACCESS_KEY", "not-an-arn", "AKIA", "s", None),
+            ("ACCESS_KEY", "arn:aws:iam::123456789012:role/R", "AKIA", None, None),
+            ("APPLIANCE_IDENTITY", "arn:aws:iam::123456789012:role/R", "AKIA", "s", None),
+            ("APPLIANCE_IDENTITY", "arn:aws:iam::123456789012:role/R", None, None, None),
+            ("ACCESS_KEY", "arn:aws:iam::123456789012:role/R", "AKIA", "s", "x"),
+        ],
+    )
+    def test_start_refusal_details_are_allowed(
+        self, api_main, mode, role_arn, key_id, secret, external_id
+    ):
+        from fastapi import HTTPException
+
+        from cna.core.auth import AwsCredentialSource
+
+        with pytest.raises(HTTPException) as caught:
+            api_main._refuse_aws_credential_source(
+                AwsCredentialSource(mode),
+                role_arn=role_arn,
+                access_key_id=key_id,
+                secret_access_key=secret,
+                external_id=external_id,
+                detail_prefix=api_main.STORED_AWS_CREDENTIAL_REFUSED_PREFIX,
+            )
+        assert caught.value.detail in _CREDENTIAL_REFUSED_MESSAGES

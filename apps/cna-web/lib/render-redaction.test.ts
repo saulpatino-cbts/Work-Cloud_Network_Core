@@ -11,7 +11,13 @@ import {
   blockedFindingPromptDescription,
   displaySafeFindingDescription,
 } from "./discovery-block";
-import { BLOCK_REASON_SEE_LOGS, DISCOVERY_REASON_CATEGORIES, summarizeBlockReason, summarizeErrorText } from "./summarize-error";
+import {
+  BLOCK_REASON_SEE_LOGS,
+  DISCOVERY_REASON_CATEGORIES,
+  rebuiltBlockReason,
+  summarizeBlockReason,
+  summarizeErrorText,
+} from "./summarize-error";
 
 // CORE #319: rows a discovery run wrote before CORE #312 can hold raw provider
 // error text. Every page renders blocked findings through
@@ -94,8 +100,10 @@ describe("summarizeBlockReason (CORE #319)", () => {
   it.each(DISCOVERY_REASON_CATEGORIES.filter((c) => c !== "access_denied"))(
     "shows a categorised %s reason's fixed remediation",
     (category) => {
-      const reason = `${category}: Re-run discovery later.`;
+      const reason = rebuiltBlockReason(category, "azure");
       expect(summarizeBlockReason(reason, "azure")).toBe(reason);
+      // A remediation the backend never writes is rebuilt, not echoed.
+      expect(summarizeBlockReason(`${category}: Re-run discovery later.`, "azure")).toBe(reason);
     },
   );
 

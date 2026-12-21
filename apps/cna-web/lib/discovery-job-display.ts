@@ -6,13 +6,15 @@
 // connections page props and GET /api/discovery-jobs/[jobId] pass every job
 // through displaySafeDiscoveryJob: a line keeps its tail only when the tail is
 // one of the fixed categories or remediations the backend writes now.
-import { AZURE_BLOCK_REMEDIATION, escapeRegExp } from "./discovery-block";
 import type { ApplianceCloud } from "./ai-engine-rules";
+import { isAwsCredentialRefusedMessage, isAwsRefusalMessage } from "./aws-refusal-messages";
 import {
   AWS_ACCESS_DENIED_ADVICE,
   AZURE_ACCESS_DENIED_ADVICE,
+  AZURE_BLOCK_REMEDIATION,
   DISCOVERY_REASON_CATEGORIES,
   fixedErrorSummary,
+  isCanonicalBlockReason,
 } from "./summarize-error";
 
 // What replaces a redacted progress-line tail.
@@ -29,13 +31,6 @@ const CATEGORY_ONLY = new RegExp(`^(?:${CATEGORY})$`);
 // "<collector>: <category>" (an Azure collector failure since CORE #312).
 const COLLECTOR_CATEGORY = new RegExp(`^[a-z_]+: (?:${CATEGORY})$`);
 const COLLECTOR_NAME = /^([a-z_]+): /;
-// A stored Azure block_reason: "<category>: <remediation>", optionally followed
-// by the collectors that failed, each with its category.
-const AZURE_BLOCK_REASON = new RegExp(
-  `^(?:${Object.entries(AZURE_BLOCK_REMEDIATION)
-    .map(([category, remediation]) => escapeRegExp(`${category}: ${remediation}`))
-    .join("|")})(?: Affected collectors: [a-z_]+: (?:${CATEGORY})(?:; [a-z_]+: (?:${CATEGORY}))*\\.)?$`,
-);
 
 interface ProgressRule {
   // Where the line's free tail starts; the first rule to match earliest wins.
@@ -63,7 +58,7 @@ const PROGRESS_RULES: readonly ProgressRule[] = [
   // "  <sub>: BLOCKED — <block_reason>".
   {
     marker: /: BLOCKED — /,
-    isFixed: (tail) => tail === UNKNOWN_BLOCK_REASON || AZURE_BLOCK_REASON.test(tail),
+    isFixed: (tail) => tail === UNKNOWN_BLOCK_REASON || isCanonicalBlockReason(tail),
     redacted: () => PROGRESS_SEE_LOGS,
   },
   // "Pre-check: subscription <id> NOT accessible — <e>. Verify SP has …" (before CORE #312).
@@ -96,8 +91,29 @@ export function displaySafeProgressLine(line: string): string {
   return best.rule.isFixed(tail, best.match) ? line : line.slice(0, cut) + best.rule.redacted(tail);
 }
 
-function redactLines(text: string): string {
-  return text.split("\n").map(displaySafeProgressLine).join("\n");
+// Where a plain-text log entry starts: a "[hh:mm:ss UTC] " timestamp or "[<sub>] ".
+const ENTRY_START = /^\[/;
+
+// One progress entry, which may span lines (a multi-line exception message).
+// Its first line goes through displaySafeProgressLine. Its continuation lines
+// are part of the message's tail, so they are never shown: dropped when the
+// first line was redacted, else replaced by a single PROGRESS_SEE_LOGS line.
+export function displaySafeProgressEntry(entry: string): string {
+  const [head, ...continuation] = entry.split("\n");
+  const shown = displaySafeProgressLine(head);
+  if (continuation.length === 0 || shown !== head) return shown;
+  return `${shown}\n${PROGRESS_SEE_LOGS}`;
+}
+
+// A plain-text log: each entry grouped with its continuation lines (lines that
+// do not start a new entry) before it is redacted as a whole.
+function redactPlainText(text: string): string {
+  const entries: string[][] = [];
+  for (const line of text.split("\n")) {
+    if (entries.length === 0 || ENTRY_START.test(line)) entries.push([line]);
+    else entries[entries.length - 1].push(line);
+  }
+  return entries.map((lines) => displaySafeProgressEntry(lines.join("\n"))).join("\n");
 }
 
 // A stored progressLog (a JSON array of lines, or legacy plain text) for display.
@@ -109,11 +125,11 @@ export function displaySafeProgressLog(progressLog: string | null): string | nul
   try {
     parsed = JSON.parse(progressLog);
   } catch {
-    return redactLines(progressLog);
+    return redactPlainText(progressLog);
   }
-  if (!Array.isArray(parsed)) return redactLines(progressLog);
+  if (!Array.isArray(parsed)) return redactPlainText(progressLog);
   const lines = parsed.map((entry) => (typeof entry === "string" ? entry : String(entry)));
-  const shown = lines.map(displaySafeProgressLine);
+  const shown = lines.map(displaySafeProgressEntry);
   const unchanged = parsed.every((entry, i) => typeof entry === "string" && shown[i] === entry);
   return unchanged ? progressLog : JSON.stringify(shown);
 }
@@ -145,18 +161,15 @@ export const FIXED_JOB_ERRORS: ReadonlySet<string> = new Set([
   AWS_ACCESS_DENIED_ADVICE,
 ]);
 
-// Messages built from fixed parts. The AWS refusal (_aws_refusal_message in
-// apps/cna-api/main.py) is a category, a fixed message naming the operator's
-// own role ARN and a remediation since CORE #193, never AWS's error text; the
-// credential refusal names the mode and missing input, never a value.
+// Messages built from fixed parts with a number or status name filled in. The
+// AWS refusals (a role ARN or mode name in fixed text) are matched as whole
+// templates by aws-refusal-messages.ts.
 export const FIXED_JOB_ERROR_PATTERNS: readonly RegExp[] = [
-  /^AWS discovery refused \((?:assume_role_denied|own_account_refused|external_id_not_enforced|trust_probe_failed|list_accounts_denied)\): /,
-  /^Re-save this AWS credential on Cloud Credentials: /,
   /^Discovery failed to start \(API error \d{3}\)\.$/,
   /^job is [A-Z_]+, not QUEUED — it cannot be started again$/,
 ];
 
-// A categorised first line that fixedErrorSummary echoes rather than replaces.
+// A categorised first line: a block_reason, which no errorMessage writer stores.
 const ECHOED_CATEGORY = new RegExp(`^(?:${CATEGORY}): `);
 
 // A stored errorMessage for display (CORE #319), by allow-list: a message
@@ -165,11 +178,16 @@ const ECHOED_CATEGORY = new RegExp(`^(?:${CATEGORY}): `);
 // fixed advice (legacy authorization errors) or JOB_ERROR_SEE_LOGS.
 export function displaySafeJobError(errorMessage: string | null, cloud: ApplianceCloud): string | null {
   if (typeof errorMessage !== "string") return errorMessage;
-  if (FIXED_JOB_ERRORS.has(errorMessage) || FIXED_JOB_ERROR_PATTERNS.some((p) => p.test(errorMessage))) {
+  if (
+    FIXED_JOB_ERRORS.has(errorMessage) ||
+    FIXED_JOB_ERROR_PATTERNS.some((p) => p.test(errorMessage)) ||
+    isAwsRefusalMessage(errorMessage) ||
+    isAwsCredentialRefusedMessage(errorMessage)
+  ) {
     return errorMessage;
   }
-  // Only replacement advice is kept: a categorised first line is echoed by
-  // fixedErrorSummary, and its tail is not trusted here.
+  // Only replacement advice is kept. No writer stores a categorised
+  // errorMessage, so one (even rebuilt by fixedErrorSummary) is not shown.
   const fixed = fixedErrorSummary(errorMessage, cloud);
   return fixed === null || ECHOED_CATEGORY.test(fixed) ? JOB_ERROR_SEE_LOGS : fixed;
 }

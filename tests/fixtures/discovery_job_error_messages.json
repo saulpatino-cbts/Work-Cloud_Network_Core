@@ -1,5 +1,5 @@
 {
-  "_comment": "CORE #319: every DiscoveryJob.errorMessage today's code writes. The web shows a stored errorMessage as-is only when it is in 'exact' or matches a 'patterns' entry (FIXED_JOB_ERRORS / FIXED_JOB_ERROR_PATTERNS in apps/cna-web/lib/discovery-job-display.ts); anything else is shown as fixed text. tests/unit/test_discovery_job_error_messages.py pins the API writers, discovery-job-display.test.ts the web writers.",
+  "_comment": "CORE #319: every DiscoveryJob.errorMessage today's code writes. The web shows a stored errorMessage as-is only when it is in 'exact', matches a 'patterns' entry (FIXED_JOB_ERRORS / FIXED_JOB_ERROR_PATTERNS in apps/cna-web/lib/discovery-job-display.ts), or is a whole AWS refusal template below (apps/cna-web/lib/aws-refusal-messages.ts): 'aws_refusals' are 'AWS discovery refused (<category>): <message>[ Fix: <remediation>]' with {role} matching 'aws_role_arn_pattern'; 'aws_credential_refusals' and 'aws_credential_mode_refused' follow 'Re-save this AWS credential on Cloud Credentials: ' with {mode} one of 'aws_credential_modes'. Anything else is shown as fixed text. tests/unit/test_discovery_job_error_messages.py pins the API writers and every AwsAssumeRoleError / CredentialSourceError construction, discovery-job-display.test.ts the web writers and mirror.",
   "exact": [
     "Discovery stopped reporting progress (the API restarted or the job was interrupted). Start discovery again.",
     "Discovery was interrupted by an API restart — start discovery again.",
@@ -21,9 +21,58 @@
     "Access denied by AWS — check the discovery role’s trust policy and the caller’s permission to assume it. If role assumption succeeds, check the role’s read permissions for the denied operation."
   ],
   "patterns": [
-    "^AWS discovery refused \\((?:assume_role_denied|own_account_refused|external_id_not_enforced|trust_probe_failed|list_accounts_denied)\\): ",
-    "^Re-save this AWS credential on Cloud Credentials: ",
     "^Discovery failed to start \\(API error \\d{3}\\)\\.$",
     "^job is [A-Z_]+, not QUEUED — it cannot be started again$"
-  ]
+  ],
+  "aws_role_arn_pattern": "arn:aws[a-z-]*:iam::[0-9]{12}:role/[A-Za-z0-9_+=,.@/-]{1,512}",
+  "aws_credential_modes": [
+    "ACCESS_KEY",
+    "APPLIANCE_IDENTITY",
+    "AMBIENT"
+  ],
+  "aws_refusals": {
+    "own_account_refused": {
+      "messages": [
+        "{role} is in this appliance's own AWS account; refusing to assume it."
+      ],
+      "remediation": "Use the scanner role in the client's account. The appliance's hosting account is not assessed in appliance-identity mode; use an access-key credential for it."
+    },
+    "trust_probe_failed": {
+      "messages": [
+        "Could not verify that {role} requires the external ID; refusing to use it."
+      ],
+      "remediation": "Retry; if it persists, check STS availability from the appliance."
+    },
+    "external_id_not_enforced": {
+      "messages": [
+        "{role} trusts this appliance without an sts:ExternalId condition; refusing to use it.",
+        "{role} accepts an external ID other than this credential's (a wildcard sts:ExternalId condition); refusing to use it."
+      ],
+      "remediation": "Use StringEquals on sts:ExternalId with exactly the one external ID shown on the credential form: no StringLike, no wildcard, no list of values. The appliance's check is a heuristic; it cannot detect every partial wildcard (such as cna-*-0*) or a multi-value list, so set the condition exactly."
+    },
+    "assume_role_denied": {
+      "messages": [
+        "AssumeRole failed for {role}: access denied."
+      ],
+      "remediation": "Check the role's trust policy names this identity and, when set, the external ID."
+    },
+    "list_accounts_denied": {
+      "messages": [
+        "{role} may not call organizations:ListAccounts."
+      ],
+      "remediation": "Grant organizations:ListAccounts to the scanner role in the management account (appliance-identity mode)."
+    }
+  },
+  "aws_credential_refusals": [
+    "AWS account IDs are exactly 12 digits. Check the account list returned by AWS Organizations.",
+    "Role ARN must look like arn:aws:iam::<12-digit account>:role/<path/><name>, in partition aws / aws-us-gov / aws-cn, with no wildcards. Copy the role ARN from the IAM console.",
+    "A trust probe needs the external ID this appliance generated. Recreate the credential on the form and use the generated external ID in the trust policy.",
+    "ACCESS_KEY mode needs both an access key ID and a secret access key. Re-enter the key pair on the credential form.",
+    "{mode} mode must not be given an access key; refusing to choose between the key and the ambient identity. Save the credential in ACCESS_KEY mode, or remove the key.",
+    "APPLIANCE_IDENTITY mode needs CNA_APPLIANCE_CLOUD=aws; this appliance has no AWS identity of its own. Use ACCESS_KEY mode on an Azure-hosted appliance.",
+    "APPLIANCE_IDENTITY mode requires an external ID (confused-deputy protection). Generate the external ID on the credential form and add it to the sts:ExternalId condition of the scanner role's trust policy.",
+    "APPLIANCE_IDENTITY mode accepts only the external ID this appliance generated; a user-chosen value is refused. Recreate the credential on the form and use the generated external ID in the trust policy.",
+    "External ID must be 2-1224 characters of letters, digits and _+=,.@:/-. Use the value from the sts:ExternalId condition of the trust policy."
+  ],
+  "aws_credential_mode_refused": "AWS credential mode {mode} is not accepted by the API."
 }

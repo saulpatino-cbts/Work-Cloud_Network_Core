@@ -88,16 +88,8 @@ export function displaySafeFindingDescription(title: string | null | undefined, 
 // Most actionable first; mirrors CATEGORY_PRECEDENCE in provider_errors.py.
 const BANNER_PRECEDENCE: readonly DiscoveryReasonCategory[] = DISCOVERY_REASON_CATEGORIES;
 
-// AZURE_BLOCK_REMEDIATION in cna/modules/network/discovery/azure_discovery.py:
-// the fixed remediation an Azure block_reason and the progress log carry after
-// the category (pinned by tests/fixtures/discovery_block_reasons.json).
-export const AZURE_BLOCK_REMEDIATION: Readonly<Record<string, string>> = {
-  auth_failed:
-    "Azure rejected the discovery credential. For a service principal, check its client secret or certificate is current and belongs to this tenant. For DefaultAzureCredential (managed identity, workload identity or environment credentials), check the identity is enabled for this appliance and can sign in to this tenant. Then re-run discovery.",
-  access_denied: "Grant the service principal the Reader role on this subscription, then re-run discovery.",
-  throttled: "Azure Resource Manager throttled discovery. Re-run discovery later.",
-  other: "An unexpected Azure API error occurred. See the API logs for details, then re-run discovery.",
-};
+// The fixed Azure remediations live with the other block_reason constants.
+export { AZURE_BLOCK_REMEDIATION } from "./summarize-error";
 
 // Inventory-banner advice for categories that are not a missing role. The
 // banner keeps its Reader-role text for access_denied and for reasons with no

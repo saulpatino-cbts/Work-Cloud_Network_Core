@@ -40,6 +40,13 @@ vi.mock("../app/(dashboard)/engagements/[id]/connections/connections-panel", () 
 import ConnectionsPage from "../app/(dashboard)/engagements/[id]/connections/page";
 import { ConnectionsPanel } from "../app/(dashboard)/engagements/[id]/connections/connections-panel";
 import { GET } from "../app/api/discovery-jobs/[jobId]/route";
+import {
+  AWS_CREDENTIAL_MODE_REFUSED,
+  AWS_CREDENTIAL_MODES,
+  AWS_CREDENTIAL_REFUSALS,
+  AWS_REFUSALS,
+  AWS_ROLE_ARN_PATTERN,
+} from "./aws-refusal-messages";
 import { AZURE_BLOCK_REMEDIATION } from "./discovery-block";
 import { DISCOVERY_INTERRUPTED_MESSAGE, DISCOVERY_NEVER_STARTED_MESSAGE } from "./discovery-jobs";
 import {
@@ -49,9 +56,11 @@ import {
   METRICS_SDK_MISSING,
   PROGRESS_SEE_LOGS,
   displaySafeJobError,
+  displaySafeProgressEntry,
   displaySafeProgressLine,
   displaySafeProgressLog,
 } from "./discovery-job-display";
+import { MAX_LEN, summarizeErrorText } from "./summarize-error";
 
 // Shared vectors (tests/fixtures/discovery_block_reasons.json): the block_reason
 // strings the backend stores, pinned against the Python constants.
@@ -66,6 +75,7 @@ function findFixture(name: string): string {
   }
 }
 const BLOCK_REASONS = JSON.parse(readFileSync(findFixture("discovery_block_reasons.json"), "utf-8")) as {
+  aws: Record<string, string>;
   azure: Record<string, string>;
   azure_all_collectors_failed: string;
 };
@@ -157,6 +167,52 @@ describe("displaySafeProgressLog (CORE #319)", () => {
     expect(shown).toBe(LEGACY_LINES.map(([, out]) => out).join("\n"));
     expect(displaySafeProgressLog(null)).toBeNull();
   });
+
+  // CORE #319 review (PRRT_kwDOUbVS1c7HObEE): a multi-line exception message
+  // continues on lines that do not start a new entry.
+  it("redacts a plain-text entry's continuation lines with its tail", () => {
+    const log = [
+      `${T}[Prod] BGP data skipped: failed`,
+      SENTINELS[1],
+      `  ${SENTINELS[2]}`,
+      CURRENT_LINES[0],
+      `${T}[Prod] Discovery error`,
+      `Traceback: ${SENTINELS[0]}`,
+      CURRENT_LINES[1],
+    ].join("\n");
+    const shown = displaySafeProgressLog(log);
+    expectNoSentinel(shown);
+    expect(shown).toBe(
+      [
+        `${T}[Prod] BGP data skipped: ${PROGRESS_SEE_LOGS}`,
+        CURRENT_LINES[0],
+        `${T}[Prod] Discovery error`,
+        PROGRESS_SEE_LOGS,
+        CURRENT_LINES[1],
+      ].join("\n"),
+    );
+  });
+
+  it("redacts a multi-line JSON entry the same way", () => {
+    const entries = [`${T}[Prod] BGP data skipped: failed\n${SENTINELS[1]}`, `${T}[Prod] Error\n${SENTINELS[0]}`];
+    const shown = displaySafeProgressLog(JSON.stringify(entries));
+    expectNoSentinel(shown);
+    expect(JSON.parse(shown ?? "[]")).toEqual([
+      `${T}[Prod] BGP data skipped: ${PROGRESS_SEE_LOGS}`,
+      `${T}[Prod] Error\n${PROGRESS_SEE_LOGS}`,
+    ]);
+    expect(displaySafeProgressEntry(CURRENT_LINES[2])).toBe(CURRENT_LINES[2]);
+  });
+
+  it("returns a current plain-text log unchanged", () => {
+    const log = CURRENT_LINES.join("\n");
+    expect(displaySafeProgressLog(log)).toBe(log);
+  });
+
+  it("does not trust a BLOCKED reason naming an unknown collector", () => {
+    const line = `${T}  Prod: BLOCKED — ${BLOCK_REASONS.azure.throttled} Affected collectors: RG-SECRET-319: throttled.`;
+    expect(displaySafeProgressLine(line)).toBe(`${T}  Prod: BLOCKED — ${PROGRESS_SEE_LOGS}`);
+  });
 });
 
 // errorMessage written by runs before PY-011 (str(exc)), and any other value
@@ -177,12 +233,30 @@ const UNSHAPED_PROVIDER_ERRORS = [
 const JOB_MESSAGES = JSON.parse(readFileSync(findFixture("discovery_job_error_messages.json"), "utf-8")) as {
   exact: string[];
   patterns: string[];
+  aws_refusals: unknown;
+  aws_credential_refusals: string[];
+  aws_credential_mode_refused: string;
+  aws_credential_modes: string[];
+  aws_role_arn_pattern: string;
 };
+const ROLE = "arn:aws:iam::123456789012:role/CNADiscovery";
+// Every AWS refusal and credential refusal template, filled in as the API writes it.
+const AWS_REFUSAL_MESSAGES = Object.entries(AWS_REFUSALS).flatMap(([category, { messages, remediation }]) =>
+  messages.flatMap((template) => {
+    const text = `AWS discovery refused (${category}): ${template.split("{role}").join(ROLE)}`;
+    return [text, `${text} Fix: ${remediation}`];
+  }),
+);
+const CREDENTIAL_REFUSED_MESSAGES = [...AWS_CREDENTIAL_REFUSALS, AWS_CREDENTIAL_MODE_REFUSED].flatMap((body) =>
+  AWS_CREDENTIAL_MODES.map((mode) => `Re-save this AWS credential on Cloud Credentials: ${body.split("{mode}").join(mode)}`),
+);
 const CURRENT_ERRORS = [
   ...JOB_MESSAGES.exact,
-  `AWS discovery refused (assume_role_denied): AssumeRole failed for arn:aws:iam::123456789012:role/CNADiscovery: access denied. Fix: Check the role's trust policy names this identity and, when set, the external ID.`,
-  "AWS discovery refused (list_accounts_denied): arn:aws:iam::123456789012:role/CNAOrg may not call organizations:ListAccounts.",
-  "Re-save this AWS credential on Cloud Credentials: AWS credential mode AMBIENT is not accepted by the API.",
+  ...AWS_REFUSAL_MESSAGES,
+  ...CREDENTIAL_REFUSED_MESSAGES,
+  // As the web stores a long credential refusal: bounded by summarizeErrorText.
+  ...CREDENTIAL_REFUSED_MESSAGES.filter((m) => m.length > MAX_LEN).map((m) => summarizeErrorText(JSON.stringify({ detail: m }), "aws")),
+  "AWS discovery refused (assume_role_denied): AssumeRole failed for arn:aws-us-gov:iam::123456789012:role/path/to/CNA+Scan@x: access denied.",
   "Discovery failed to start (API error 500).",
   "job is RUNNING, not QUEUED — it cannot be started again",
 ];
@@ -217,12 +291,39 @@ describe("displaySafeJobError (CORE #319)", () => {
       JOB_ERROR_SEE_LOGS,
     );
   });
+
+  // CORE #319 review (PRRT_kwDOUbVS1c7HObEs): only whole writer templates.
+  it.each([
+    `Re-save this AWS credential on Cloud Credentials: ${SENTINELS[1]}`,
+    "Re-save this AWS credential on Cloud Credentials: AWS credential mode LEAK-319 is not accepted by the API.",
+    `${CREDENTIAL_REFUSED_MESSAGES[0]} ${SENTINELS[1]}`,
+    `${CREDENTIAL_REFUSED_MESSAGES[1].slice(0, 80)}… ${SENTINELS[1]}`,
+    `AWS discovery refused (assume_role_denied): ${SENTINELS[1]}`,
+    `AWS discovery refused (assume_role_denied): AssumeRole failed for ${ROLE}: access denied. Fix: ${SENTINELS[1]}`,
+    `AWS discovery refused (assume_role_denied): AssumeRole failed for ${ROLE}: access denied. ${SENTINELS[1]}`,
+    `AWS discovery refused (assume_role_denied): AssumeRole failed for ${ROLE} ${SENTINELS[1]}: access denied.`,
+    `AWS discovery refused (list_accounts_denied): ${SENTINELS[2]} may not call organizations:ListAccounts.`,
+    `AWS discovery refused (own_account_refused): arn:aws:iam::12345:role/R is in this appliance's own AWS account; refusing to assume it.`,
+    // Another category's remediation is not this one's.
+    `AWS discovery refused (trust_probe_failed): Could not verify that ${ROLE} requires the external ID; refusing to use it. Fix: ${AWS_REFUSALS.assume_role_denied.remediation}`,
+  ])("rejects refusal-shaped provider text: %s", (message) => {
+    for (const cloud of ["azure", "aws"] as const) {
+      const shown = displaySafeJobError(message, cloud);
+      expect(shown).not.toBe(message);
+      expectNoSentinel(shown);
+    }
+  });
 });
 
 describe("the errorMessage allow-list mirrors the writers (CORE #319)", () => {
   it("matches the shared fixture", () => {
     expect([...FIXED_JOB_ERRORS].sort()).toEqual([...JOB_MESSAGES.exact].sort());
     expect(FIXED_JOB_ERROR_PATTERNS.map((p) => p.source)).toEqual(JOB_MESSAGES.patterns);
+    expect(AWS_REFUSALS).toEqual(JOB_MESSAGES.aws_refusals);
+    expect(AWS_CREDENTIAL_REFUSALS).toEqual(JOB_MESSAGES.aws_credential_refusals);
+    expect(AWS_CREDENTIAL_MODE_REFUSED).toBe(JOB_MESSAGES.aws_credential_mode_refused);
+    expect([...AWS_CREDENTIAL_MODES]).toEqual(JOB_MESSAGES.aws_credential_modes);
+    expect(AWS_ROLE_ARN_PATTERN).toBe(JOB_MESSAGES.aws_role_arn_pattern);
   });
 
   it("allows every message the web reaper writes", () => {

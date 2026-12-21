@@ -571,6 +571,45 @@ jobs:
           fi
           echo "Smoke test passed (status=$STATUS)"
 
+      # CORE #251. The same image with CNA_WEB_TLS_MODE=self-signed: the
+      # container must generate its certificate at start and answer
+      # /api/health over HTTPS on the same port. `-k` because the certificate is
+      # self-signed per start (the ALB does not validate it either). The
+      # default-off step above is unchanged and still proves plain HTTP.
+      - name: Smoke test — /api/health over HTTPS (CNA_WEB_TLS_MODE=self-signed)
+        env:
+          WEB_DIGEST: ${{ steps.build_web.outputs.digest }}
+        run: |
+          docker run -d --name cna-web-smoke-tls \
+            -e CNA_WEB_TLS_MODE=self-signed \
+            -e DATABASE_URL="postgresql://test:test@localhost:5432/test?sslmode=disable" \
+            -e NEXTAUTH_URL="https://localhost:3000" \
+            -e NEXTAUTH_SECRET="ci-smoke-secret-not-real" \
+            -e AZURE_AD_CLIENT_ID="00000000-0000-0000-0000-000000000000" \
+            -e AZURE_AD_CLIENT_SECRET="ci-placeholder" \
+            -e AZURE_AD_TENANT_ID="00000000-0000-0000-0000-000000000000" \
+            -p 127.0.0.1:3000:3000 \
+            "docker.io/${DOCKERHUB_NAMESPACE}/cna@${WEB_DIGEST}"
+          sleep 15
+          echo "--- container status ---"
+          docker ps -a --filter name=cna-web-smoke-tls --format "table {{.Status}}\t{{.Ports}}"
+          echo "--- container logs ---"
+          docker logs cna-web-smoke-tls || true
+          echo "--- end logs ---"
+          STATUS=$(curl -sk -o /dev/null -w "%{http_code}" https://127.0.0.1:3000/api/health || true)
+          PLAIN=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:3000/api/health || true)
+          docker rm -f cna-web-smoke-tls
+          if [ "$STATUS" != "200" ] && [ "$STATUS" != "503" ]; then
+            echo "::error::TLS smoke test got status '${STATUS}' over HTTPS — the container did not serve /api/health."
+            exit 1
+          fi
+          # Plain HTTP on the TLS port must not get an HTTP answer.
+          if [ "$PLAIN" = "200" ] || [ "$PLAIN" = "503" ]; then
+            echo "::error::The TLS port answered plain HTTP (status '${PLAIN}')."
+            exit 1
+          fi
+          echo "TLS smoke test passed (status=$STATUS)"
+
       # TODO.md T-716. The migrator image was published without ever being
       # started: its Prisma CLI tree was first exercised by workflow 210 against
       # a customer appliance's database. Since T-716 that tree is the pruned

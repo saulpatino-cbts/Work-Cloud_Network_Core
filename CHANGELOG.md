@@ -72,6 +72,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Opt-in TLS on the ingress → web hop: `CNA_WEB_TLS_MODE` (CORE #251) — a contract
+  item 4 change, default off.** Both appliances terminate the browser's TLS at their
+  ingress and reached the `cna:web-*` container over plain HTTP, so the session cookie
+  crossed the private hop in clear. Setting `CNA_WEB_TLS_MODE=self-signed` makes the
+  container serve TLS on the same `PORT` (3000), `/api/health` included. Why it is
+  worth doing: defence in depth for the session cookie on that hop, at near-zero cost
+  (one ECDSA key generation per start, no new dependency, no new image package), and
+  opt-in. `off` — also what an unset or blank value means — loads the standalone
+  server exactly as before; any other value makes the container exit 1 at start with
+  `CNA_WEB_TLS_MODE must be one of: off, self-signed`, so a typo fails closed rather
+  than silently serving HTTP.
+
+  **Where TLS terminates (the decision).** In the container's own Node process, in
+  front of Next.js: `apps/cna-web/runtime/start.mjs` (the new `CMD`) moves the
+  unmodified standalone `server.js` to `127.0.0.1:3001` and puts a `tls.Server` on
+  the original `PORT` that pipes every decrypted connection to it, byte for byte. Not
+  a Next.js `https` custom server: Next 16's `startServer` refuses a certificate
+  outside `next dev`, and working around that means copying the generated `server.js`
+  and calling Next internals. Not a separate reverse proxy (nginx, Caddy) either: a
+  second binary and its CVE stream in the final stage for one listener. Because the
+  forwarder never parses HTTP, Next sees exactly the request — including the
+  ingress's `X-Forwarded-Proto` — it sees with TLS off, so HSTS, secure-cookie and
+  redirect behaviour is identical in both modes (checked locally: the same
+  `Strict-Transport-Security` header on `/api/health` in both). The rationale is also
+  at the top of `runtime/tls.mjs`.
+
+  **The certificate** is generated at every start with `node:crypto` — an ECDSA
+  P-256 key and a 30-day self-signed X.509 v3 certificate (CA:FALSE, serverAuth, SAN
+  = container host name, `localhost`, `127.0.0.1`), DER-encoded by a short encoder in
+  `runtime/tls.mjs` instead of an npm package (`selfsigned` pulls in `node-forge`) or
+  `apk add openssl`. It is never baked into the image or committed: it is written to
+  a fresh mode-0700 directory under `/tmp` (`cna-web-tls-*`, key `0600`, created
+  exclusively), never under `/app`, and the key is never logged — the start-up line
+  names only the certificate's SHA-256 fingerprint, SANs and expiry. Self-signed
+  suffices on AWS because the ALB "does not validate these certificates. Therefore,
+  you can use self-signed certificates or certificates that have expired" (AWS ELB
+  docs, checked 2026-12-12). TLS 1.2 is the floor. The runtime files are root-owned in
+  the image, so the `nextjs` user cannot rewrite them. `PORT=3001` is refused in
+  `self-signed` mode (it is the loopback port).
+
+  **Health and smoke.** The `HEALTHCHECK` now runs `runtime/healthcheck.mjs`, which
+  probes `/api/health` over HTTP, or HTTPS in `self-signed` mode, with the same pass
+  rule as before (`status < 500`). `200-build-images` keeps its default-mode smoke
+  test unchanged and adds a `self-signed` one (`curl -k` over HTTPS; plain HTTP on the
+  TLS port must get no HTTP answer) before signing; `300-test-codebase`'s pull-request
+  web image build now smokes both modes and the fail-closed exit. Tests:
+  `apps/cna-web/runtime/tls.test.ts`; `tests/unit/test_env_inventory.py` lists `PORT`
+  and `HOSTNAME` as image-set, not appliance-injected.
+
+  **Appliance action.** Default off needs no action: no deployed appliance changes
+  behaviour on upgrade. To opt in, an appliance sets `CNA_WEB_TLS_MODE=self-signed` on
+  the web container **and, in the same change**, switches its backend to HTTPS: AWS —
+  the ALB target group protocol to HTTPS and its health check protocol to HTTPS (an
+  ALB target group's protocol is fixed at creation, so this means a new target
+  group); Azure — the Container Apps ingress/backend as applicable. *Not verified
+  here:* Container Apps' HTTP ingress documents only a `targetPort`, and whether it
+  can speak TLS to the container was not established, so the Azure appliance must
+  confirm that before flipping the variable; until then it stays off there. Anything
+  else that calls the web container over HTTP directly (for example a
+  `CNA_DRAWIO_MCP_URL` pointing at it) would also need HTTPS.
+
 - **The client delivery portal link reaches 30 days, and can be withdrawn (#260).**
   The owner needs a deployed appliance's delivery portal reachable for up to 30 days.
   It was hard-capped at 7 days, and that cap was not arbitrary: **neither cloud can

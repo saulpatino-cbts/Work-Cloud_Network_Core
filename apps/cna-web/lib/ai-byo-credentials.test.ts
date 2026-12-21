@@ -10,9 +10,11 @@ vi.mock("./crypto", () => ({
 vi.mock("./prisma", () => ({
   prisma: {
     appSetting: {
+      create: vi.fn(),
       deleteMany: vi.fn(),
       findMany: vi.fn(),
       findUnique: vi.fn(),
+      updateMany: vi.fn(),
       upsert: vi.fn(),
     },
     $transaction: vi.fn(),
@@ -240,9 +242,10 @@ describe("BYO data-egress acknowledgement store (CORE #179, F-01)", () => {
   /** Rows returned by the single snapshot query. */
   function stored(ack: string | null, blobs: Record<string, string> = { anthropic: ANTHROPIC_BLOB }) {
     const rows = Object.entries(blobs).map(([provider, value]) => ({ key: `ai.byo.${provider}.apiKey`, value }));
-    if (ack !== null) rows.push({ key: "ai.byo.dataEgressAck", value: ack });
+    if (ack !== null) rows.push({ key: "ai.byo.dataEgressAck", value: ack, updatedAt: ACK_UPDATED_AT } as never);
     appSetting.findMany.mockResolvedValue(rows as never);
   }
+  const ACK_UPDATED_AT = new Date("2026-01-02T03:04:05.000Z");
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -293,12 +296,83 @@ describe("BYO data-egress acknowledgement store (CORE #179, F-01)", () => {
       credentialVersion: ANTHROPIC_VERSION,
     });
     const value = JSON.stringify(ack);
-    expect(appSetting.upsert).toHaveBeenCalledWith({
-      where: { key: "ai.byo.dataEgressAck" },
-      create: { key: "ai.byo.dataEgressAck", value, updatedBy: "admin-1" },
-      update: { value, updatedBy: "admin-1" },
+    // No ack row in the snapshot: create only, never an upsert.
+    expect(appSetting.create).toHaveBeenCalledWith({
+      data: { key: "ai.byo.dataEgressAck", value, updatedBy: "admin-1" },
     });
+    expect(appSetting.upsert).not.toHaveBeenCalled();
+    expect(appSetting.updateMany).not.toHaveBeenCalled();
     expect(BYO_DATA_EGRESS_ACK_KEY).toBe("ai.byo.dataEgressAck");
+  });
+
+  describe("recording consent is a compare-and-set on the snapshot's ack row (PR #305 review)", () => {
+    const binding = { providers: ["anthropic" as const], credentialVersion: ANTHROPIC_VERSION };
+
+    it("replaces an existing ack only where its value and updatedAt still match the snapshot", async () => {
+      const previous = ackJson(["anthropic"], ANTHROPIC_VERSION, { actorId: "admin-0" });
+      stored(previous);
+      appSetting.updateMany.mockResolvedValue({ count: 1 });
+
+      await setByoDataEgressAck("admin-1", null, binding);
+
+      expect(appSetting.updateMany).toHaveBeenCalledWith({
+        where: { key: "ai.byo.dataEgressAck", value: previous, updatedAt: ACK_UPDATED_AT },
+        data: { value: expect.any(String), updatedBy: "admin-1" },
+      });
+      expect(appSetting.create).not.toHaveBeenCalled();
+      expect(appSetting.upsert).not.toHaveBeenCalled();
+    });
+
+    it("refuses when a clear lands between the snapshot read and the write", async () => {
+      // In-memory ack row: the snapshot sees it, then clearByoDataEgressAck
+      // removes it before this confirmation writes.
+      const table = new Map<string, { value: string; updatedAt: Date }>([
+        ["ai.byo.dataEgressAck", { value: ackJson(["anthropic"], ANTHROPIC_VERSION), updatedAt: ACK_UPDATED_AT }],
+      ]);
+      appSetting.findMany.mockImplementation((async () => {
+        const rows = [{ key: "ai.byo.anthropic.apiKey", value: ANTHROPIC_BLOB }] as Array<Record<string, unknown>>;
+        const ack = table.get("ai.byo.dataEgressAck");
+        if (ack) rows.push({ key: "ai.byo.dataEgressAck", ...ack });
+        // The admin's withdrawal commits right after this read.
+        await clearByoDataEgressAck();
+        return rows;
+      }) as never);
+      appSetting.deleteMany.mockImplementation((async ({ where }: { where: { key: string } }) => ({
+        count: table.delete(where.key) ? 1 : 0,
+      })) as never);
+      appSetting.updateMany.mockImplementation((async ({
+        where,
+        data,
+      }: {
+        where: { key: string; value: string; updatedAt: Date };
+        data: { value: string };
+      }) => {
+        const row = table.get(where.key);
+        if (!row || row.value !== where.value || row.updatedAt !== where.updatedAt) return { count: 0 };
+        table.set(where.key, { value: data.value, updatedAt: new Date() });
+        return { count: 1 };
+      }) as never);
+      appSetting.upsert.mockImplementation((async ({ where, create }: { where: { key: string }; create: { value: string } }) =>
+        table.set(where.key, { value: create.value, updatedAt: new Date() })) as never);
+
+      await expect(setByoDataEgressAck("admin-1", null, binding)).rejects.toThrow(BYO_ACK_STALE_MESSAGE);
+      expect(table.has("ai.byo.dataEgressAck")).toBe(false);
+    });
+
+    it("refuses when another ack was created after a snapshot that had none (P2002)", async () => {
+      stored(null);
+      appSetting.create.mockRejectedValue(Object.assign(new Error("Unique constraint failed"), { code: "P2002" }));
+
+      await expect(setByoDataEgressAck("admin-1", null, binding)).rejects.toBeInstanceOf(ByoAckStaleError);
+      expect(appSetting.upsert).not.toHaveBeenCalled();
+    });
+
+    it("rethrows a create failure that is not a conflict", async () => {
+      stored(null);
+      appSetting.create.mockRejectedValue(new Error("connection reset"));
+
+      await expect(setByoDataEgressAck("admin-1", null, binding)).rejects.toThrow("connection reset");
+    });
   });
 
   it("requires an actor", async () => {
@@ -386,7 +460,7 @@ describe("BYO data-egress acknowledgement store (CORE #179, F-01)", () => {
     // operations are lazy, so each op is a thenable that applies on await
     // (a standalone call) or when the transaction applies it (a batch).
     const table = new Map<string, string>([["ai.byo.anthropic.apiKey", ANTHROPIC_BLOB]]);
-    type Op = { kind: "upsert" | "deleteMany"; apply: () => unknown };
+    type Op = { kind: "upsert" | "create" | "deleteMany"; apply: () => unknown };
     const lazy = (op: Op) =>
       Object.assign(
         {
@@ -397,6 +471,14 @@ describe("BYO data-egress acknowledgement store (CORE #179, F-01)", () => {
       );
     appSetting.upsert.mockImplementation(((args: { where: { key: string }; create: { value: string } }) =>
       lazy({ kind: "upsert", apply: () => table.set(args.where.key, args.create.value) })) as never);
+    appSetting.create.mockImplementation(((args: { data: { key: string; value: string } }) =>
+      lazy({
+        kind: "create",
+        apply: () => {
+          if (table.has(args.data.key)) throw Object.assign(new Error("Unique constraint failed"), { code: "P2002" });
+          return table.set(args.data.key, args.data.value);
+        },
+      })) as never);
     appSetting.deleteMany.mockImplementation(((args: { where: { key: string } }) =>
       lazy({ kind: "deleteMany", apply: () => ({ count: table.delete(args.where.key) ? 1 : 0 }) })) as never);
     appSetting.findMany.mockImplementation((async (args: { where: { key: { in: string[] } } }) =>
@@ -420,7 +502,7 @@ describe("BYO data-egress acknowledgement store (CORE #179, F-01)", () => {
     // 1. No ack row exists; the key save starts and its delete removes nothing.
     const keySave = setByoApiKey("anthropic", "not-a-real-key", "admin-1", { probe: false });
     await vi.waitFor(() => expect(prisma.$transaction).toHaveBeenCalled());
-    // 2. The admin acknowledges the key they saw: the upsert inserts with the old version.
+    // 2. The admin acknowledges the key they saw: the create inserts with the old version.
     await setByoDataEgressAck("admin-1", null, { providers: ["anthropic"], credentialVersion: ANTHROPIC_VERSION });
     expect(JSON.parse(table.get(BYO_DATA_EGRESS_ACK_KEY) ?? "{}")).toMatchObject({
       credentialVersion: ANTHROPIC_VERSION,

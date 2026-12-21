@@ -172,6 +172,23 @@ describe("chat route throttling and error detail", () => {
       expect(body.error).toContain("Contact an administrator");
     }
   });
+
+  it("hides a missing CNA_API_INTERNAL_URL from non-admins and shows it to admins (PR #305 review)", async () => {
+    delete process.env.CNA_API_INTERNAL_URL;
+
+    const userRes = await POST(chatRequest(), params);
+    const userBody = (await userRes.json()) as { error: string };
+    expect(userRes.status).toBe(503);
+    expect(userBody.error).toBe("The AI copilot is not available right now. Contact an administrator.");
+    expect(userBody.error).not.toContain("CNA_API_INTERNAL_URL");
+
+    mocks.requireSession.mockResolvedValue({ id: "a1", email: "a1@example.test", platformRole: "ADMIN" });
+    const adminRes = await POST(chatRequest(), params);
+    const adminBody = (await adminRes.json()) as { error: string };
+    expect(adminRes.status).toBe(503);
+    expect(adminBody.error).toContain("CNA_API_INTERNAL_URL unset");
+    expect(mocks.fetch).not.toHaveBeenCalled();
+  });
 });
 
 describe("analysis actions throttling", () => {

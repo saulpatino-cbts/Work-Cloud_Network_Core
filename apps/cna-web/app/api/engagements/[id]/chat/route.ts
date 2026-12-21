@@ -65,10 +65,13 @@ export async function POST(
 
   const apiUrl = process.env.CNA_API_INTERNAL_URL;
   if (!apiUrl) {
-    return NextResponse.json(
-      { error: "Copilot backend is not configured (CNA_API_INTERNAL_URL unset)." },
-      { status: 503 },
-    );
+    // A local configuration refusal: same admin-only disclosure as a 503 from
+    // cna-api, so the env var name never reaches non-admins (PR #305 review).
+    const error =
+      caller.platformRole === "ADMIN"
+        ? "Copilot backend is not configured (CNA_API_INTERNAL_URL unset)."
+        : CHAT_UNAVAILABLE_MESSAGE;
+    return NextResponse.json({ error }, { status: 503 });
   }
 
   let messages: ChatMessage[];

@@ -191,7 +191,7 @@ export async function clearByoApiKey(provider: ByoProvider): Promise<ByoKeyChang
 export const BYO_DATA_EGRESS_ACK_KEY = "ai.byo.dataEgressAck";
 
 export const BYO_ACK_STALE_MESSAGE =
-  "The bring-your-own AI providers or keys changed since this page loaded. Reload the page, review the current configuration, and acknowledge again.";
+  "The bring-your-own AI providers, keys or acknowledgement changed since this page loaded. Reload the page, review the current configuration, and acknowledge again.";
 
 /** The configuration an admin saw when acknowledging; rejected if it moved. */
 export class ByoAckStaleError extends Error {
@@ -250,6 +250,11 @@ export function byoCredentialVersion(
 
 type ByoEgressSnapshot = ByoAckBinding & {
   ackValue: string | null;
+  /**
+   * The ack row exactly as this read saw it (null when absent or withdrawn by
+   * this read): the compare-and-set guard for recording consent.
+   */
+  ackRow: { value: string; updatedAt: Date } | null;
   blobs: ReadonlyMap<string, string>;
 };
 
@@ -427,13 +432,12 @@ async function readByoEgressSnapshot(extraFields: readonly ByoField[] = []): Pro
   });
   const blobs = new Map(rows.map((row) => [row.key, row.value]));
   let ackValue = blobs.get(BYO_DATA_EGRESS_ACK_KEY) ?? null;
+  const readAck = rows.find((row) => row.key === BYO_DATA_EGRESS_ACK_KEY);
+  let ackRow = readAck ? { value: readAck.value, updatedAt: readAck.updatedAt } : null;
   // Observed a provider change: withdraw durably, not just for this read.
   if (byoAckProviderSetChanged(ackValue, providers)) {
     try {
-      await withdrawAckRowIfProvidersChanged(
-        rows.find((row) => row.key === BYO_DATA_EGRESS_ACK_KEY),
-        providers,
-      );
+      if (await withdrawAckRowIfProvidersChanged(readAck, providers)) ackRow = null;
     } catch (error) {
       // The ack is refused below either way; the next read or startup retries.
       console.warn("[byo-ack] withdrawal failed:", (error as Error)?.constructor?.name ?? "Error");
@@ -444,6 +448,7 @@ async function readByoEgressSnapshot(extraFields: readonly ByoField[] = []): Pro
     providers,
     credentialVersion: byoCredentialVersion(providers, blobs),
     ackValue,
+    ackRow,
     blobs,
   };
 }
@@ -530,10 +535,22 @@ export function decryptByoApiKey(encryptedKey: string): string {
   return decrypt(encryptedKey);
 }
 
+/** Prisma's unique-constraint violation, matched by code. */
+function isUniqueViolation(error: unknown): boolean {
+  return typeof error === "object" && error !== null && (error as { code?: unknown }).code === "P2002";
+}
+
 /**
  * Records the ack for the configuration the admin reviewed. `expected` is what
  * the page displayed; if the providers or keys changed since, this throws
  * ByoAckStaleError instead of approving a configuration nobody saw.
+ *
+ * The write is a compare-and-set against the ack row this call's snapshot read
+ * (PR #305 review): with no row it only creates (a concurrent insert is a
+ * unique violation), and with a row it only updates that exact value and
+ * updatedAt. So a clear, another ack, a key-change withdrawal or a re-encrypt
+ * rebind landing after the snapshot makes this throw ByoAckStaleError instead
+ * of recreating or overwriting consent.
  */
 export async function setByoDataEgressAck(
   actorId: string,
@@ -560,11 +577,22 @@ export async function setByoDataEgressAck(
     credentialVersion: snapshot.credentialVersion,
   };
   const value = JSON.stringify(ack);
-  await prisma.appSetting.upsert({
-    where: { key: BYO_DATA_EGRESS_ACK_KEY },
-    create: { key: BYO_DATA_EGRESS_ACK_KEY, value, updatedBy: actorId },
-    update: { value, updatedBy: actorId },
+  const seen = snapshot.ackRow;
+  if (!seen) {
+    try {
+      await prisma.appSetting.create({ data: { key: BYO_DATA_EGRESS_ACK_KEY, value, updatedBy: actorId } });
+    } catch (error) {
+      if (isUniqueViolation(error)) throw new ByoAckStaleError();
+      throw error;
+    }
+    return ack;
+  }
+  if (!(seen.updatedAt instanceof Date)) throw new ByoAckStaleError();
+  const { count } = await prisma.appSetting.updateMany({
+    where: { key: BYO_DATA_EGRESS_ACK_KEY, value: seen.value, updatedAt: seen.updatedAt },
+    data: { value, updatedBy: actorId },
   });
+  if (count === 0) throw new ByoAckStaleError();
   return ack;
 }
 

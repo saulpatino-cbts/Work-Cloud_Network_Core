@@ -52,6 +52,7 @@ import {
   AiEngineUnavailableError,
   assertAiEngineReady,
   BYO_DATA_EGRESS_ACK_REQUIRED_MESSAGE,
+  BYO_EGRESS_DATA,
   BYO_KEY_UNREADABLE_MESSAGE,
   generateAiCompletion,
   getAiEngineDashboardState,
@@ -153,6 +154,15 @@ describe("BYO data-egress acknowledgement gate", () => {
       expect(mocks.createAnthropicClient).not.toHaveBeenCalled();
     });
 
+    it("points admins at the encryption keyring before re-saving the key (PR #305 review)", () => {
+      for (const message of Object.values(BYO_KEY_UNREADABLE_MESSAGE)) {
+        const keyring = message.indexOf("CREDENTIAL_ENCRYPTION_KEY and CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS");
+        expect(keyring).toBeGreaterThan(0);
+        expect(message).toContain("web and api");
+        expect(message.indexOf("save the key again")).toBeGreaterThan(keyring);
+      }
+    });
+
     it("fails the comprehensive report instead of completing it with placeholders", async () => {
       const ctx = {
         title: "Assessment",
@@ -182,6 +192,11 @@ describe("BYO data-egress acknowledgement gate", () => {
     for (const fragment of ["admin", "AI Engine page", "tenant", "public IPs", "firewall rules", "document excerpts"]) {
       expect(BYO_DATA_EGRESS_ACK_REQUIRED_MESSAGE).toContain(fragment);
     }
+  });
+
+  it("lists the customer organisation and engagement names, which the prompts carry (PR #305 review)", () => {
+    expect(BYO_DATA_EGRESS_ACK_REQUIRED_MESSAGE).toContain("customer organisation and engagement names");
+    expect(BYO_EGRESS_DATA).toContain("Customer organisation name and engagement name");
   });
 });
 

@@ -217,7 +217,7 @@ describe("compliance checks report the engine refusal, not a connectivity failur
 });
 
 describe("engine refusals follow the admin-only disclosure rule wherever they are raised (PR #305 review)", () => {
-  const UNREADABLE = "Stored Anthropic API key cannot be decrypted. An admin must save the key again on the AI Engine page.";
+  const UNREADABLE = "Stored Anthropic API key cannot be decrypted. An admin should first check the credential-encryption configuration.";
   const CONFIG = "CNA_AI_ENGINE_DEFAULT must name a provider enabled by CNA_BYO_AI_PROVIDERS.";
   const GENERIC = "AI generation is not available right now. Contact an administrator.";
   const asAdmin = () =>

@@ -367,6 +367,17 @@ def test_chat_without_ack_is_503_and_logs_only_the_error_class(monkeypatch, capl
     assert "admin acknowledges" not in logged
 
 
+def test_ack_required_message_lists_the_names_and_matches_the_web_tier():
+    """PR #305 review: the prompts carry the customer organisation and
+    engagement names, so the refusal lists them, in the same words on both tiers."""
+    message = chat_router.BYO_DATA_EGRESS_ACK_REQUIRED_MESSAGE
+    assert "customer organisation and engagement names" in message
+    web_source = (REPO_ROOT / "apps" / "cna-web" / "lib" / "ai-engine.ts").read_text(
+        encoding="utf-8"
+    )
+    assert f'export const BYO_DATA_EGRESS_ACK_REQUIRED_MESSAGE =\n  "{message}";' in web_source
+
+
 def test_chat_without_database_url_is_a_marked_config_refusal(monkeypatch):
     # PR #305 review: the env var name is operator detail, so this 503 carries
     # the refusal marker like every other configuration refusal.

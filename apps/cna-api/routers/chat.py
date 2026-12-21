@@ -59,8 +59,9 @@ AI_ENGINE_SETTING_KEY = "ai.activeEngine"
 BYO_DATA_EGRESS_ACK_KEY = "ai.byo.dataEgressAck"
 BYO_DATA_EGRESS_ACK_REQUIRED_MESSAGE = (
     "Bring-your-own AI is blocked until an admin acknowledges on the AI Engine page that "
-    "assessment data (tenant and subscription ids, network ranges, public IPs, firewall "
-    "rules, findings, and document excerpts) will be sent to the selected third-party provider. "
+    "assessment data (customer organisation and engagement names, tenant and subscription ids, "
+    "network ranges, public IPs, firewall rules, findings, and document excerpts) will be sent "
+    "to the selected third-party provider. "
     "Saving or clearing a key, or changing the enabled providers, requires a new acknowledgement."
 )
 

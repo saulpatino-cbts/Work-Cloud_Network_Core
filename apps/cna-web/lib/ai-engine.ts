@@ -426,6 +426,35 @@ function getAzureClient(): AzureOpenAI {
   });
 }
 
+/**
+ * The provider declined to answer: a safety refusal or a content filter.
+ * Thrown, never returned as "", so a refused completion is a failure: an
+ * empty answer would parse as "no findings" and let a replace-style run
+ * delete the existing AI findings (PR #305 review). Not an engine refusal:
+ * the configuration is fine, this one request was declined. The message
+ * names the provider and the stop reason only, never prompt or output text.
+ */
+export class AiProviderRefusalError extends Error {
+  constructor(provider: string, reason: string) {
+    super(`${provider} declined to complete the request (${reason}).`);
+  }
+}
+
+type OpenAiStyleChoice = {
+  finish_reason?: string | null;
+  message?: { content?: string | null; refusal?: string | null } | null;
+};
+
+/** Text of an OpenAI-style chat completion; throws on a refusal or content filter. */
+function openAiStyleText(provider: string, choice: OpenAiStyleChoice | undefined): string {
+  if (choice?.message?.refusal) throw new AiProviderRefusalError(provider, "refusal");
+  if (choice?.finish_reason === "content_filter") throw new AiProviderRefusalError(provider, "content_filter");
+  return choice?.message?.content ?? "";
+}
+
+/** Bedrock Converse stop reasons that mean the answer was withheld. */
+const BEDROCK_REFUSAL_STOP_REASONS: ReadonlySet<string> = new Set(["content_filtered", "guardrail_intervened"]);
+
 async function completeWithAzure(options: AiCompletionOptions): Promise<string> {
   const client = getAzureClient();
   const deployment = clean(process.env.AZURE_OPENAI_DEPLOYMENT) || DEFAULT_AZURE_DEPLOYMENT;
@@ -437,7 +466,7 @@ async function completeWithAzure(options: AiCompletionOptions): Promise<string> 
     max_completion_tokens: options.maxCompletionTokens,
   });
 
-  return response.choices[0]?.message?.content ?? "";
+  return openAiStyleText("Azure OpenAI", response.choices[0]);
 }
 
 async function completeWithOpenAi(
@@ -453,7 +482,7 @@ async function completeWithOpenAi(
     max_completion_tokens: options.maxCompletionTokens,
   });
 
-  return response.choices[0]?.message?.content ?? "";
+  return openAiStyleText("OpenAI", response.choices[0]);
 }
 
 /** Split the OpenAI-style message list into a system prompt + alternating turns. */
@@ -481,7 +510,7 @@ async function completeWithAnthropic(
     messages: turns,
   });
 
-  if (response.stop_reason === "refusal") return "";
+  if (response.stop_reason === "refusal") throw new AiProviderRefusalError("Anthropic", "refusal");
   return response.content
     .filter((block): block is Anthropic.TextBlock => block.type === "text")
     .map((block) => block.text)
@@ -503,8 +532,27 @@ async function completeWithBedrock(options: AiCompletionOptions): Promise<string
     }),
   );
 
+  if (response.stopReason && BEDROCK_REFUSAL_STOP_REASONS.has(response.stopReason)) {
+    throw new AiProviderRefusalError("Amazon Bedrock", response.stopReason);
+  }
   return (response.output?.message?.content ?? []).map((block) => block.text ?? "").join("");
 }
+
+/**
+ * What a BYO completion carries off the appliance (CORE #179, F-01): the list
+ * the AI Engine page shows above the acknowledgement. The customer
+ * organisation and engagement names are in the deliverable and report
+ * prompts (lib/openai.ts), so they are listed (PR #305 review).
+ */
+export const BYO_EGRESS_DATA = [
+  "Customer organisation name and engagement name",
+  "Cloud tenant, subscription, and account identifiers",
+  "VNet/VPC and subnet address ranges, and public IP addresses",
+  "NSG, firewall, and security-group rules, and route tables",
+  "Assessment findings, topology summaries, and statistics",
+  "Excerpts of uploaded documents (up to 8,000 characters each)",
+  "Copilot chat questions and answers",
+] as const;
 
 /**
  * Refuses a BYO completion until an admin has recorded the data-egress
@@ -512,7 +560,7 @@ async function completeWithBedrock(options: AiCompletionOptions): Promise<string
  * engines never read the setting.
  */
 export const BYO_DATA_EGRESS_ACK_REQUIRED_MESSAGE =
-  "Bring-your-own AI is blocked until an admin acknowledges on the AI Engine page that assessment data (tenant and subscription ids, network ranges, public IPs, firewall rules, findings, and document excerpts) will be sent to the selected third-party provider. Saving or clearing a key, or changing the enabled providers, requires a new acknowledgement.";
+  "Bring-your-own AI is blocked until an admin acknowledges on the AI Engine page that assessment data (customer organisation and engagement names, tenant and subscription ids, network ranges, public IPs, firewall rules, findings, and document excerpts) will be sent to the selected third-party provider. Saving or clearing a key, or changing the enabled providers, requires a new acknowledgement.";
 
 const BYO_KEY_MISSING_MESSAGE: Record<ByoProvider, string> = {
   anthropic: "Anthropic API key is not configured.",
@@ -523,11 +571,17 @@ const BYO_KEY_MISSING_MESSAGE: Record<ByoProvider, string> = {
  * A stored key that no longer decrypts (corrupt row, rotated encryption key)
  * is an engine configuration failure, not a transient provider error: it must
  * fail the run rather than be retried into placeholder sections. The message
- * names the provider only — never the blob or the decrypt error text.
+ * names the provider only — never the blob or the decrypt error text. It sends
+ * the admin to the encryption keyring first (PR #305 review): after a key
+ * rotation the usual cause is a missing previous key, which re-saving every
+ * provider key would only paper over.
  */
+const BYO_KEY_UNREADABLE_REMEDY =
+  "An admin should first check the credential-encryption configuration: CREDENTIAL_ENCRYPTION_KEY and CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS must be set, and the same, on the web and api containers. If they are correct, save the key again on the AI Engine page.";
+
 export const BYO_KEY_UNREADABLE_MESSAGE: Record<ByoProvider, string> = {
-  anthropic: "Stored Anthropic API key cannot be decrypted. An admin must save the key again on the AI Engine page.",
-  openai: "Stored OpenAI API key cannot be decrypted. An admin must save the key again on the AI Engine page.",
+  anthropic: `Stored Anthropic API key cannot be decrypted. ${BYO_KEY_UNREADABLE_REMEDY}`,
+  openai: `Stored OpenAI API key cannot be decrypted. ${BYO_KEY_UNREADABLE_REMEDY}`,
 };
 
 const AZURE_NOT_CONFIGURED_MESSAGE =

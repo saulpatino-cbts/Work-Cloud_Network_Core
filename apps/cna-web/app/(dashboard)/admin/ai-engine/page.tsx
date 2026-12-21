@@ -3,7 +3,7 @@ import Link from "next/link";
 import { setAiEngineAction } from "@/app/(dashboard)/admin/ai-engine/actions";
 import { ByoKeyForm } from "@/app/(dashboard)/admin/ai-engine/byo-key-form";
 import { EgressAckForm } from "@/app/(dashboard)/admin/ai-engine/egress-ack-form";
-import { getAiEngineDashboardState, type AiEngineStatus } from "@/lib/ai-engine";
+import { BYO_EGRESS_DATA, getAiEngineDashboardState, type AiEngineStatus } from "@/lib/ai-engine";
 import { BYO_ENGINES } from "@/lib/ai-engine-rules";
 import { auth } from "@/lib/auth";
 
@@ -76,16 +76,6 @@ const MODE_COPY = {
       "This appliance was deployed with ai_mode = byo-api: no cloud AI service is provisioned. Only providers enabled by the appliance configuration are shown. Their API keys are the only provider secrets entered in the app and are stored encrypted in the database. AI analysis, deliverables, and the copilot chat send customer assessment data over the public internet to the selected third-party provider (Anthropic and/or OpenAI), under the provider account whose key is entered here.",
   },
 } as const;
-
-/** What a BYO completion carries off the appliance (CORE #179, F-01). */
-const BYO_EGRESS_DATA = [
-  "Cloud tenant, subscription, and account identifiers",
-  "VNet/VPC and subnet address ranges, and public IP addresses",
-  "NSG, firewall, and security-group rules, and route tables",
-  "Assessment findings, topology summaries, and statistics",
-  "Excerpts of uploaded documents (up to 8,000 characters each)",
-  "Copilot chat questions and answers",
-] as const;
 
 /**
  * The one other recipient report generation contacts (CORE #179). Only fixed

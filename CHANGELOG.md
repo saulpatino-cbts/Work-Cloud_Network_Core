@@ -56,7 +56,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   2 = refused. Runbook in `.env.example`, rolling and decrypt-only first: add the
   new key to PREVIOUS everywhere, deploy and wait until every web and api replica
   runs it; then make it current with the old
-  key in PREVIOUS (web and api together) and deploy; wait until every old-key
+  key added to PREVIOUS, keeping any earlier decrypt-only key still protecting
+  rows until the final clean scan (web and api together) and deploy; wait until every old-key
   replica is stopped and its in-flight writes have drained; then dry run,
   `--apply`, and a dry run again; remove the old key only when that last run
   exits 0 with `stale=0` and `failed=0`. Client-portal links are signed with a

@@ -221,7 +221,7 @@ revocation procedure; never paste credentials into deployment inputs. **Do not r
 encryption key in place:** values written under the old key become unreadable. Rotate with the
 rolling sequence in the `.env.example` runbook, web and api together: first deploy the new key as
 decrypt-only in `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` and wait until every web and api replica runs it; then make it
-`CREDENTIAL_ENCRYPTION_KEY` with the old key as previous; stop and drain every old-key replica and
+`CREDENTIAL_ENCRYPTION_KEY` with the old key added to previous (keep any earlier decrypt-only key still protecting rows); stop and drain every old-key replica and
 one-off container; run `node credential-tools/scripts/reencrypt-credentials.mjs` (dry run, counts
 only) and then with `--apply` as a one-off container on the web image; and remove the old key only
 once a later re-run exits 0 with `stale=0` and `failed=0` on every field. Rolling the image back

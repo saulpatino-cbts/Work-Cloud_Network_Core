@@ -38,6 +38,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   release pull request, opened once the open High items (#164, #165, #179) are closed.
   The version stays `0.8.0b0` until then.
 
+- **The cosign pin shared by three repositories is recorded once (#257).**
+  `scripts/ci/cosign_pin_manifest.py` names the agreed `COSIGN_VERSION` (v3.1.6)
+  and the eight files that carry it: two here and three in each appliance.
+  `tests/unit/test_cosign_pin_manifest.py` turns red on a core bump that skips the
+  manifest, on a pin in any other workflow, on a duplicate `COSIGN_VERSION` key, and on a `cosign-installer` step whose `cosign-release:` is a literal or missing.
+  `--sibling <checkout>` reads an appliance's last-fetched `origin/main`. It requires
+  `origin` to be exactly that appliance, prints the commit it read, and applies the
+  same rules to every workflow there. It is a local step, deliberately not a CI fetch.
+  It passed on 2026-12-21 against AWS `a43b80c4` and Azure `6ba5fcb3`.
+
 - **A release tag must match the tree before anything is built (`310-release-version`).**
   310 used to build and push an image for any `v*.*.*` tag on any commit. A new
   `preflight` job, holding only `contents: read` and no OIDC token, now runs

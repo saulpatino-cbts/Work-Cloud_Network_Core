@@ -847,6 +847,43 @@ def test_lifespan_exit_survives_a_release_failure(api_main, monkeypatch):
     assert closed.is_set()
 
 
+def test_lifespan_exit_with_a_stalled_db_is_bounded_and_leaves_the_pool_open(
+    api_main, job_lease, monkeypatch
+):
+    """A release stalled in the database must not hang shutdown (CORE #164).
+
+    The final sweep waits at most ``JOB_SIGNAL_RELEASE_TIMEOUT_SECONDS`` and,
+    while the release is still running, does not close the pool under it.
+    """
+    import time
+
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(job_lease, "JOB_SIGNAL_RELEASE_TIMEOUT_SECONDS", 0.2)
+    unblock = threading.Event()
+    started = threading.Event()
+    closed = threading.Event()
+
+    def stalled() -> int:
+        started.set()
+        unblock.wait(10)
+        return 0
+
+    monkeypatch.setattr(api_main, "_reap_stale_jobs", lambda *_a: 0)
+    monkeypatch.setattr(api_main, "_release_owned_jobs", stalled)
+    monkeypatch.setattr(api_main.db, "close_all", closed.set)
+    try:
+        began = time.monotonic()
+        with TestClient(api_main.app):
+            pass
+        elapsed = time.monotonic() - began
+        assert started.is_set()
+        assert elapsed < 5
+        assert not closed.is_set()
+    finally:
+        unblock.set()
+
+
 def test_release_without_database_only_stops_workers(api_main, job_lease, monkeypatch):
     monkeypatch.setattr(api_main, "DATABASE_URL", "", raising=False)
     lease = job_lease.JobLease("job-n", lambda _j: job_lease.LEASE_HELD, interval=3600)

@@ -96,6 +96,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   falls back to its `updatedAt` reaper. No new runtime variable. Findings replacement also
   takes a per-credential advisory lock, SIGTERM releases jobs before uvicorn drains
   background tasks, and AWS discovery checks the lease between accounts and regions.
+  The final shutdown sweep is bounded like the signal path, so a stalled database
+  cannot hang exit. **Upgrade note (one-time):** during the single rolling deploy that
+  introduces this, a still-running older API task writes job rows unconditionally, as
+  it does today, so a discovery started in that window is not protected by the lease.
+  Start no discovery while the API revision is rolling (both appliances' deploy takes
+  minutes); a job caught in the overlap can run twice or end with the older task's
+  status, and running it again afterwards restores a clean result. Every later
+  deploy is new-on-new and fully guarded.
 
 - **`200-build-images` requests a registry token only on `refs/heads/main` (CORE #175).**
   A `workflow_dispatch` from a feature branch used to build, push by digest and sign

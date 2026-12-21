@@ -299,12 +299,20 @@ async def _lifespan(_app: FastAPI):
             logger.exception("shutting down the discovery executor failed")
         if reaper is not None:
             reaper.stop()
-        try:
-            _release_owned_jobs()
-        except Exception:
-            logger.exception("releasing this process's discovery jobs on shutdown failed")
-        # Return every pooled connection to the server on shutdown (T-704).
-        db.close_all()
+        # The final sweep runs off the event loop, bounded like the signal path:
+        # db.py bounds only pool acquisition, not statement execution.
+        if _run_bounded(_release_owned_jobs_on_exit, "job-release-on-exit"):
+            # Return every pooled connection to the server on shutdown (T-704).
+            db.close_all()
+        else:
+            # Closing the pool under a release still in flight would break its
+            # connection; process exit closes the sockets, and any row the
+            # release did not reach is ended by lease expiry on another task.
+            logger.warning(
+                "shutdown: releasing this process's discovery jobs is still running after "
+                "%ss; leaving the connection pool open",
+                job_lease.JOB_SIGNAL_RELEASE_TIMEOUT_SECONDS,
+            )
 
 
 app = FastAPI(title="CNA API", version=_api_version(), lifespan=_lifespan)
@@ -736,6 +744,25 @@ def _release_owned_jobs_quietly() -> None:
         _release_owned_jobs()
     except Exception:
         logger.exception("releasing this process's discovery jobs on a shutdown signal failed")
+
+
+def _release_owned_jobs_on_exit() -> None:
+    try:
+        _release_owned_jobs()
+    except Exception:
+        logger.exception("releasing this process's discovery jobs on shutdown failed")
+
+
+def _run_bounded(target: Callable[[], None], name: str) -> bool:
+    """Run ``target`` on a daemon thread; wait at most ``JOB_SIGNAL_RELEASE_TIMEOUT_SECONDS``.
+
+    Returns True when it finished in time. Used on the event loop at shutdown,
+    where a stalled database statement must not hang the process.
+    """
+    worker = threading.Thread(target=target, name=name, daemon=True)
+    worker.start()
+    worker.join(job_lease.JOB_SIGNAL_RELEASE_TIMEOUT_SECONDS)
+    return not worker.is_alive()
 
 
 def _on_shutdown_signal() -> None:

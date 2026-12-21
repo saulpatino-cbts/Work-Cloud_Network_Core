@@ -13,7 +13,15 @@ import {
 } from "@/lib/storage";
 import { sanitizeBackendDetail } from "@/lib/summarize-error";
 import { apiHeaders } from "@/lib/api-client";
+import {
+  DELETE_LIVE_GENERATION_MESSAGE, createDeliverablesExclusive, deletableWhere, discardBlobUnlessReferenced,
+  finishDeliverable, isLiveGeneration, leaseClaimFields, withDeliverableHeartbeat, writeIfOwned,
+} from "@/lib/job-lease";
+import { FATAL_STEP_ID } from "@/lib/deliverable-failure";
 import { recordAuditEvent } from "@/lib/audit";
+import { checkRateLimit } from "@/lib/rate-limit";
+import { safeErrorFields } from "@/lib/safe-error-log";
+import { aiGenerationNotReadyMessage } from "@/lib/ai-engine-preflight";
 import {
   boundPortalTtlHours,
   portalLinkBase,
@@ -68,6 +76,11 @@ async function getMergedTopologyJson(engagementId: string): Promise<string | nul
 
 // ─── Create Interactive Assessment with AI-generated content ──────────────────
 
+const INTERACTIVE_TYPE = "INTERACTIVE_ASSESSMENT" as const;
+// CORE #164: shown when an interactive assessment is still generating.
+const INTERACTIVE_IN_PROGRESS_MESSAGE =
+  "An interactive assessment is already being generated for this engagement. Wait for it to finish, then generate again.";
+
 // The interactive assessment is the sectioned comprehensive report, so it goes
 // through the same multi-pass orchestrator the deliverables page uses. That is
 // 12+ AI calls, well past the Front Door / Container Apps ingress timeouts, so
@@ -80,44 +93,48 @@ async function runInteractiveAssessmentInBackground(
   ctx: DeliverableContext,
 ): Promise<void> {
   const steps: ProgressUpdate[] = [];
+  // CORE #164: lease-guarded writes — see lib/job-lease.ts.
   const persistProgress = async (update: ProgressUpdate) => {
     const existing = steps.findIndex((s) => s.stepId === update.stepId);
     if (existing >= 0) steps[existing] = update;
     else steps.push(update);
-    await prisma.deliverable
-      .update({
-        where: { id: deliverableId },
-        data: { progressLog: JSON.stringify(steps) },
-      })
-      .catch(() => {}); // progress persistence must never kill the run
+    await writeIfOwned(deliverableId, { progressLog: JSON.stringify(steps) })
+      .catch(() => false); // progress persistence must never kill the run
   };
 
-  try {
-    const content = await generateComprehensiveReport(ctx, persistProgress);
-    const fileName = `interactive_assessment-${Date.now()}.md`;
-    const blobPath = await uploadDeliverable(engagementId, fileName, content).catch(() => null);
-    await prisma.deliverable.update({
-      where: { id: deliverableId },
-      data: { content, blobPath, status: "COMPLETED", progressLog: JSON.stringify(steps) },
-    });
-  } catch (err) {
-    console.error("[runInteractiveAssessmentInBackground][error]", err);
-    const msg = err instanceof Error ? err.message : String(err);
-    const label =
-      msg.includes("401") || msg.includes("PermissionDenied") || msg.includes("lacks the required")
-        ? "Generation failed: the web app is missing the required 'Cognitive Services User' access on the active AI resource."
-        : "Generation failed — the error has been logged. Retry, or contact your administrator if it persists.";
-    await prisma.deliverable
-      .update({
-        where: { id: deliverableId },
-        data: {
-          status: "FAILED",
-          progressLog: JSON.stringify([...steps, { stepId: "fatal", label, status: "failed" }]),
-        },
-      })
-      .catch(() => {});
-  }
+  await withDeliverableHeartbeat(deliverableId, async () => {
+    // Kept in scope for the error path: a completion write that throws after
+    // the upload must not leave the blob orphaned.
+    let blobPath: string | null = null;
+    try {
+      const content = await generateComprehensiveReport(ctx, persistProgress);
+      const fileName = `interactive_assessment-${Date.now()}.md`;
+      blobPath = await uploadDeliverable(engagementId, fileName, content).catch(() => null);
+      const finished = await finishDeliverable(deliverableId, "COMPLETED", {
+        content, blobPath, progressLog: JSON.stringify(steps),
+      });
+      if (!finished) {
+        // Lease lost (row replaced by a newer generation, deleted or reaped).
+        console.warn("[runInteractiveAssessmentInBackground][lease-lost]", deliverableId);
+        if (blobPath) await deleteBlob(blobPath, engagementId).catch(() => {});
+      }
+    } catch (err) {
+      console.error("[runInteractiveAssessmentInBackground][error]", safeErrorFields(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      const label =
+        msg.includes("401") || msg.includes("PermissionDenied") || msg.includes("lacks the required")
+          ? "Generation failed: the web app is missing the required 'Cognitive Services User' access on the active AI resource."
+          : "Generation failed — the error has been logged. Retry, or contact your administrator if it persists.";
+      await finishDeliverable(deliverableId, "FAILED", {
+        progressLog: JSON.stringify([...steps, { stepId: FATAL_STEP_ID, label, status: "failed" }]),
+      }).catch(() => false);
+      if (blobPath) await discardBlobUnlessReferenced(deliverableId, blobPath, engagementId);
+    }
+  });
 }
+
+const INTERACTIVE_ASSESSMENT_RATE_LIMITED_MESSAGE =
+  "Too many assessment requests. Please wait a minute and try again.";
 
 // Create a single INTERACTIVE_ASSESSMENT deliverable record (replaces existing).
 // Returns as soon as the row exists; generation continues in the background.
@@ -131,6 +148,19 @@ export async function createInteractiveAssessment(
   // makes client-visible content in one step — it is a publish, not a draft.
   const gate = await authorizeEngagement(engagementId, "deliverable:publish");
   if (!gate.ok) return { error: denialMessage(gate) };
+
+  // CORE #179 (F-05): a sectioned report is a dozen paid AI calls carrying
+  // assessment data, and it replaces the published one — throttle before any
+  // read or delete. Same 5-per-60s default as deliverable generation.
+  if (!(await checkRateLimit(gate.userId, "createInteractiveAssessment"))) {
+    return { error: INTERACTIVE_ASSESSMENT_RATE_LIMITED_MESSAGE };
+  }
+
+  // CORE #179 (R-1): the published assessment is replaced below and failed
+  // sections become placeholders, so refuse before any read or delete when the
+  // engine cannot run (e.g. BYO without its data-egress acknowledgement).
+  const notReady = await aiGenerationNotReadyMessage("createInteractiveAssessment");
+  if (notReady) return { error: notReady };
 
   const [engagement, findings, documents, existingDeliverables, credentials] = await Promise.all([
     prisma.engagement.findUnique({ where: { id: engagementId } }),
@@ -183,23 +213,30 @@ export async function createInteractiveAssessment(
     })),
   };
 
-  // Replace any previous interactive assessment with a fresh RUNNING row so the
-  // presentation site stays gated until this generation finishes.
-  await prisma.deliverable.deleteMany({
-    where: { engagementId, type: "INTERACTIVE_ASSESSMENT" },
+  // CORE #164: one live interactive generation per engagement. Under the
+  // per-engagement lock (stale rows reaped first), refuse while one is RUNNING;
+  // otherwise replace the previous (terminal) row with a fresh leased RUNNING
+  // row in the same transaction, so the presentation site stays gated until
+  // this generation finishes and a live run's row is never deleted under it.
+  const created = await createDeliverablesExclusive(engagementId, [INTERACTIVE_TYPE], async (tx) => {
+    await tx.deliverable.deleteMany({
+      where: { engagementId, type: INTERACTIVE_TYPE, status: { not: "RUNNING" } },
+    });
+    return tx.deliverable.create({
+      data: {
+        engagementId,
+        type: INTERACTIVE_TYPE,
+        title,
+        status: "RUNNING",
+        progressLog: "[]",
+        publishedAt: new Date(),
+        publishedBy: gate.userId,
+        ...leaseClaimFields(),
+      },
+    });
   });
-
-  const record = await prisma.deliverable.create({
-    data: {
-      engagementId,
-      type: "INTERACTIVE_ASSESSMENT",
-      title,
-      status: "RUNNING",
-      progressLog: "[]",
-      publishedAt: new Date(),
-      publishedBy: gate.userId,
-    },
-  });
+  if (!created.ok) return { error: INTERACTIVE_IN_PROGRESS_MESSAGE };
+  const record = created.value;
 
   after(() => runInteractiveAssessmentInBackground(record.id, engagementId, ctx));
 
@@ -221,9 +258,15 @@ export async function deleteDeliverableFromPortal(formData: FormData) {
   // artifacts are not orphaned in object storage.
   const record = await prisma.deliverable.findFirst({
     where: { id: deliverableId, engagementId },
-    select: { blobPath: true },
+    select: { blobPath: true, status: true, heartbeatAt: true, updatedAt: true },
   });
   if (!record) return;
+  // CORE #164: never delete a live generation under its runner — that would
+  // free the duplicate guard for a concurrent second run. Expired leases may go.
+  if (isLiveGeneration(record)) {
+    console.warn("[deleteDeliverableFromPortal][refused-live]", deliverableId, DELETE_LIVE_GENERATION_MESSAGE);
+    return;
+  }
   // Scope storage cleanup to this authorized engagement on either cloud.
   if (record.blobPath && isBlobStorageAvailable()) {
     try {
@@ -233,7 +276,7 @@ export async function deleteDeliverableFromPortal(formData: FormData) {
     }
   }
 
-  await prisma.deliverable.deleteMany({ where: { id: deliverableId, engagementId } });
+  await prisma.deliverable.deleteMany({ where: { AND: [{ id: deliverableId, engagementId }, deletableWhere()] } });
   revalidatePath(`/engagements/${engagementId}`);
 }
 

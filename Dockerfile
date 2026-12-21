@@ -19,7 +19,7 @@
 # uv, as a stage rather than an inline `COPY --from=<image>`: Dependabot's docker
 # updater only reads `FROM` lines, so this is the line its weekly bump moves.
 # Keep the version in step with the `uv==` pins in 300-test-codebase.yml.
-FROM ghcr.io/astral-sh/uv:0.13.15@sha256:9e1afff0fa28872489c48436636abdb8b81f1a7cb4ad2052e73cb28b834f0027 AS uv
+FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f AS uv
 
 FROM python:3.15.3-slim-trixie@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d AS builder
 
@@ -81,7 +81,10 @@ LABEL org.opencontainers.image.title="CNA Platform" \
       org.opencontainers.image.description="Cloud Network Assessment CLI" \
       org.opencontainers.image.version="${CNA_VERSION}" \
       org.opencontainers.image.source="https://github.com/saulpatino-cbts/Work-Cloud_Network_Core" \
-      org.opencontainers.image.licenses="Proprietary"
+      org.opencontainers.image.licenses="Apache-2.0"
+# licenses (board CORE #184): the repository LICENSE, Apache-2.0. No font file ships in this image: the right to
+# redistribute the CBTS Aeonik typeface is unverified, so it was removed. tests/unit/test_image_licence_label.py
+# pins the label and fails if any font file returns to the tree.
 
 # draw.io desktop CLI + xvfb for headless diagram export (.drawio -> .svg).
 # The wrapper shadows /usr/bin/drawio on PATH and supplies xvfb-run,

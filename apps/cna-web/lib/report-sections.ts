@@ -5,6 +5,7 @@
 // sees data it shouldn't ground on, and per-call context stays small.
 // ──────────────────────────────────────────────────────────────────────────────
 
+import { promptSafeFindingDescription } from "@/lib/discovery-block";
 import { classifyTrafficDirection, type FindingLike } from "@/lib/derive-stat-masters";
 
 export interface ReportFinding extends FindingLike {
@@ -60,10 +61,19 @@ function formatFindings(findings: ReportFinding[], heading: string): string | nu
     if (typeof f.estCostImpact === "number" && f.estCostImpact > 0) {
       lines.push(`  Est. monthly cost impact: $${f.estCostImpact} [VERIFY]`);
     }
-    if (f.description) lines.push(`  Description: ${f.description}`);
+    if (f.description) lines.push(`  Description: ${safeDescription(f)}`);
     if (f.recommendation) lines.push(`  Recommendation: ${f.recommendation}`);
   }
   return lines.join("\n").slice(0, MAX_SLICE_CHARS);
+}
+
+// A finding's description as a prompt may see it. Text that goes into a prompt
+// (the description line, anything a regex extracts from it) comes from this,
+// never the stored text, so a provider message stored by an earlier run cannot
+// reach the model (CORE #312). The selection regexes below only pick findings
+// and copy no text, so they still read the stored description.
+function safeDescription(f: ReportFinding): string {
+  return promptSafeFindingDescription(f.title, f.description);
 }
 
 function byDirection(findings: ReportFinding[], dir: string): ReportFinding[] {
@@ -757,7 +767,7 @@ export const COMPREHENSIVE_SECTIONS: SectionSpec[] = [
       if (!input.findings.length && !defender) return null;
       const lines = ["=== ALL FINDINGS (condensed for framework mapping) ==="];
       for (const f of input.findings) {
-        const text = `${f.title} ${f.description ?? ""} ${f.recommendation ?? ""}`;
+        const text = `${f.title} ${safeDescription(f)} ${f.recommendation ?? ""}`;
         const frameworks = text.match(new RegExp(FRAMEWORK_RE.source, "gi"));
         lines.push(`- [${f.severity}] ${f.title} (${f.category})${frameworks?.length ? ` — frameworks: ${[...new Set(frameworks)].join(", ")}` : ""}`);
       }

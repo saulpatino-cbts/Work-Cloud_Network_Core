@@ -7,10 +7,20 @@ import { GenerateDeliverableForm } from "./generate-form";
 import { DeliverableProgress } from "./deliverable-progress";
 import { ConfirmSubmitButton } from "@/components/ui/confirm-submit-button";
 import { isBlobStorageAvailable, STORAGE_UNAVAILABLE_UI_NOTE } from "@/lib/storage";
+import { reapStaleDeliverables } from "@/lib/job-lease";
 
 interface PageProps {
   params: Promise<{ id: string }>;
 }
+
+const DELIVERABLE_LIST_SELECT = {
+  id: true,
+  title: true,
+  type: true,
+  status: true,
+  createdAt: true,
+  publishedAt: true,
+} as const;
 
 const TYPE_META: Record<string, { label: string; icon: string; audience: string }> = {
   COMPREHENSIVE_ASSESSMENT: {
@@ -60,14 +70,7 @@ export default async function AssessmentsPage({ params }: PageProps) {
       members: true,
       deliverables: {
         orderBy: { createdAt: "desc" },
-        select: {
-          id: true,
-          title: true,
-          type: true,
-          status: true,
-          createdAt: true,
-          publishedAt: true,
-        },
+        select: DELIVERABLE_LIST_SELECT,
       },
       findings: { select: { id: true } },
     },
@@ -75,7 +78,19 @@ export default async function AssessmentsPage({ params }: PageProps) {
   if (!engagement) notFound();
   await requireEngagement(id, "engagement:readInternal");
 
-  const { deliverables, findings } = engagement;
+  const { findings } = engagement;
+  let { deliverables } = engagement;
+
+  // CORE #164: a generation whose runner died (web restart) is reaped to FAILED
+  // here, so the list never shows a run spinning forever.
+  const reaped = await reapStaleDeliverables({ engagementId: id }).catch(() => 0);
+  if (reaped > 0) {
+    deliverables = await prisma.deliverable.findMany({
+      where: { engagementId: id },
+      orderBy: { createdAt: "desc" },
+      select: DELIVERABLE_LIST_SELECT,
+    });
+  }
 
   // Generated assessment blobs use the configured Azure or S3 backend.
   const storageAvailable = isBlobStorageAvailable();

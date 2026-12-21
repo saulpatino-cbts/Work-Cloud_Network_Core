@@ -1,5 +1,6 @@
 import { prisma } from "@/lib/prisma";
 import { requireEngagement } from "@/lib/engagement-authz";
+import { normalizeApplianceCloud } from "@/lib/ai-engine-rules";
 import { notFound } from "next/navigation";
 import Link from "next/link";
 import { StatusBadge } from "@/components/ui/status-badge";
@@ -25,15 +26,22 @@ const COST_CATEGORY_RE = /cost|finops|optimi[sz]ation|spend/i;
 export default async function FinOpsPage({ params }: PageProps) {
   const { id } = await params;
 
+  await requireEngagement(id, "engagement:readInternal");
+
+  if (normalizeApplianceCloud(process.env.CNA_APPLIANCE_CLOUD) === "aws") {
+    return (
+      <EmptyState title="AWS network costs are not available here">
+        This FinOps view does not display AWS spend or AWS network cost estimates.
+        Review billed costs directly in AWS Cost Explorer if you have billing access.
+      </EmptyState>
+    );
+  }
+
   const engagement = await prisma.engagement.findUnique({
     where: { id },
-    include: {
-      members: true,
-      findings: { orderBy: [{ severity: "asc" }, { category: "asc" }] },
-    },
+    select: { findings: { orderBy: [{ severity: "asc" }, { category: "asc" }] } },
   });
   if (!engagement) notFound();
-  await requireEngagement(id, "engagement:readInternal");
 
   const { topology, jobDate } = await getMergedTopology(id);
   const subs = (topology?.subscriptions ?? []) as unknown as FinOpsSubscription[];

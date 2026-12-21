@@ -34,6 +34,8 @@ const mocks = vi.hoisted(() => ({
   setActiveAiEngine: vi.fn(),
   setByoApiKey: vi.fn(),
   clearByoApiKey: vi.fn(),
+  setByoDataEgressAck: vi.fn(),
+  clearByoDataEgressAck: vi.fn(),
   checkRateLimit: vi.fn(),
   fetch: vi.fn(),
 }));
@@ -64,9 +66,17 @@ vi.mock("@/lib/ai-engine", () => ({
   setActiveAiEngine: mocks.setActiveAiEngine,
 }));
 vi.mock("@/lib/ai-byo-credentials", () => ({
+  BYO_ACK_STALE_MESSAGE: "stale ack",
+  ByoAckStaleError: class extends Error {
+    constructor() {
+      super("stale ack");
+    }
+  },
   ByoKeyRejectedError: class extends Error {},
   setByoApiKey: mocks.setByoApiKey,
   clearByoApiKey: mocks.clearByoApiKey,
+  setByoDataEgressAck: mocks.setByoDataEgressAck,
+  clearByoDataEgressAck: mocks.clearByoDataEgressAck,
 }));
 vi.mock("@/lib/crypto", () => ({ encrypt: (v: string) => `enc:${v}`, decrypt: (v: string) => v }));
 vi.mock("@/lib/blob", () => ({ deleteBlob: vi.fn(), uploadDeliverable: vi.fn() }));
@@ -93,8 +103,10 @@ vi.mock("next/navigation", () => ({
 
 import {
   clearByoApiKeyAction,
+  clearByoDataEgressAckAction,
   setAiEngineAction,
   setByoApiKeyAction,
+  setByoDataEgressAckAction,
 } from "../app/(dashboard)/admin/ai-engine/actions";
 import {
   addAwsCredential,
@@ -276,6 +288,188 @@ describe("admin AI-engine actions refuse a non-admin and record it", () => {
       targetId: "ai.engine.active",
       metadata: { engine: "anthropic" },
     });
+  });
+});
+
+// ── CORE #179: data-egress acknowledgement and key-probe throttle ────────────
+
+function signedInAsAdmin(): void {
+  mocks.auth.mockResolvedValue({
+    user: { id: "user-a", email: "admin@example.invalid", role: "ADMIN" },
+  });
+}
+
+describe("BYO data-egress acknowledgement is admin-only and audited", () => {
+  it("records a refused acknowledgement and writes no setting", async () => {
+    signedInAsClient();
+    const form = new FormData();
+    form.set("confirm", "yes");
+
+    await expect(setByoDataEgressAckAction(null, form)).rejects.toThrow(
+      "Only admins can acknowledge AI data egress.",
+    );
+
+    expect(mocks.setByoDataEgressAck).not.toHaveBeenCalled();
+    expect(auditRow()).toMatchObject({
+      action: "ai.byo-egress-ack.set",
+      outcome: "failure",
+      actorId: "user-b",
+      targetType: "AppSetting",
+      targetId: "ai.byo.dataEgressAck",
+    });
+  });
+
+  it("records a refused withdrawal and clears nothing", async () => {
+    signedInAsClient();
+
+    await expect(clearByoDataEgressAckAction()).rejects.toThrow(
+      "Only admins can acknowledge AI data egress.",
+    );
+
+    expect(mocks.clearByoDataEgressAck).not.toHaveBeenCalled();
+    expect(auditRow()).toMatchObject({
+      action: "ai.byo-egress-ack.clear",
+      outcome: "failure",
+      targetId: "ai.byo.dataEgressAck",
+    });
+  });
+
+  it("requires the confirmation box before recording anything", async () => {
+    signedInAsAdmin();
+
+    const result = await setByoDataEgressAckAction(null, new FormData());
+
+    expect(result).toEqual({ error: "Tick the confirmation box first." });
+    expect(mocks.setByoDataEgressAck).not.toHaveBeenCalled();
+    expect(mocks.auditCreate).not.toHaveBeenCalled();
+  });
+
+  it("records the admin's acknowledgement with one success row", async () => {
+    signedInAsAdmin();
+    mocks.setByoDataEgressAck.mockResolvedValue({
+      actorId: "user-a",
+      actorEmail: "admin@example.invalid",
+      acknowledgedAt: "2026-01-02T03:04:05.000Z",
+      providers: ["anthropic"],
+      credentialVersion: "version-1",
+    });
+    const form = new FormData();
+    form.set("confirm", "yes");
+    form.set("providers", "anthropic");
+    form.set("credentialVersion", "version-1");
+
+    const result = await setByoDataEgressAckAction(null, form);
+
+    expect(result).toEqual({ success: "Data-egress acknowledgement recorded." });
+    expect(mocks.setByoDataEgressAck).toHaveBeenCalledWith("user-a", "admin@example.invalid", {
+      providers: ["anthropic"],
+      credentialVersion: "version-1",
+    });
+    expect(auditRow()).toMatchObject({
+      action: "ai.byo-egress-ack.set",
+      outcome: "success",
+      actorId: "user-a",
+      targetId: "ai.byo.dataEgressAck",
+      metadata: { acknowledgedAt: "2026-01-02T03:04:05.000Z", providers: "anthropic", ackBinding: "version-1" },
+    });
+  });
+
+  it.each([
+    ["no displayed binding", {}],
+    ["an unknown provider", { providers: "anthropic,unknown", credentialVersion: "version-1" }],
+  ])("refuses an acknowledgement with %s and records nothing (CORE #179)", async (_label, fields) => {
+    signedInAsAdmin();
+    const form = new FormData();
+    form.set("confirm", "yes");
+    for (const [key, value] of Object.entries(fields)) form.set(key, value);
+
+    const result = await setByoDataEgressAckAction(null, form);
+
+    expect(result).toEqual({ error: "stale ack" });
+    expect(mocks.setByoDataEgressAck).not.toHaveBeenCalled();
+    expect(mocks.auditCreate).not.toHaveBeenCalled();
+  });
+
+  it("refuses when the configuration changed since the page loaded (CORE #179)", async () => {
+    signedInAsAdmin();
+    const { ByoAckStaleError } = await import("@/lib/ai-byo-credentials");
+    mocks.setByoDataEgressAck.mockRejectedValue(new ByoAckStaleError());
+    const form = new FormData();
+    form.set("confirm", "yes");
+    form.set("providers", "anthropic");
+    form.set("credentialVersion", "version-0");
+
+    const result = await setByoDataEgressAckAction(null, form);
+
+    expect(result).toEqual({ error: "stale ack" });
+    expect(mocks.auditCreate).not.toHaveBeenCalled();
+  });
+
+  it("records the admin's withdrawal with one success row", async () => {
+    signedInAsAdmin();
+
+    await clearByoDataEgressAckAction();
+
+    expect(mocks.clearByoDataEgressAck).toHaveBeenCalledTimes(1);
+    expect(auditRow()).toMatchObject({
+      action: "ai.byo-egress-ack.clear",
+      outcome: "success",
+      actorId: "user-a",
+      targetId: "ai.byo.dataEgressAck",
+    });
+  });
+});
+
+describe("BYO key save is throttled before the provider probe", () => {
+  it("refuses a rate-limited admin without probing or saving the key", async () => {
+    signedInAsAdmin();
+    mocks.checkRateLimit.mockResolvedValue(false);
+    const form = new FormData();
+    form.set("provider", "anthropic");
+    form.set("apiKey", "not-a-real-key");
+
+    const result = await setByoApiKeyAction(null, form);
+
+    expect(result?.error).toMatch(/Too many key verification attempts/);
+    expect(mocks.checkRateLimit).toHaveBeenCalledWith("user-a", "byoKeyProbe", 5, 15 * 60_000);
+    expect(mocks.setByoApiKey).not.toHaveBeenCalled();
+    expect(mocks.auditCreate).not.toHaveBeenCalled();
+  });
+
+  it("probes and saves when the admin is within budget", async () => {
+    signedInAsAdmin();
+    const form = new FormData();
+    form.set("provider", "anthropic");
+    form.set("apiKey", "not-a-real-key");
+    mocks.setByoApiKey.mockResolvedValue({ ackWithdrawn: false });
+
+    const result = await setByoApiKeyAction(null, form);
+
+    expect(result?.success).toMatch(/^Key saved and verified\. Record the data-egress acknowledgement again/);
+    expect(mocks.setByoApiKey).toHaveBeenCalledWith("anthropic", "not-a-real-key", "user-a");
+    // No acknowledgement existed, so only the key save is audited.
+    expect(mocks.auditCreate).toHaveBeenCalledTimes(1);
+    expect(auditRow()).toMatchObject({ action: "ai.byo-key.save" });
+  });
+
+  it("audits the acknowledgement withdrawal when a key save removed one (CORE #179, R-2)", async () => {
+    signedInAsAdmin();
+    const form = new FormData();
+    form.set("provider", "anthropic");
+    form.set("apiKey", "not-a-real-key");
+    mocks.setByoApiKey.mockResolvedValue({ ackWithdrawn: true });
+
+    await setByoApiKeyAction(null, form);
+
+    const rows = mocks.auditCreate.mock.calls.map((c) => (c[0] as { data: Record<string, unknown> }).data);
+    expect(rows.map((r) => r.action)).toEqual(["ai.byo-key.save", "ai.byo-egress-ack.clear"]);
+    expect(rows[1]).toMatchObject({
+      actorId: "user-a",
+      targetType: "AppSetting",
+      targetId: "ai.byo.dataEgressAck",
+      metadata: { reason: "key-change", provider: "anthropic" },
+    });
+    expect(JSON.stringify(rows)).not.toContain("not-a-real-key");
   });
 });
 

@@ -1,4 +1,5 @@
 import { authorizeEngagement, requireSession } from "@/lib/engagement-authz";
+import { discoveryReapOutcome, reapStaleDiscoveryJobs } from "@/lib/discovery-jobs";
 import { prisma } from "@/lib/prisma";
 import { NextResponse } from "next/server";
 
@@ -13,21 +14,22 @@ export async function GET(
 
   const { jobId } = await params;
 
-  const job = await prisma.discoveryJob.findUnique({
-    where: { id: jobId },
-    select: {
-      id: true,
-      engagementId: true,
-      status: true,
-      startedAt: true,
-      completedAt: true,
-      findingsCount: true,
-      errorMessage: true,
-      progressLog: true,
-      topologyJson: true,
-      updatedAt: true,
-    },
-  });
+  const jobSelect = {
+    id: true,
+    engagementId: true,
+    status: true,
+    startedAt: true,
+    completedAt: true,
+    findingsCount: true,
+    errorMessage: true,
+    progressLog: true,
+    cancelRequestedAt: true,
+    heartbeatAt: true,
+    createdAt: true,
+    topologyJson: true,
+    updatedAt: true,
+  } as const;
+  let job = await prisma.discoveryJob.findUnique({ where: { id: jobId }, select: jobSelect });
 
   if (!job) {
     return NextResponse.json({ error: "Not found" }, { status: 404 });
@@ -37,6 +39,15 @@ export async function GET(
   const gate = await authorizeEngagement(job.engagementId, "engagement:readInternal", caller);
   if (!gate.ok) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+  }
+
+  // CORE #164: a job whose runner died is expired here (conditionally, scoped to
+  // this job) so polling always reaches a terminal state.
+  if (discoveryReapOutcome(job) && (await reapStaleDiscoveryJobs({ id: jobId }).catch(() => 0)) > 0) {
+    job = await prisma.discoveryJob.findUnique({ where: { id: jobId }, select: jobSelect });
+    if (!job) {
+      return NextResponse.json({ error: "Not found" }, { status: 404 });
+    }
   }
 
   // Topology summary — parsed from stored AzureTopology JSON (COMPLETED jobs only)
@@ -144,15 +155,16 @@ export async function GET(
     findingsCount: job.findingsCount,
     errorMessage: job.errorMessage,
     progressLog: job.progressLog,
+    cancelRequestedAt: job.cancelRequestedAt,
     updatedAt: job.updatedAt,
     topologySummary,
     findingsBySeverity,
   };
 
   // Active jobs: allow brief CDN/browser caching (5s) to reduce polling pressure.
-  // Terminal states (COMPLETED/FAILED): no-store so the UI always reads final state.
+  // Terminal states (COMPLETED/FAILED/CANCELLED): no-store so the UI always reads final state.
   const cacheControl =
-    job.status === "COMPLETED" || job.status === "FAILED"
+    job.status === "COMPLETED" || job.status === "FAILED" || job.status === "CANCELLED"
       ? "no-store"
       : "public, max-age=5, stale-while-revalidate=10";
 

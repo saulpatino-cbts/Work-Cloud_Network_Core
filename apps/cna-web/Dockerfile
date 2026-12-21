@@ -14,13 +14,13 @@
 # Deliberately NOT given PUBLISH_CACHE_BUST: the artifact is immutable at its
 # digest, so rebuilding the layer every run would re-download 54 MiB for a
 # byte-identical result.
-FROM node:26.15.0-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS drawio-webapp
+FROM node:26.15.1-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS drawio-webapp
 WORKDIR /src
 COPY scripts/drawio-webapp.pin.mjs scripts/fetch-drawio-webapp.mjs ./scripts/
 RUN node scripts/fetch-drawio-webapp.mjs /drawio
 
 # ── Stage 1: deps ────────────────────────────────────────────────────────────
-FROM node:26.15.0-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS deps
+FROM node:26.15.1-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS deps
 WORKDIR /app
 
 # Install native build tools (needed by some optional Prisma packages).
@@ -44,7 +44,7 @@ RUN npm ci --legacy-peer-deps
 # --legacy-peer-deps as in the deps stage above; `npm ci` is lockfile-only and
 # fails rather than silently re-resolving, so this tree and the deps tree are
 # the same resolution minus the dev set.
-FROM node:26.15.0-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS prod-deps
+FROM node:26.15.1-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS prod-deps
 WORKDIR /app
 
 RUN apk add --no-cache libc6-compat
@@ -53,7 +53,7 @@ COPY package.json package-lock.json* ./
 RUN npm ci --omit=dev --legacy-peer-deps
 
 # ── Stage 3: builder ─────────────────────────────────────────────────────────
-FROM node:26.15.0-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS builder
+FROM node:26.15.1-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS builder
 WORKDIR /app
 
 COPY --from=deps /app/node_modules ./node_modules
@@ -75,7 +75,9 @@ RUN npm run build
 # Standalone image used exclusively to run `prisma migrate deploy` once per
 # deployment (via workflow 210). Keeping CLI deps out of the runtime image avoids
 # chasing Prisma's transitive dep tree (effect, fast-check, etc.) across upgrades.
-FROM node:26.15.0-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS migrator
+FROM node:26.15.1-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS migrator
+# Licence statement (board CORE #184; tests/unit/test_image_licence_label.py): Apache-2.0, the repository LICENSE.
+LABEL org.opencontainers.image.licenses="Apache-2.0"
 WORKDIR /app
 
 # Alpine's security updates first (`apk upgrade`, deliberate: TODO.md T-727, which reverses T-702's "no upgrade"
@@ -138,7 +140,9 @@ USER nextjs
 CMD ["./prisma/migrate.sh"]
 
 # ── Stage 5: runner ──────────────────────────────────────────────────────────
-FROM node:26.15.0-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS runner
+FROM node:26.15.1-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS runner
+# Licence statement (board CORE #184; tests/unit/test_image_licence_label.py): Apache-2.0, the repository LICENSE; no font file ships.
+LABEL org.opencontainers.image.licenses="Apache-2.0"
 WORKDIR /app
 
 ENV NODE_ENV=production
@@ -181,7 +185,25 @@ COPY --from=builder --chown=nextjs:nodejs /app/.next/static    ./app/.next/stati
 COPY --from=builder /app/node_modules/.prisma ./node_modules/.prisma
 COPY --from=builder /app/node_modules/@prisma ./node_modules/@prisma
 
+# Entrypoint, opt-in TLS and health probe (CORE #251). Owned by root and not
+# writable by the nextjs user: the process that serves requests cannot rewrite
+# the code that decides whether it speaks TLS. No certificate or key is baked
+# in; one is generated at container start when CNA_WEB_TLS_MODE=self-signed.
+COPY --from=builder /app/runtime/start.mjs /app/runtime/tls.mjs /app/runtime/healthcheck.mjs ./runtime/
+
 RUN chown -R nextjs:nodejs ./node_modules/.prisma ./node_modules/@prisma
+
+# Credential re-encrypt job (CORE #165, DATA-006), run after a key rotation as a
+# one-off container on this image with the web container's env:
+#   node credential-tools/scripts/reencrypt-credentials.mjs           (dry run)
+#   node credential-tools/scripts/reencrypt-credentials.mjs --apply   (rewrite)
+# It runs here, not in the migrator, because this image already holds the
+# keyring and the app's DATABASE_URL, while the migrator holds the DB-owner
+# credential and no key. Node runs lib/crypto.ts directly (type stripping), so
+# the job uses the very module the app encrypts with. Root-owned: readable, but
+# not writable, by the nextjs user.
+COPY --from=builder /app/lib/crypto.ts /app/lib/credential-reencrypt.ts ./credential-tools/lib/
+COPY --from=builder /app/scripts/reencrypt-credentials.mjs ./credential-tools/scripts/
 
 # Commit the image was built from (200-build-images passes github.sha). The web
 # tier compares it with the newest published build (Admin → Updates); empty
@@ -197,9 +219,13 @@ EXPOSE 3000
 # /api/health endpoint rather than "/", which triggers a full auth() DB session
 # lookup and RSC render on every check (IMG-009). Pass on status < 500 so a 503
 # (DB down) still counts as "process alive" for liveness. Uses node (no curl in
-# the runtime image).
+# the runtime image), over HTTP — or HTTPS when CNA_WEB_TLS_MODE=self-signed, so
+# the probe exercises the listener the ingress uses (CORE #251).
 HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
-    CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/api/health').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))"
+    CMD ["node", "runtime/healthcheck.mjs"]
 
-# server.js lives at /app/app/server.js due to outputFileTracingRoot path mirroring.
-CMD ["node", "app/server.js"]
+# runtime/start.mjs loads the standalone server (/app/app/server.js, due to
+# outputFileTracingRoot path mirroring) unchanged when CNA_WEB_TLS_MODE is unset
+# or `off`; with `self-signed` it generates a per-start certificate in memory and
+# terminates TLS on PORT in front of it (design note in runtime/tls.mjs, CORE #251).
+CMD ["node", "runtime/start.mjs"]

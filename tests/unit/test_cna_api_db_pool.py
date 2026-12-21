@@ -351,3 +351,26 @@ def test_lifespan_shutdown_closes_the_pool(api_main, db, fake_pool, monkeypatch)
             pass
         assert fake_pool.instances and not fake_pool.instances[0].closed
     assert fake_pool.instances[0].closed is True
+
+
+def test_lifespan_is_not_blocked_by_the_byo_ack_startup_check(api_main, db, monkeypatch):
+    """PR #305 review: the BYO ack withdrawal runs off the event loop under an
+    overall timeout, so a held row lock cannot block api startup."""
+    from fastapi.testclient import TestClient
+
+    chat = sys.modules["routers.chat"]
+    release = threading.Event()
+
+    def blocked():
+        release.wait(5)
+        return True
+
+    monkeypatch.setattr(chat, "withdraw_byo_ack_on_startup", blocked)
+    monkeypatch.setattr(chat, "BYO_ACK_STARTUP_TIMEOUT_SECONDS", 0.05)
+    started = time.monotonic()
+    try:
+        with TestClient(api_main.app):
+            elapsed = time.monotonic() - started
+    finally:
+        release.set()
+    assert elapsed < 2

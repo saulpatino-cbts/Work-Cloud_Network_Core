@@ -39,4 +39,31 @@ describe("cloud-aware error summaries", () => {
     expect(summarizeErrorText(`${longLine}\nraw details`, cloud)).toBe(`${longLine.slice(0, 220)}…`);
     expect(sanitizeBackendDetail(" \n ", "Fallback", cloud)).toBe("Fallback");
   });
+
+  // CORE #312: block_reason now holds "<category>: <static remediation>" instead
+  // of provider text; reasons stored by earlier runs are still free text.
+  it("maps the access_denied category to the canonical Azure advice", () => {
+    const reason =
+      "access_denied: Grant the service principal the Reader role on this subscription, then re-run discovery. Affected collectors: vnets: access_denied.";
+    expect(summarizeErrorText(reason, "azure")).toBe(
+      `Access denied by Azure — grant the service principal ${AZURE_DISCOVERY_REQUIRED_ROLE} on this subscription, then re-run discovery.`,
+    );
+  });
+
+  it("maps the access_denied category to the canonical AWS advice", () => {
+    const summary = summarizeErrorText("access_denied: Grant the discovery role read access.", "aws");
+    expect(summary).toContain("Access denied by AWS");
+  });
+
+  it("shows other categories as their stored first line", () => {
+    const reason = "throttled: Azure throttled the requests; re-run discovery later. Affected collectors: vnets: throttled.";
+    expect(summarizeErrorText(reason, "azure")).toBe(reason);
+  });
+
+  it("still renders free-text reasons stored by earlier runs", () => {
+    expect(summarizeErrorText("Network client creation failed: timeout\ntrace", "azure")).toBe(
+      "Network client creation failed: timeout",
+    );
+    expect(summarizeErrorText("AuthorizationFailed: legacy text", "azure")).toContain("Access denied by Azure");
+  });
 });

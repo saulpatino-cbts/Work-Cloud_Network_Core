@@ -11,6 +11,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Raw provider error text no longer reaches stored or displayed discovery
+  data (CORE #312).** AWS `Error.Message` and Azure `HttpResponseError` text can
+  carry account and subscription ids, ARNs, policy fragments and request ids, and
+  discovery copied it into a region's or subscription's `block_reason`, into
+  `collection_error` on metrics and BGP items, and into progress-log lines the web
+  tier shows. Those fields now hold a fixed category (`access_denied`,
+  `opt_in_required`, `throttled`, `other`) plus static remediation text, defined
+  in `cna/modules/network/discovery/provider_errors.py` with per-provider
+  remediation constants; the raw text goes to the server-side logger only. The
+  AWS `AuthFailure` exception no longer quotes AWS's message either. The web
+  summary maps the `access_denied` category to the existing access-denied advice,
+  and free-text reasons stored by earlier runs still render as before. Azure
+  `CNAAuthError` messages are unchanged: they are exceptions, not stored fields,
+  and the API sanitizes them before persisting.
+
 - **Stored credentials can now be re-keyed: versioned keyring and re-encrypt job
   (CORE #165, T-707, DATA-006).** One static `CREDENTIAL_ENCRYPTION_KEY` meant a
   rotation left every stored cloud credential (`CloudCredential.spSecretEnc`,

@@ -139,7 +139,7 @@ from auth import BearerTokenMiddleware  # noqa: E402, I001
 import db  # noqa: E402, I001
 import job_lease  # noqa: E402, I001
 from routers.chat import router as chat_router  # noqa: E402, I001
-from routers.chat import withdraw_byo_ack_on_startup  # noqa: E402
+from routers.chat import withdraw_byo_ack_on_startup_bounded  # noqa: E402
 from routers.metrics import rebuild_metrics  # noqa: E402
 from routers.metrics import router as metrics_router  # noqa: E402
 from routers.reports import router as reports_router  # noqa: E402
@@ -316,8 +316,8 @@ async def _lifespan(_app: FastAPI):
         logger.exception("startup stale-job reaper failed")
     # CORE #179 (PR #305 review): a provider-set change withdraws the BYO
     # data-egress acknowledgement even if no chat reads it before a revert.
-    # Best effort and self-guarded: never blocks startup.
-    withdraw_byo_ack_on_startup()
+    # Best effort, off the event loop and time-bounded: never blocks startup.
+    await withdraw_byo_ack_on_startup_bounded()
     reaper: job_lease.PeriodicReaper | None = None
     if DATABASE_URL:
         reaper = job_lease.PeriodicReaper(_reap_stale_jobs, job_lease.JOB_REAP_INTERVAL_SECONDS)

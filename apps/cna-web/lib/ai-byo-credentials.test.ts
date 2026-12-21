@@ -16,6 +16,7 @@ vi.mock("./prisma", () => ({
       upsert: vi.fn(),
     },
     $transaction: vi.fn(),
+    $queryRaw: vi.fn(),
   },
 }));
 
@@ -42,6 +43,7 @@ import { BYO_PROBE_BUDGET } from "./ai-provider-clients";
 import type { ByoProvider } from "./ai-engine-rules";
 
 import {
+  BYO_ACK_WITHDRAW_ATTEMPTS,
   BYO_ACK_STALE_MESSAGE,
   BYO_DATA_EGRESS_ACK_KEY,
   ByoAckStaleError,
@@ -544,6 +546,10 @@ describe("a provider-set change durably withdraws the acknowledgement (PR #305 r
       rows.delete(args.where.key);
       return { count: 1 };
     }) as never);
+    // Interactive transaction: the guarded delete runs inside one, after the
+    // SET LOCAL timeouts (PR #305 review).
+    vi.mocked(prisma.$transaction).mockImplementation((async (fn: (tx: unknown) => unknown) =>
+      fn({ $queryRaw: prisma.$queryRaw, appSetting })) as never);
   }
 
   beforeEach(() => {
@@ -629,13 +635,57 @@ describe("a provider-set change durably withdraws the acknowledgement (PR #305 r
     );
   });
 
-  it("writes no audit row when the guarded delete removed nothing", async () => {
+  it("writes no audit row, and gives up after a bounded number of attempts, when the guarded delete never matches", async () => {
     installStore({ "ai.byo.anthropic.apiKey": ANTHROPIC_BLOB, [ACK_KEY]: ANTHROPIC_ACK });
     process.env.CNA_BYO_AI_PROVIDERS = '["anthropic","openai"]';
-    appSetting.deleteMany.mockResolvedValueOnce({ count: 0 } as never);
+    appSetting.deleteMany.mockResolvedValue({ count: 0 } as never);
     await getByoDataEgressAck();
-    expect(appSetting.deleteMany).toHaveBeenCalledTimes(1);
+    expect(BYO_ACK_WITHDRAW_ATTEMPTS).toBe(3);
+    expect(appSetting.deleteMany).toHaveBeenCalledTimes(3);
     expect(audit.recordAuditEvent).not.toHaveBeenCalled();
+    expect(console.warn).toHaveBeenCalledWith("[byo-ack] withdrawal gave up after 3 attempts: the ack kept changing");
+  });
+
+  it("retries the withdrawal when a re-encrypt rebind lands between the read and the delete", async () => {
+    installStore({ "ai.byo.anthropic.apiKey": ANTHROPIC_BLOB, [ACK_KEY]: ANTHROPIC_ACK });
+    process.env.CNA_BYO_AI_PROVIDERS = '["anthropic","openai"]';
+    const rebound = JSON.stringify({ ...JSON.parse(ANTHROPIC_ACK), credentialVersion: "rebound" });
+    const read = appSetting.findMany.getMockImplementation()!;
+    appSetting.findMany.mockImplementationOnce((async (args: never) => {
+      const snapshot = await read(args);
+      rows.set(ACK_KEY, { key: ACK_KEY, value: rebound, updatedAt: new Date("2026-01-03T00:00:00Z") });
+      return snapshot;
+    }) as never);
+
+    await expect(getByoDataEgressAck()).resolves.toBeNull();
+
+    expect(rows.has(ACK_KEY)).toBe(false);
+    expect(appSetting.deleteMany).toHaveBeenCalledTimes(2);
+    expect(appSetting.deleteMany).toHaveBeenLastCalledWith({
+      where: { key: ACK_KEY, value: rebound, updatedAt: new Date("2026-01-03T00:00:00Z") },
+    });
+    expect(audit.recordAuditEvent).toHaveBeenCalledTimes(1);
+  });
+
+  it("runs the guarded delete under local lock and statement timeouts", async () => {
+    installStore({ "ai.byo.anthropic.apiKey": ANTHROPIC_BLOB, [ACK_KEY]: ANTHROPIC_ACK });
+    process.env.CNA_BYO_AI_PROVIDERS = '["anthropic","openai"]';
+    await getByoDataEgressAck();
+    expect(prisma.$transaction).toHaveBeenCalledWith(expect.any(Function), { timeout: 10_000 });
+    expect(prisma.$queryRaw).toHaveBeenCalledTimes(1);
+    const [sql, ...values] = vi.mocked(prisma.$queryRaw).mock.calls[0] as unknown as [TemplateStringsArray, ...unknown[]];
+    expect(sql.join("?")).toBe("SELECT set_config('lock_timeout', ?, true), set_config('statement_timeout', ?, true)");
+    expect(values).toEqual(["5000ms", "5000ms"]);
+    expect(rows.has(ACK_KEY)).toBe(false);
+  });
+
+  it("treats a lock timeout as a failed withdrawal: the ack is still refused", async () => {
+    installStore({ "ai.byo.anthropic.apiKey": ANTHROPIC_BLOB, [ACK_KEY]: ANTHROPIC_ACK });
+    process.env.CNA_BYO_AI_PROVIDERS = '["anthropic","openai"]';
+    class LockNotAvailable extends Error {}
+    appSetting.deleteMany.mockRejectedValueOnce(new LockNotAvailable("canceling statement due to lock timeout"));
+    await expect(getByoDataEgressAck()).resolves.toBeNull();
+    expect(console.warn).toHaveBeenCalledWith("[byo-ack] withdrawal failed:", "LockNotAvailable");
   });
 
   it("writes no audit row when the ack matches the current set", async () => {

@@ -289,22 +289,68 @@ export const ACK_WITHDRAWN_BY_BYO_DISABLED = "byo-disabled";
 export const SYSTEM_AUDIT_ROLE = "system";
 /** Upper bound on the startup withdrawal, so an unreachable database cannot delay boot. */
 export const BYO_ACK_STARTUP_TIMEOUT_MS = 5_000;
+/**
+ * Local lock and statement timeouts on the guarded delete (PR #305 review), so
+ * a held row lock fails the withdrawal instead of hanging a request. Same values
+ * as BYO_ACK_LOCK_TIMEOUT_MS / BYO_ACK_STATEMENT_TIMEOUT_MS in
+ * apps/cna-api/routers/chat.py.
+ */
+export const BYO_ACK_LOCK_TIMEOUT_MS = 5_000;
+export const BYO_ACK_STATEMENT_TIMEOUT_MS = 5_000;
+/** Prisma's own bound on the delete transaction; above the statement timeout. */
+export const BYO_ACK_DELETE_TRANSACTION_TIMEOUT_MS = 10_000;
+/**
+ * Guarded-delete attempts while the ack keeps changing under the withdrawal
+ * (for example a re-encrypt rebind) but still names another provider set.
+ * Same as BYO_ACK_WITHDRAW_ATTEMPTS in apps/cna-api/routers/chat.py.
+ */
+export const BYO_ACK_WITHDRAW_ATTEMPTS = 3;
+
+type AckRow = { value: string | null; updatedAt?: Date | null } | null | undefined;
+
+/** The guarded delete, under SET LOCAL lock and statement timeouts. */
+async function deleteAckRowIfUnchanged(row: { value: string; updatedAt: Date }): Promise<number> {
+  return prisma.$transaction(
+    async (tx) => {
+      // set_config(..., true) is SET LOCAL: it ends with this transaction.
+      await tx.$queryRaw`SELECT set_config('lock_timeout', ${`${BYO_ACK_LOCK_TIMEOUT_MS}ms`}, true), set_config('statement_timeout', ${`${BYO_ACK_STATEMENT_TIMEOUT_MS}ms`}, true)`;
+      const { count } = await tx.appSetting.deleteMany({
+        where: { key: BYO_DATA_EGRESS_ACK_KEY, value: row.value, updatedAt: row.updatedAt },
+      });
+      return count;
+    },
+    { timeout: BYO_ACK_DELETE_TRANSACTION_TIMEOUT_MS },
+  );
+}
+
+function readAckRow(): Promise<AckRow> {
+  return prisma.appSetting.findUnique({
+    where: { key: BYO_DATA_EGRESS_ACK_KEY },
+    select: { value: true, updatedAt: true },
+  });
+}
 
 /**
  * Deletes the ack row when its provider list is not the current set, guarded
  * by the value and updatedAt that were read, so an ack recorded or rebound in
- * between is never deleted. Returns whether a row was deleted.
+ * between is never deleted blindly. A guarded delete that matched nothing
+ * re-reads the ack and retries, up to BYO_ACK_WITHDRAW_ATTEMPTS, while it still
+ * names another provider set: a re-encrypt rebind changes the value but not the
+ * providers (PR #305 review). Returns whether a row was deleted.
  */
-async function withdrawAckRowIfProvidersChanged(
-  row: { value: string | null; updatedAt?: Date | null } | null | undefined,
-  current: readonly string[],
-): Promise<boolean> {
-  if (!row?.value || !(row.updatedAt instanceof Date)) return false;
-  if (!byoAckProviderSetChanged(row.value, current)) return false;
-  const { count } = await prisma.appSetting.deleteMany({
-    where: { key: BYO_DATA_EGRESS_ACK_KEY, value: row.value, updatedAt: row.updatedAt },
-  });
-  if (count === 0) return false;
+async function withdrawAckRowIfProvidersChanged(firstRow: AckRow, current: readonly string[]): Promise<boolean> {
+  let row = firstRow;
+  for (let attempt = 1; ; attempt++) {
+    if (!row?.value || !(row.updatedAt instanceof Date)) return false;
+    if (!byoAckProviderSetChanged(row.value, current)) return false;
+    const count = await deleteAckRowIfUnchanged({ value: row.value, updatedAt: row.updatedAt });
+    if (count > 0) break;
+    if (attempt >= BYO_ACK_WITHDRAW_ATTEMPTS) {
+      console.warn(`[byo-ack] withdrawal gave up after ${attempt} attempts: the ack kept changing`);
+      return false;
+    }
+    row = await readAckRow();
+  }
   const reason = current.length === 0 ? ACK_WITHDRAWN_BY_BYO_DISABLED : ACK_WITHDRAWN_BY_PROVIDER_CHANGE;
   console.warn(`[byo-ack] data-egress acknowledgement withdrawn (${reason})`);
   // Same audit action as an admin clear or a key change (R-2), with a system
@@ -334,11 +380,7 @@ async function withdrawAckRowIfProvidersChanged(
  */
 export async function withdrawByoAckForChangedProviders(): Promise<boolean> {
   const current = normalizeAiMode(process.env.CNA_AI_MODE) === "byo-api" ? configuredByoAiProviders() : [];
-  const row = await prisma.appSetting.findUnique({
-    where: { key: BYO_DATA_EGRESS_ACK_KEY },
-    select: { value: true, updatedAt: true },
-  });
-  return withdrawAckRowIfProvidersChanged(row, current);
+  return withdrawAckRowIfProvidersChanged(await readAckRow(), current);
 }
 
 /**

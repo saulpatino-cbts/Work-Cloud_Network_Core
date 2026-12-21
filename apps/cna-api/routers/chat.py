@@ -16,6 +16,7 @@ leave this process and are never logged.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -254,28 +255,61 @@ def _byo_ack_provider_set_changed(raw: str | None, providers: tuple[str, ...]) -
     return sorted(acked) != sorted(set(providers))
 
 
+# Bounds on the ack withdrawal (PR #305 review): a held row lock or a slow
+# statement fails the withdrawal instead of blocking a chat request or startup.
+# Same values as BYO_ACK_LOCK_TIMEOUT_MS / BYO_ACK_STATEMENT_TIMEOUT_MS in
+# apps/cna-web/lib/ai-byo-credentials.ts.
+BYO_ACK_LOCK_TIMEOUT_MS = 5_000
+BYO_ACK_STATEMENT_TIMEOUT_MS = 5_000
+# Guarded-delete attempts while the ack keeps changing under the withdrawal
+# (for example a re-encrypt rebind) but still names another provider set.
+# Same as BYO_ACK_WITHDRAW_ATTEMPTS on the web tier.
+BYO_ACK_WITHDRAW_ATTEMPTS = 3
+# Overall bound on the startup check, so startup always proceeds.
+BYO_ACK_STARTUP_TIMEOUT_SECONDS = 10.0
+
+
 def withdraw_byo_ack_for_changed_providers(providers: tuple[str, ...]) -> bool:
     """Delete the ack row when its provider list is not ``providers`` (CORE #179,
     PR #305 review), so a provider change is a durable withdrawal: A -> A+B -> A
     does not bring the A ack back. Guarded by the value and updatedAt just read,
-    so an ack recorded or rebound in between is never deleted. Returns whether
-    a row was deleted. Mirrors the web tier's withdrawAckRowIfProvidersChanged()."""
+    so an ack recorded or rebound in between is never deleted blindly. A guarded
+    delete that matched nothing re-reads the ack and retries, up to
+    BYO_ACK_WITHDRAW_ATTEMPTS, while it still names another provider set (a
+    re-encrypt rebind changes the value but not the providers). The transaction
+    is bounded by local lock and statement timeouts. Returns whether a row was
+    deleted. Mirrors the web tier's withdrawAckRowIfProvidersChanged()."""
     if not DATABASE_URL:
         return False
+    deleted = False
     with _get_db() as conn:
         with conn.cursor() as cur:
+            # set_config(..., true) is SET LOCAL: it ends with this transaction.
             cur.execute(
-                'SELECT value, "updatedAt" FROM "AppSetting" WHERE key = %s',
-                (BYO_DATA_EGRESS_ACK_KEY,),
+                "SELECT set_config('lock_timeout', %s, true),"
+                " set_config('statement_timeout', %s, true)",
+                (f"{BYO_ACK_LOCK_TIMEOUT_MS}ms", f"{BYO_ACK_STATEMENT_TIMEOUT_MS}ms"),
             )
-            row = cur.fetchone()
-            if not row or not _byo_ack_provider_set_changed(row["value"], providers):
-                return False
-            cur.execute(
-                'DELETE FROM "AppSetting" WHERE key = %s AND value = %s AND "updatedAt" = %s',
-                (BYO_DATA_EGRESS_ACK_KEY, row["value"], row["updatedAt"]),
-            )
-            deleted = cur.rowcount > 0
+            for _attempt in range(BYO_ACK_WITHDRAW_ATTEMPTS):
+                cur.execute(
+                    'SELECT value, "updatedAt" FROM "AppSetting" WHERE key = %s',
+                    (BYO_DATA_EGRESS_ACK_KEY,),
+                )
+                row = cur.fetchone()
+                if not row or not _byo_ack_provider_set_changed(row["value"], providers):
+                    return False
+                cur.execute(
+                    'DELETE FROM "AppSetting" WHERE key = %s AND value = %s AND "updatedAt" = %s',
+                    (BYO_DATA_EGRESS_ACK_KEY, row["value"], row["updatedAt"]),
+                )
+                if cur.rowcount > 0:
+                    deleted = True
+                    break
+            else:
+                logger.warning(
+                    "BYO ack withdrawal gave up after %d attempts: the ack kept changing",
+                    BYO_ACK_WITHDRAW_ATTEMPTS,
+                )
     if deleted:
         # Log-only: the api tier has no audit-trail writer; the web tier records
         # the same withdrawal as an ai.byo-egress-ack.clear audit row.
@@ -297,6 +331,20 @@ def withdraw_byo_ack_on_startup() -> bool:
         return withdraw_byo_ack_for_changed_providers(providers)
     except Exception as exc:  # noqa: BLE001 — never blocks startup
         logger.warning("BYO ack startup provider check skipped (%s)", type(exc).__name__)
+        return False
+
+
+async def withdraw_byo_ack_on_startup_bounded(timeout: float | None = None) -> bool:
+    """withdraw_byo_ack_on_startup() off the event loop and bounded by
+    ``timeout`` (PR #305 review), so startup always proceeds. A timed-out check
+    is abandoned, not cancelled: its own lock and statement timeouts end it, and
+    the next ack read withdraws a stale ack anyway."""
+    if timeout is None:
+        timeout = BYO_ACK_STARTUP_TIMEOUT_SECONDS
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(withdraw_byo_ack_on_startup), timeout)
+    except TimeoutError:
+        logger.warning("BYO ack startup provider check timed out after %gs", timeout)
         return False
 
 

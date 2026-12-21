@@ -1,8 +1,11 @@
 """BYO chat settings are fetched and decrypted only for explicitly allowed providers."""
 
+import asyncio
 import hashlib
 import json
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -451,6 +454,7 @@ class _AppSettingStore:
     def __init__(self, rows: dict[str, str]):
         self.rows = {key: {"value": value, "updatedAt": 1} for key, value in rows.items()}
         self.deletes: list[tuple] = []
+        self.timeouts: list[tuple] = []
 
     def install(self, monkeypatch):
         store = self
@@ -472,6 +476,8 @@ class _AppSettingStore:
                         for key in params[0]
                         if key in store.rows
                     ]
+                elif query.startswith("SELECT set_config('lock_timeout'"):
+                    store.timeouts.append(params)
                 elif query.startswith('SELECT value, "updatedAt"'):
                     row = store.rows.get(params[0])
                     self._result = [dict(row)] if row else []
@@ -657,3 +663,135 @@ def test_startup_swallows_a_database_error(monkeypatch, caplog):
     assert chat_router.withdraw_byo_ack_on_startup() is False
     assert "BYO ack startup provider check skipped (ConnectionError)" in caplog.text
     assert "db.internal" not in caplog.text
+
+
+def _rebinding_connection(monkeypatch, store, rebinds: int):
+    """Rebind the ack (new value and updatedAt, same providers) after each of
+    the first ``rebinds`` reads, as the re-encrypt job does between the
+    withdrawal's SELECT and its guarded DELETE."""
+    real_connection = chat_router.db.connection
+    reads = {"n": 0}
+
+    def racing_connection(url):
+        conn = real_connection(url)
+        real_cursor = conn.cursor
+
+        def cursor():
+            cur = real_cursor()
+            real_fetchone = cur.fetchone
+
+            def fetchone():
+                row = real_fetchone()
+                if row and reads["n"] < rebinds:
+                    reads["n"] += 1
+                    store.rows[chat_router.BYO_DATA_EGRESS_ACK_KEY] = {
+                        "value": _ack(["anthropic"], f"rebound-{reads['n']}"),
+                        "updatedAt": 1 + reads["n"],
+                    }
+                return row
+
+            cur.fetchone = fetchone
+            return cur
+
+        conn.cursor = cursor
+        return conn
+
+    monkeypatch.setattr(chat_router.db, "connection", racing_connection)
+
+
+def test_withdrawal_retries_after_a_concurrent_rebind(monkeypatch, caplog):
+    """A rebind between the read and the delete must not let a changed-provider
+    ack survive: the zero-row delete re-reads and retries (PR #305 review)."""
+    store = _AppSettingStore({chat_router.BYO_DATA_EGRESS_ACK_KEY: ACK_VALUE})
+    store.install(monkeypatch)
+    _rebinding_connection(monkeypatch, store, rebinds=1)
+
+    with caplog.at_level("WARNING", logger="cna-api.chat"):
+        assert chat_router.withdraw_byo_ack_for_changed_providers(("anthropic", "openai")) is True
+    assert chat_router.BYO_DATA_EGRESS_ACK_KEY not in store.rows
+    assert len(store.deletes) == 2
+    assert "withdrawn (provider-change)" in caplog.text
+
+
+def test_withdrawal_retries_are_bounded(monkeypatch, caplog):
+    store = _AppSettingStore({chat_router.BYO_DATA_EGRESS_ACK_KEY: ACK_VALUE})
+    store.install(monkeypatch)
+    _rebinding_connection(monkeypatch, store, rebinds=chat_router.BYO_ACK_WITHDRAW_ATTEMPTS)
+
+    assert chat_router.withdraw_byo_ack_for_changed_providers(("anthropic", "openai")) is False
+    assert len(store.deletes) == chat_router.BYO_ACK_WITHDRAW_ATTEMPTS == 3
+    assert "gave up after 3 attempts" in caplog.text
+
+
+def test_withdrawal_sets_local_lock_and_statement_timeouts(monkeypatch):
+    store = _AppSettingStore({chat_router.BYO_DATA_EGRESS_ACK_KEY: ACK_VALUE})
+    store.install(monkeypatch)
+
+    assert chat_router.withdraw_byo_ack_for_changed_providers(("anthropic", "openai")) is True
+    assert store.timeouts == [("5000ms", "5000ms")]
+    assert chat_router.BYO_ACK_LOCK_TIMEOUT_MS == chat_router.BYO_ACK_STATEMENT_TIMEOUT_MS == 5_000
+
+
+def test_withdrawal_lock_timeout_still_refuses_the_chat(monkeypatch, caplog):
+    """A lock_timeout error from the DELETE fails the withdrawal, not the request."""
+    monkeypatch.setenv("CNA_AI_MODE", "byo-api")
+    store = _AppSettingStore({chat_router.BYO_DATA_EGRESS_ACK_KEY: ACK_VALUE})
+    store.install(monkeypatch)
+    real_connection = chat_router.db.connection
+
+    class LockNotAvailable(Exception):
+        pass
+
+    def locked_connection(url):
+        conn = real_connection(url)
+        real_cursor = conn.cursor
+
+        def cursor():
+            cur = real_cursor()
+            real_execute = cur.execute
+
+            def execute(query, params):
+                if query.startswith('DELETE FROM "AppSetting"'):
+                    raise LockNotAvailable("canceling statement due to lock timeout")
+                return real_execute(query, params)
+
+            cur.execute = execute
+            return cur
+
+        conn.cursor = cursor
+        return conn
+
+    monkeypatch.setattr(chat_router.db, "connection", locked_connection)
+
+    with pytest.raises(chat_router.ChatConfigError, match="admin acknowledges"):
+        _chat_credentials(monkeypatch, ["anthropic", "openai"])
+    assert "BYO ack withdrawal failed (LockNotAvailable)" in caplog.text
+
+
+def test_bounded_startup_check_times_out_without_blocking(monkeypatch, caplog):
+    release = threading.Event()
+
+    def blocked():
+        release.wait(5)
+        return True
+
+    monkeypatch.setattr(chat_router, "withdraw_byo_ack_on_startup", blocked)
+
+    async def startup():
+        started = time.monotonic()
+        try:
+            result = await chat_router.withdraw_byo_ack_on_startup_bounded(timeout=0.05)
+            # Measured before the blocked worker thread is released.
+            return result, time.monotonic() - started
+        finally:
+            release.set()
+
+    result, elapsed = asyncio.run(startup())
+    assert result is False
+    assert elapsed < 2
+    assert "BYO ack startup provider check timed out after 0.05s" in caplog.text
+
+
+def test_bounded_startup_check_returns_the_result(monkeypatch):
+    monkeypatch.setattr(chat_router, "withdraw_byo_ack_on_startup", lambda: True)
+    assert asyncio.run(chat_router.withdraw_byo_ack_on_startup_bounded()) is True

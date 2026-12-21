@@ -185,6 +185,12 @@ COPY --from=builder --chown=nextjs:nodejs /app/.next/static    ./app/.next/stati
 COPY --from=builder /app/node_modules/.prisma ./node_modules/.prisma
 COPY --from=builder /app/node_modules/@prisma ./node_modules/@prisma
 
+# Entrypoint, opt-in TLS and health probe (CORE #251). Owned by root and not
+# writable by the nextjs user: the process that serves requests cannot rewrite
+# the code that decides whether it speaks TLS. No certificate or key is baked
+# in; one is generated at container start when CNA_WEB_TLS_MODE=self-signed.
+COPY --from=builder /app/runtime/start.mjs /app/runtime/tls.mjs /app/runtime/healthcheck.mjs ./runtime/
+
 RUN chown -R nextjs:nodejs ./node_modules/.prisma ./node_modules/@prisma
 
 # Commit the image was built from (200-build-images passes github.sha). The web
@@ -201,9 +207,13 @@ EXPOSE 3000
 # /api/health endpoint rather than "/", which triggers a full auth() DB session
 # lookup and RSC render on every check (IMG-009). Pass on status < 500 so a 503
 # (DB down) still counts as "process alive" for liveness. Uses node (no curl in
-# the runtime image).
+# the runtime image), over HTTP — or HTTPS when CNA_WEB_TLS_MODE=self-signed, so
+# the probe exercises the listener the ingress uses (CORE #251).
 HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
-    CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/api/health').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))"
+    CMD ["node", "runtime/healthcheck.mjs"]
 
-# server.js lives at /app/app/server.js due to outputFileTracingRoot path mirroring.
-CMD ["node", "app/server.js"]
+# runtime/start.mjs loads the standalone server (/app/app/server.js, due to
+# outputFileTracingRoot path mirroring) unchanged when CNA_WEB_TLS_MODE is unset
+# or `off`; with `self-signed` it generates a per-start certificate in memory and
+# terminates TLS on PORT in front of it (design note in runtime/tls.mjs, CORE #251).
+CMD ["node", "runtime/start.mjs"]

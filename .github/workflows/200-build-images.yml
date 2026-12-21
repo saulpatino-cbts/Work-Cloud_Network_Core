@@ -112,6 +112,23 @@ jobs:
             raw_tag: api-latest
             sha_prefix: api-sha-
     steps:
+      # CORE #175. Publishing is main-only, and that includes the untagged,
+      # signed digests these jobs push: refuse before any registry token is
+      # requested. A dispatched branch run executes the branch's copy of this
+      # file, so this step only stops an accidental dispatch; the control that
+      # holds against an edited copy is the Docker Hub OIDC connection's
+      # rulesets: no ruleset may grant Image Push to a branch other than
+      # `...:ref:refs/heads/main` (GitHub mints the `sub` claim, so a branch run
+      # cannot present it). 310's `v*` tag pushes need their own tag ruleset.
+      - name: Require the default branch
+        env:
+          RUN_REF: ${{ github.ref }}
+        run: |
+          if [ "$RUN_REF" != "refs/heads/main" ]; then
+            echo "::error::200 publishes from refs/heads/main only (this run is on '${RUN_REF}'); dispatch it from main."
+            exit 1
+          fi
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
@@ -355,6 +372,16 @@ jobs:
       tags_web: ${{ steps.digest.outputs.tags_web }}
       tags_migrator: ${{ steps.digest.outputs.tags_migrator }}
     steps:
+      # CORE #175: see the same step in build-images.
+      - name: Require the default branch
+        env:
+          RUN_REF: ${{ github.ref }}
+        run: |
+          if [ "$RUN_REF" != "refs/heads/main" ]; then
+            echo "::error::200 publishes from refs/heads/main only (this run is on '${RUN_REF}'); dispatch it from main."
+            exit 1
+          fi
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
@@ -571,6 +598,57 @@ jobs:
           fi
           echo "Smoke test passed (status=$STATUS)"
 
+      # CORE #251. The same image with CNA_WEB_TLS_MODE=self-signed: the
+      # container must generate its certificate at start and answer
+      # /api/health over HTTPS on the same port. `-k` because the certificate is
+      # self-signed per start (the ALB does not validate it either). The
+      # default-off step above is unchanged and still proves plain HTTP.
+      - name: Smoke test — /api/health over HTTPS (CNA_WEB_TLS_MODE=self-signed)
+        env:
+          WEB_DIGEST: ${{ steps.build_web.outputs.digest }}
+          CONTAINER: cna-web-smoke-tls
+          SMOKE_DEADLINE_SECONDS: "90"
+          SMOKE_POLL_SECONDS: "2"
+        run: |
+          cleanup() { docker rm -f "$CONTAINER" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          docker run -d --name "$CONTAINER" \
+            -e CNA_WEB_TLS_MODE=self-signed \
+            -e DATABASE_URL="postgresql://test:test@localhost:5432/test?sslmode=disable" \
+            -e NEXTAUTH_URL="https://localhost:3000" \
+            -e NEXTAUTH_SECRET="ci-smoke-secret-not-real" \
+            -e AZURE_AD_CLIENT_ID="00000000-0000-0000-0000-000000000000" \
+            -e AZURE_AD_CLIENT_SECRET="ci-placeholder" \
+            -e AZURE_AD_TENANT_ID="00000000-0000-0000-0000-000000000000" \
+            -p 127.0.0.1:3000:3000 \
+            "docker.io/${DOCKERHUB_NAMESPACE}/cna@${WEB_DIGEST}"
+          # Poll until /api/health answers over HTTPS, the container stops, or
+          # the deadline passes — no fixed sleep.
+          STATUS=000
+          DEADLINE=$((SECONDS + SMOKE_DEADLINE_SECONDS))
+          while [ "$SECONDS" -lt "$DEADLINE" ]; do
+            STATUS=$(curl -sk --max-time 5 -o /dev/null -w "%{http_code}" https://127.0.0.1:3000/api/health || true)
+            case "$STATUS" in 200|503) break ;; esac
+            [ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null)" = "true" ] || break
+            sleep "$SMOKE_POLL_SECONDS"
+          done
+          PLAIN=$(curl -s --max-time 5 -o /dev/null -w "%{http_code}" http://127.0.0.1:3000/api/health || true)
+          echo "--- container status ---"
+          docker ps -a --filter "name=$CONTAINER" --format "table {{.Status}}\t{{.Ports}}"
+          echo "--- container logs ---"
+          docker logs "$CONTAINER" || true
+          echo "--- end logs ---"
+          if [ "$STATUS" != "200" ] && [ "$STATUS" != "503" ]; then
+            echo "::error::TLS smoke test got status '${STATUS}' over HTTPS — the container did not serve /api/health."
+            exit 1
+          fi
+          # Plain HTTP on the TLS port must not get an HTTP answer.
+          if [ "$PLAIN" = "200" ] || [ "$PLAIN" = "503" ]; then
+            echo "::error::The TLS port answered plain HTTP (status '${PLAIN}')."
+            exit 1
+          fi
+          echo "TLS smoke test passed (status=$STATUS)"
+
       # TODO.md T-716. The migrator image was published without ever being
       # started: its Prisma CLI tree was first exercised by workflow 210 against
       # a customer appliance's database. Since T-716 that tree is the pruned
@@ -693,12 +771,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     needs: [build-images, build-web]
-    # Publishing is main-only. A workflow_dispatch from a feature branch still
-    # builds, pushes by digest and signs, so a pipeline change can be proven end
-    # to end, but it must not move `*-latest`, rewrite the manifest or notify the
+    # Publishing is main-only. Since CORE #175 the build jobs refuse a non-main
+    # ref before they log in, so a feature-branch dispatch fails there; this
+    # condition remains so that, even if a branch copy of the file drops that
+    # step, it does not move `*-latest`, rewrite the manifest or notify the
     # appliances (which also verify against the `@refs/heads/main` identity that a
     # branch run cannot satisfy). publish-build-manifest and notify-appliances
-    # depend on this job, so they are skipped with it.
+    # depend on this job, so they are skipped with it. Prove a pipeline change
+    # with 300-test-codebase's image builds, which push nothing.
     if: github.ref == 'refs/heads/main'
     permissions:
       contents: read

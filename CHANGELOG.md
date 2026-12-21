@@ -11,6 +11,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`200-build-images` requests a registry token only on `refs/heads/main` (CORE #175).**
+  A `workflow_dispatch` from a feature branch used to build, push by digest and sign
+  all four images (only `tag-images` was main-only). `build-images` and `build-web`
+  now refuse any other ref in their first step, before checkout and before the
+  Docker Hub OIDC login; `tests/unit/test_build_workflow_ref_guard.py` fails if a
+  job that logs in has neither a main-only job condition nor a guard ahead of its
+  first login. A branch run executes the branch's copy of the file, so this stops an
+  accidental dispatch only: the control that holds is the Docker Hub OIDC
+  connection's rulesets. The owner action recorded on #175: the push ruleset's
+  subject claim becomes
+  `repo:saulpatino-cbts@170048591/Work-Cloud_Network_Core@1370837717:ref:refs/heads/main`
+  (this repository uses GitHub's immutable subject claims), and because
+  `310-release-version` logs in on `v*` tag pushes, a second ruleset
+  `…:ref:refs/tags/v*` with Image Push keeps releases working, paired with a GitHub
+  tag ruleset restricting who may create `v*` tags (Docker docs,
+  <https://docs.docker.com/security/authentication/oidc-connections/rulesets-claims/>,
+  checked 2026-12-21).
+
+- **A withdrawn release identity can never be tagged (#185).** `CHANGELOG.md` records
+  `## [1.0.0-rc1] - withdrawn`. `310`'s preflight (`scripts/ci/check_release_version.py`)
+  now refuses any tag whose version a `withdrawn` heading names, in either pre-release
+  spelling (`-rc1` or `-rc.1`), even if a dated heading for it is added later. The
+  decision recorded on #185: the first tag is `v1.0.0`, and a further candidate, if
+  one is wanted, is `v1.0.0-rc.2`, never `rc.1`. Both are cut by the version-bump
+  release pull request, opened once the open High items (#164, #165, #179) are closed.
+  The version stays `0.8.0b0` until then.
+
 - **Every published image states one licence, matching `LICENSE`, and no longer ships
   the Aeonik font (#184).** The CLI image was labelled `Proprietary` while the
   repository is Apache-2.0, and the API, web and migrator images had no label. The CLI,
@@ -90,6 +117,85 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reads both build forms, so it keeps watching the workflow that publishes.
 
 ### Added
+
+- **Opt-in TLS on the ingress → web hop: `CNA_WEB_TLS_MODE` (CORE #251) — a contract
+  item 4 change, default off.** Both appliances terminate the browser's TLS at their
+  ingress and reached the `cna:web-*` container over plain HTTP, so the session cookie
+  crossed the private hop in clear. Setting `CNA_WEB_TLS_MODE=self-signed` makes the
+  container serve TLS on the same `PORT` (3000), `/api/health` included. Why it is
+  worth doing: defence in depth for the session cookie on that hop, at near-zero cost
+  (one ECDSA key generation per start, no new dependency, no new image package), and
+  opt-in. `off` — also what an unset or blank value means — loads the standalone
+  server exactly as before; any other value makes the container exit 1 at start with
+  `CNA_WEB_TLS_MODE must be one of: off, self-signed`, so a typo fails closed rather
+  than silently serving HTTP.
+
+  **Where TLS terminates (the decision).** In the container's own Node process, in
+  front of Next.js: `apps/cna-web/runtime/start.mjs` (the new `CMD`) moves the
+  unmodified standalone `server.js` to `127.0.0.1:3001` and puts a `tls.Server` on
+  the original `PORT` that pipes every decrypted connection to it, byte for byte. Not
+  a Next.js `https` custom server: Next 16's `startServer` refuses a certificate
+  outside `next dev`, and working around that means copying the generated `server.js`
+  and calling Next internals. Not a separate reverse proxy (nginx, Caddy) either: a
+  second binary and its CVE stream in the final stage for one listener. Because the
+  forwarder never parses HTTP, Next sees exactly the request — including the
+  ingress's `X-Forwarded-Proto` — it sees with TLS off, so HSTS, secure-cookie and
+  redirect behaviour is identical in both modes (checked locally: the same
+  `Strict-Transport-Security` header on `/api/health` in both). The rationale is also
+  at the top of `runtime/tls.mjs`.
+
+  **The certificate** is generated at every start with `node:crypto` — an ECDSA
+  P-256 key and a 30-day self-signed X.509 v3 certificate (CA:FALSE, serverAuth, SAN
+  = container host name, `localhost`, `127.0.0.1`), DER-encoded by a short encoder in
+  `runtime/tls.mjs` instead of an npm package (`selfsigned` pulls in `node-forge`) or
+  `apk add openssl`. It is never baked into the image, committed or written to disk:
+  the key and certificate exist only in the process's memory and are handed to
+  `tls.createServer` as PEM, so there is no key file for another process, a
+  filesystem snapshot or a mounted volume to pick up, and no `/tmp` dependency. The
+  key is never logged — the start-up line names only the certificate's SHA-256
+  fingerprint, SANs and expiry. Self-signed
+  suffices on AWS because the ALB "does not validate these certificates. Therefore,
+  you can use self-signed certificates or certificates that have expired" (AWS ELB
+  docs, checked 2026-12-12). TLS 1.2 is the floor. The runtime files are root-owned in
+  the image, so the `nextjs` user cannot rewrite them. `PORT=3001` is refused in
+  `self-signed` mode (it is the loopback port).
+
+  **The forwarder is bounded and transparent.** It is a byte pipe in both directions
+  (`stream.pipeline`, half-open sockets): a client that half-closes after its request
+  still gets the answer, and sockets are torn down only on error. A handshake must
+  finish within 60 s (matching Next's `headersTimeout`) and the socket of any failed
+  handshake is destroyed explicitly — Node 26 leaves a timed-out one open otherwise;
+  concurrent connections are capped at 2048, so the forwarder refuses new ones
+  instead of exhausting descriptors; a listener error after start (`EMFILE` on
+  accept, …) is logged, not fatal. Failed handshakes (scanners, plain-HTTP clients)
+  are logged as error codes only, aggregated to at most one line a minute. On
+  `SIGTERM`/`SIGINT` the forwarder stops accepting at once while Next.js drains open
+  requests and exits (143 on `SIGTERM`, as before).
+
+  **Health and smoke.** The `HEALTHCHECK` now runs `runtime/healthcheck.mjs`, which
+  probes `/api/health` over HTTP, or HTTPS in `self-signed` mode, with the same pass
+  rule as before (`status < 500`). `200-build-images` keeps its default-mode smoke
+  test unchanged and adds a `self-signed` one (`curl -k` over HTTPS; plain HTTP on the
+  TLS port must get no HTTP answer) before signing; `300-test-codebase`'s pull-request
+  web image build now smokes both modes and the fail-closed exit. The new smoke steps
+  poll `/api/health` until a deadline instead of sleeping a fixed time, and remove
+  their containers through an exit trap. Tests:
+  `apps/cna-web/runtime/tls.test.ts`; `tests/unit/test_env_inventory.py` lists `PORT`
+  and `HOSTNAME` as image-set, not appliance-injected.
+
+  **Appliance action.** Default off needs no action: no deployed appliance changes
+  behaviour on upgrade. **Supported on the AWS appliance only for now.** To opt in, it
+  sets `CNA_WEB_TLS_MODE=self-signed` on the web container **and, in the same change**,
+  switches its backend to HTTPS: the ALB target group protocol to HTTPS with protocol
+  version **HTTP1** (the forwarder offers no ALPN, so an HTTP2 or gRPC target group
+  cannot talk to it) and its health check protocol to HTTPS (an ALB target group's
+  protocol is fixed at creation, so this means a new target group). Azure — the
+  Container Apps ingress/backend as applicable, but *not verified here:* Container
+  Apps' HTTP ingress documents only a `targetPort`, and whether it can speak TLS to
+  the container was not established, so the variable stays `off` on Azure until the
+  Azure appliance confirms it (`.env.example` says so too). Anything
+  else that calls the web container over HTTP directly (for example a
+  `CNA_DRAWIO_MCP_URL` pointing at it) would also need HTTPS.
 
 - **The client delivery portal link reaches 30 days, and can be withdrawn (#260).**
   The owner needs a deployed appliance's delivery portal reachable for up to 30 days.

@@ -46,7 +46,7 @@
     "@prisma/client": "^6.3.1",
     "@tanstack/react-table": "^9.3.1",
     "marked": "^18.4.1",
-    "next": "16.5.1",
+    "next": "16.5.3",
     "next-auth": "^5.0.0-beta.32",
     "openai": "^7.73.0",
     "prisma": "^6.3.1",

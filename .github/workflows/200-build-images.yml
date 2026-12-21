@@ -598,6 +598,57 @@ jobs:
           fi
           echo "Smoke test passed (status=$STATUS)"
 
+      # CORE #251. The same image with CNA_WEB_TLS_MODE=self-signed: the
+      # container must generate its certificate at start and answer
+      # /api/health over HTTPS on the same port. `-k` because the certificate is
+      # self-signed per start (the ALB does not validate it either). The
+      # default-off step above is unchanged and still proves plain HTTP.
+      - name: Smoke test — /api/health over HTTPS (CNA_WEB_TLS_MODE=self-signed)
+        env:
+          WEB_DIGEST: ${{ steps.build_web.outputs.digest }}
+          CONTAINER: cna-web-smoke-tls
+          SMOKE_DEADLINE_SECONDS: "90"
+          SMOKE_POLL_SECONDS: "2"
+        run: |
+          cleanup() { docker rm -f "$CONTAINER" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          docker run -d --name "$CONTAINER" \
+            -e CNA_WEB_TLS_MODE=self-signed \
+            -e DATABASE_URL="postgresql://test:test@localhost:5432/test?sslmode=disable" \
+            -e NEXTAUTH_URL="https://localhost:3000" \
+            -e NEXTAUTH_SECRET="ci-smoke-secret-not-real" \
+            -e AZURE_AD_CLIENT_ID="00000000-0000-0000-0000-000000000000" \
+            -e AZURE_AD_CLIENT_SECRET="ci-placeholder" \
+            -e AZURE_AD_TENANT_ID="00000000-0000-0000-0000-000000000000" \
+            -p 127.0.0.1:3000:3000 \
+            "docker.io/${DOCKERHUB_NAMESPACE}/cna@${WEB_DIGEST}"
+          # Poll until /api/health answers over HTTPS, the container stops, or
+          # the deadline passes — no fixed sleep.
+          STATUS=000
+          DEADLINE=$((SECONDS + SMOKE_DEADLINE_SECONDS))
+          while [ "$SECONDS" -lt "$DEADLINE" ]; do
+            STATUS=$(curl -sk --max-time 5 -o /dev/null -w "%{http_code}" https://127.0.0.1:3000/api/health || true)
+            case "$STATUS" in 200|503) break ;; esac
+            [ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null)" = "true" ] || break
+            sleep "$SMOKE_POLL_SECONDS"
+          done
+          PLAIN=$(curl -s --max-time 5 -o /dev/null -w "%{http_code}" http://127.0.0.1:3000/api/health || true)
+          echo "--- container status ---"
+          docker ps -a --filter "name=$CONTAINER" --format "table {{.Status}}\t{{.Ports}}"
+          echo "--- container logs ---"
+          docker logs "$CONTAINER" || true
+          echo "--- end logs ---"
+          if [ "$STATUS" != "200" ] && [ "$STATUS" != "503" ]; then
+            echo "::error::TLS smoke test got status '${STATUS}' over HTTPS — the container did not serve /api/health."
+            exit 1
+          fi
+          # Plain HTTP on the TLS port must not get an HTTP answer.
+          if [ "$PLAIN" = "200" ] || [ "$PLAIN" = "503" ]; then
+            echo "::error::The TLS port answered plain HTTP (status '${PLAIN}')."
+            exit 1
+          fi
+          echo "TLS smoke test passed (status=$STATUS)"
+
       # TODO.md T-716. The migrator image was published without ever being
       # started: its Prisma CLI tree was first exercised by workflow 210 against
       # a customer appliance's database. Since T-716 that tree is the pruned

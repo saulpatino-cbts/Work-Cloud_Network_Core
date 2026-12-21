@@ -1813,3 +1813,34 @@ def test_an_abandoned_queued_job_frees_its_admission_slot(api_main, job_lease, m
         unblock.set()
         _drain_pool(api_main)
     assert ran == [], "abandoned queued work never runs"
+
+
+def test_a_cancelled_queued_job_releases_its_request_while_workers_are_busy(api_main, monkeypatch):
+    import gc
+    import weakref
+
+    monkeypatch.setattr(api_main, "DISCOVERY_MAX_WORKERS", 1)
+    busy = threading.Event()
+    unblock = threading.Event()
+
+    class _Request:
+        pass
+
+    def blocking() -> None:
+        busy.set()
+        unblock.wait(10)
+
+    first = api_main._discovery_pool.submit(blocking)
+    try:
+        assert busy.wait(5)
+        request = _Request()
+        ref = weakref.ref(request)
+        queued = api_main._discovery_pool.submit(lambda _r: None, request)
+        del request
+        assert queued.cancel()
+        del queued
+        gc.collect()
+        assert ref() is None, "a cancelled queued item still pins its request"
+    finally:
+        unblock.set()
+        first.result(5)

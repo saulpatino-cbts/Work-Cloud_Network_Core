@@ -989,6 +989,26 @@ def _on_worker_done(job_id: str, lease: job_lease.JobLease | None, future: Futur
         _discovery_pool.release_slot()
 
 
+class _WorkItem:
+    """One queued call. Cancelling its future drops the call's references at once.
+
+    The args carry the discovery request with decrypted cloud credentials; a
+    queued item whose future is cancelled (shutdown, or a start-deadline
+    abandonment) must not keep them alive until a worker reaches it.
+    """
+
+    __slots__ = ("args", "fn", "future")
+
+    def __init__(self, future: Future[Any], fn: Callable[..., Any], args: tuple[Any, ...]) -> None:
+        self.future: Future[Any] | None = future
+        self.fn: Callable[..., Any] | None = fn
+        self.args: tuple[Any, ...] = args
+
+    def drop_if_cancelled(self, future: Future[Any]) -> None:
+        if future.cancelled():
+            self.fn, self.args = None, ()
+
+
 class _DaemonThreadExecutor:
     """A bounded thread pool whose workers are daemon threads (CORE #164).
 
@@ -1004,9 +1024,7 @@ class _DaemonThreadExecutor:
     def __init__(self, max_workers: int, thread_name_prefix: str) -> None:
         self._max_workers = max_workers
         self._thread_name_prefix = thread_name_prefix
-        self._queue: queue.SimpleQueue[
-            tuple[Future[Any], Callable[..., Any], tuple[Any, ...]] | None
-        ]
+        self._queue: queue.SimpleQueue[_WorkItem | None]
         self._queue = queue.SimpleQueue()
         self._threads: list[threading.Thread] = []
         self._idle = threading.Semaphore(0)
@@ -1018,7 +1036,9 @@ class _DaemonThreadExecutor:
             if self._shutdown:
                 raise RuntimeError("cannot schedule new futures after shutdown")
             future: Future[Any] = Future()
-            self._queue.put((future, fn, args))
+            item = _WorkItem(future, fn, args)
+            future.add_done_callback(item.drop_if_cancelled)
+            self._queue.put(item)
             if not self._idle.acquire(blocking=False) and len(self._threads) < self._max_workers:
                 worker = threading.Thread(
                     target=self._work,
@@ -1034,8 +1054,9 @@ class _DaemonThreadExecutor:
             item = self._queue.get()
             if item is None:
                 return
-            future, fn, args = item
-            if future.set_running_or_notify_cancel():
+            future, fn, args = item.future, item.fn, item.args
+            item.future, item.fn, item.args = None, None, ()
+            if future is not None and fn is not None and future.set_running_or_notify_cancel():
                 try:
                     future.set_result(fn(*args))
                 except BaseException as exc:  # noqa: BLE001 — delivered through the future
@@ -1056,8 +1077,8 @@ class _DaemonThreadExecutor:
                     item = self._queue.get_nowait()
                 except queue.Empty:
                     break
-                if item is not None:
-                    item[0].cancel()
+                if item is not None and item.future is not None:
+                    item.future.cancel()
         for _ in threads:
             self._queue.put(None)
         if wait:

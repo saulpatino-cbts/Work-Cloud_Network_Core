@@ -1,8 +1,8 @@
 "use server";
 
 import { assertAiEngineReady } from "@/lib/ai-engine";
-import { AiEngineUnavailableError } from "@/lib/ai-engine-rules";
-import { authorizeEngagement, denialMessage, requireSession } from "@/lib/engagement-authz";
+import { aiEngineRefusalMessage, isAiEngineRefusal } from "@/lib/ai-engine-preflight";
+import { authorizeEngagement, denialMessage } from "@/lib/engagement-authz";
 import { prisma } from "@/lib/prisma";
 import { analyzeEngagement, type AnalysisFocus } from "@/lib/openai";
 import { checkRateLimit } from "@/lib/rate-limit";
@@ -10,24 +10,13 @@ import { safeErrorFields } from "@/lib/safe-error-log";
 import { revalidatePath } from "next/cache";
 
 const ANALYSIS_RATE_LIMITED_MESSAGE = "Too many analysis requests. Please wait a minute and try again.";
-// Non-admins get this instead of the engine's configuration detail (CORE #179,
-// L-3) — the same contract as the copilot chat route.
-const ANALYSIS_UNAVAILABLE_MESSAGE =
-  "AI analysis is not available right now. Contact an administrator.";
+/**
+ * Label for engine refusals. Admins see the refusal detail and everyone else a
+ * generic message (CORE #179, L-3), via the shared rule in ai-engine-preflight.
+ */
+const ANALYSIS_LABEL = "AI analysis";
 const ANALYSIS_FAILED_MESSAGE =
   "AI analysis failed. Check that the active AI engine is reachable, then try again — the error class and status have been logged.";
-
-/**
- * Engine configuration messages (no key, missing data-egress acknowledgement)
- * are written for the operator and carry no secrets, but they describe the
- * appliance's AI configuration — show them to platform admins only.
- */
-async function unavailableMessage(err: AiEngineUnavailableError): Promise<string> {
-  const caller = await requireSession();
-  return caller?.platformRole === "ADMIN"
-    ? `AI analysis is unavailable: ${err.message}`
-    : ANALYSIS_UNAVAILABLE_MESSAGE;
-}
 
 /** Preflight (CORE #179, M-1): null when a completion can run, else the error to return. */
 async function engineNotReady(scope: string): Promise<string | null> {
@@ -35,7 +24,8 @@ async function engineNotReady(scope: string): Promise<string | null> {
     await assertAiEngineReady();
     return null;
   } catch (err) {
-    if (err instanceof AiEngineUnavailableError) return unavailableMessage(err);
+    const refusal = await aiEngineRefusalMessage(err, ANALYSIS_LABEL);
+    if (refusal) return refusal;
     console.error(`[${scope}][preflight]`, safeErrorFields(err));
     return ANALYSIS_FAILED_MESSAGE;
   }
@@ -117,11 +107,10 @@ export async function runAnalysis(
     // CORE #179 (F-12): SDK errors can carry request metadata; log only the
     // error class and HTTP status, never the whole object.
     console.error("[runAnalysis][error]", safeErrorFields(err));
+    const refusal = await aiEngineRefusalMessage(err, ANALYSIS_LABEL);
+    if (refusal) return { error: refusal };
     if (msg.includes("401") || msg.includes("PermissionDenied") || msg.includes("lacks the required")) {
       return { error: "AI analysis failed: the web app is missing the required 'Cognitive Services User' access on the active AI resource." };
-    }
-    if (err instanceof AiEngineUnavailableError) {
-      return { error: await unavailableMessage(err) };
     }
     return { error: ANALYSIS_FAILED_MESSAGE };
   }
@@ -219,13 +208,11 @@ export async function runAllAnalysis(
   // Every focus failed: leave the existing AI findings and the engagement
   // status exactly as they were (CORE #179, M-1).
   if (failed === settled.length) {
-    const unavailable = settled.find(
-      (r): r is PromiseRejectedResult =>
-        r.status === "rejected" && r.reason instanceof AiEngineUnavailableError,
+    const refused = settled.find(
+      (r): r is PromiseRejectedResult => r.status === "rejected" && isAiEngineRefusal(r.reason),
     );
-    if (unavailable) {
-      return { error: await unavailableMessage(unavailable.reason as AiEngineUnavailableError) };
-    }
+    const refusal = refused ? await aiEngineRefusalMessage(refused.reason, ANALYSIS_LABEL) : null;
+    if (refusal) return { error: refusal };
     const first = settled.find((r): r is PromiseRejectedResult => r.status === "rejected");
     console.error("[runAllAnalysis][error]", safeErrorFields(first?.reason));
     return { error: `All ${failed} analysis types failed. Check active AI engine connectivity.` };

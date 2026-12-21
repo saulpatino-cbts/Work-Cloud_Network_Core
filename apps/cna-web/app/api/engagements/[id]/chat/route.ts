@@ -19,10 +19,15 @@ type ChatMessage = { role: "user" | "assistant"; content: string };
 const CHAT_RATE_LIMIT = { limit: 20, windowMs: 60_000 } as const;
 
 /**
- * A 503 from cna-api is an engine configuration problem (no key, no
- * acknowledgement, bad encryption key). Its detail is for admins; everyone
- * else gets this (CORE #179, F-13).
+ * cna-api marks an engine configuration refusal (no key, no acknowledgement,
+ * bad encryption key) with this header. Its detail is for admins; everyone
+ * else gets CHAT_UNAVAILABLE_MESSAGE (CORE #179, F-13). Other 503s, such as a
+ * busy database pool with Retry-After, keep their retry guidance (PR #305
+ * review). Must match CHAT_REFUSAL_HEADER / CHAT_CONFIG_REFUSAL in
+ * apps/cna-api/routers/chat.py.
  */
+const CHAT_REFUSAL_HEADER = "X-CNA-Refusal";
+const CHAT_CONFIG_REFUSAL = "engine-configuration";
 const CHAT_UNAVAILABLE_MESSAGE = "The AI copilot is not available right now. Contact an administrator.";
 
 export async function POST(
@@ -89,8 +94,9 @@ export async function POST(
 
     const data: unknown = await res.json().catch(() => null);
     if (!res.ok) {
-      if (res.status === 503 && caller.platformRole !== "ADMIN") {
-        return NextResponse.json({ error: CHAT_UNAVAILABLE_MESSAGE }, { status: 503 });
+      const isConfigRefusal = res.headers.get(CHAT_REFUSAL_HEADER) === CHAT_CONFIG_REFUSAL;
+      if (isConfigRefusal && caller.platformRole !== "ADMIN") {
+        return NextResponse.json({ error: CHAT_UNAVAILABLE_MESSAGE }, { status: res.status });
       }
       const rawDetail =
         data && typeof data === "object" && "detail" in data
@@ -98,7 +104,11 @@ export async function POST(
           : null;
       // Never forward raw backend detail verbatim: bound it to a single line.
       const detail = sanitizeBackendDetail(rawDetail, `Copilot request failed (${res.status}).`);
-      return NextResponse.json({ error: detail }, { status: res.status });
+      const retryAfter = res.headers.get("Retry-After");
+      return NextResponse.json(
+        { error: detail },
+        { status: res.status, headers: retryAfter ? { "Retry-After": retryAfter } : undefined },
+      );
     }
     return NextResponse.json(data, { headers: { "Cache-Control": "no-store" } });
   } catch {

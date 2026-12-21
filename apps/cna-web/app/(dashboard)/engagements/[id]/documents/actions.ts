@@ -7,7 +7,11 @@ import { isBlobStorageAvailable, STORAGE_UNAVAILABLE_MESSAGE } from "@/lib/stora
 import { analyzeEngagement, type AnalysisFocus } from "@/lib/openai";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { safeErrorFields } from "@/lib/safe-error-log";
-import { aiGenerationNotReadyMessage } from "@/lib/ai-engine-preflight";
+import {
+  aiEngineRefusalMessage,
+  aiGenerationNotReadyMessage,
+  isAiEngineRefusal,
+} from "@/lib/ai-engine-preflight";
 import { revalidatePath } from "next/cache";
 import type { DocumentType } from "@prisma/client";
 
@@ -97,6 +101,10 @@ export async function runComplianceCheck(
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     console.error("[runComplianceCheck][error]", safeErrorFields(err));
+    // A refusal raised mid-completion (e.g. an unreadable stored key) follows
+    // the preflight's admin-only disclosure rule (PR #305 review).
+    const refusal = await aiEngineRefusalMessage(err);
+    if (refusal) return { error: refusal };
     if (msg.includes("401") || msg.includes("PermissionDenied") || msg.includes("lacks the required")) {
       return { error: "AI analysis failed: the web app is missing the required 'Cognitive Services User' access on the active AI resource." };
     }
@@ -205,6 +213,11 @@ export async function runAllComplianceChecks(
 
   const failed = settled.filter((r) => r.status === "rejected").length;
   if (failed > 0 && unique.length === 0) {
+    const refused = settled.find(
+      (r): r is PromiseRejectedResult => r.status === "rejected" && isAiEngineRefusal(r.reason),
+    );
+    const refusal = refused ? await aiEngineRefusalMessage(refused.reason) : null;
+    if (refusal) return { error: refusal };
     return { error: `All ${failed} compliance checks failed. Check active AI engine connectivity.` };
   }
 

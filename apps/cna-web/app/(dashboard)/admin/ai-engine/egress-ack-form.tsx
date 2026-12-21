@@ -30,7 +30,7 @@ export function EgressAckForm({
   const [setState, setAction, setting] = useActionState(setByoDataEgressAckAction, null);
   const [clearState, clearAction, clearing] = useActionState(clearByoDataEgressAckAction, null);
   const [lastIntent, setLastIntent] = useState<EgressAckIntent | null>(null);
-  const state = egressAckFeedback(lastIntent, setState, clearState);
+  const state = egressAckFeedback(lastIntent, setState, clearState, acknowledged);
 
   return (
     <div className="mt-5 space-y-3">

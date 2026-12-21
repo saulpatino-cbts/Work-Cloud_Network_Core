@@ -66,6 +66,12 @@ BYO_DATA_EGRESS_ACK_REQUIRED_MESSAGE = (
 
 # Log line for configuration refusals: the exception class name only (CORE #179, F-13).
 CHAT_NOT_CONFIGURED_LOG = "chat refused: AI engine not configured (%s)"
+# Marks a 503 as an engine configuration refusal (CORE #179, PR #305 review),
+# so the web tier can tell it apart from a retryable 503 such as a busy
+# database pool (which carries Retry-After). Must match CHAT_REFUSAL_HEADER /
+# CHAT_CONFIG_REFUSAL in apps/cna-web/app/api/engagements/[id]/chat/route.ts.
+CHAT_REFUSAL_HEADER = "X-CNA-Refusal"
+CHAT_CONFIG_REFUSAL = "engine-configuration"
 
 
 def _byo_setting_key(provider: str, field: str) -> str:
@@ -76,6 +82,15 @@ MAX_MESSAGES = 30
 MAX_MESSAGE_CHARS = 4000
 
 router = APIRouter(prefix="/chat", tags=["chat"])
+
+
+def _config_refusal(exc: Exception) -> HTTPException:
+    """503 for an operator configuration problem, explicitly marked as one."""
+    return HTTPException(
+        status_code=status_for(Outcome.NOT_CONFIGURED),
+        detail=str(exc),
+        headers={CHAT_REFUSAL_HEADER: CHAT_CONFIG_REFUSAL},
+    )
 
 
 def _get_db():
@@ -296,9 +311,7 @@ def chat(engagement_id: str, request: ChatRequest) -> dict:
     try:
         byo_providers = configured_byo_ai_providers() if resolve_ai_mode() == MODE_BYO_API else ()
     except ChatConfigError as exc:
-        raise HTTPException(
-            status_code=status_for(Outcome.NOT_CONFIGURED), detail=str(exc)
-        ) from exc
+        raise _config_refusal(exc) from exc
 
     findings = _load_findings(engagement_id)
     stat_summary = _load_stat_summary(engagement_id)
@@ -328,9 +341,7 @@ def chat(engagement_id: str, request: ChatRequest) -> dict:
         # the class name is logged; the web tier shows the detail to admins
         # and a generic message to everyone else (CORE #179, F-13).
         logger.warning(CHAT_NOT_CONFIGURED_LOG, type(exc).__name__)
-        raise HTTPException(
-            status_code=status_for(Outcome.NOT_CONFIGURED), detail=str(exc)
-        ) from exc
+        raise _config_refusal(exc) from exc
     except Exception as exc:  # noqa: BLE001 — surface upstream failures as 502
         # Raw AI-engine/SDK detail is logged server-side; the caller gets a
         # sanitized, category-level message with no raw text (Requirement 2.3).

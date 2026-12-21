@@ -74,7 +74,8 @@ import {
   generateAllAssessments,
   generateDeliverable,
 } from "../app/(dashboard)/engagements/[id]/deliverables/actions";
-import { AiEngineUnavailableError } from "@/lib/ai-engine-rules";
+import { AiEngineConfigurationError, AiEngineUnavailableError } from "@/lib/ai-engine-rules";
+import { prisma } from "@/lib/prisma";
 import {
   runAllComplianceChecks,
   runComplianceCheck,
@@ -212,5 +213,73 @@ describe("compliance checks report the engine refusal, not a connectivity failur
 
     expect(result.error).toMatch(/Too many compliance checks/);
     expect(mocks.assertAiEngineReady).not.toHaveBeenCalled();
+  });
+});
+
+describe("engine refusals follow the admin-only disclosure rule wherever they are raised (PR #305 review)", () => {
+  const UNREADABLE = "Stored Anthropic API key cannot be decrypted. An admin must save the key again on the AI Engine page.";
+  const CONFIG = "CNA_AI_ENGINE_DEFAULT must name a provider enabled by CNA_BYO_AI_PROVIDERS.";
+  const GENERIC = "AI generation is not available right now. Contact an administrator.";
+  const asAdmin = () =>
+    mocks.requireSession.mockResolvedValue({ id: "a1", email: "a1@example.test", platformRole: "ADMIN" });
+
+  beforeEach(() => {
+    mocks.assertAiEngineReady.mockResolvedValue("anthropic");
+    vi.mocked(prisma.ingestedDocument.findMany).mockResolvedValue([
+      { fileName: "a.txt", parsedText: "x" },
+    ] as never);
+    mocks.findingFindMany.mockResolvedValue([{ id: "f1", title: "Open NSG", severity: "HIGH" }]);
+    mocks.analyzeEngagement.mockRejectedValue(new AiEngineUnavailableError(UNREADABLE));
+    mocks.generateDeliverableContent.mockRejectedValue(new AiEngineUnavailableError(UNREADABLE));
+  });
+
+  it.each([
+    ["runComplianceCheck", runComplianceCheck],
+    ["runAllComplianceChecks", runAllComplianceChecks],
+  ] as const)("%s shows admins a completion-time refusal", async (_name, action) => {
+    asAdmin();
+
+    const result = await action(null, form());
+
+    expect(result.error).toBe(`AI generation is unavailable: ${UNREADABLE}`);
+    expect(mocks.analyzeEngagement).toHaveBeenCalled();
+  });
+
+  it.each([
+    ["runComplianceCheck", runComplianceCheck],
+    ["runAllComplianceChecks", runAllComplianceChecks],
+  ] as const)("%s gives non-admins the generic refusal for a completion-time refusal", async (_name, action) => {
+    const result = await action(null, form());
+
+    expect(result.error).toBe(GENERIC);
+  });
+
+  it("generateDeliverable shows admins a completion-time refusal, non-admins the generic one", async () => {
+    asAdmin();
+    expect((await generateDeliverable(null, form("EXECUTIVE_SUMMARY"))).error).toBe(
+      `AI generation is unavailable: ${UNREADABLE}`,
+    );
+
+    mocks.requireSession.mockResolvedValue({ id: "u1", email: "u1@example.test", platformRole: "USER" });
+    expect((await generateDeliverable(null, form("EXECUTIVE_SUMMARY"))).error).toBe(GENERIC);
+    expect(mocks.uploadDeliverable).not.toHaveBeenCalled();
+  });
+
+  it("generateDeliverable's generic failure no longer points at server-log detail", async () => {
+    mocks.generateDeliverableContent.mockRejectedValue(new Error("provider exploded"));
+
+    const result = await generateDeliverable(null, form("EXECUTIVE_SUMMARY"));
+
+    expect(result.error).toMatch(/error class and status have been logged/);
+    expect(result.error).not.toMatch(/server logs for details|provider exploded/);
+  });
+
+  it("preflight discloses an engine configuration error to admins only", async () => {
+    mocks.assertAiEngineReady.mockRejectedValue(new AiEngineConfigurationError(CONFIG));
+
+    expect((await createInteractiveAssessment("e1")).error).toBe(GENERIC);
+    asAdmin();
+    expect((await createInteractiveAssessment("e1")).error).toBe(`AI generation is unavailable: ${CONFIG}`);
+    expectNothingWritten();
   });
 });

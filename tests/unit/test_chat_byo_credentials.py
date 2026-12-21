@@ -360,6 +360,8 @@ def test_chat_without_ack_is_503_and_logs_only_the_error_class(monkeypatch, capl
 
     assert excinfo.value.status_code == 503
     assert excinfo.value.detail == chat_router.BYO_DATA_EGRESS_ACK_REQUIRED_MESSAGE
+    # Explicitly marked, so the web tier does not mistake it for a retryable 503.
+    assert excinfo.value.headers == {"X-CNA-Refusal": "engine-configuration"}
     logged = " ".join(record.getMessage() for record in caplog.records)
     assert "ChatConfigError" in logged
     assert "admin acknowledges" not in logged

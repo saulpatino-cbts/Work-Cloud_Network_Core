@@ -1373,6 +1373,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - Microsoft Learn enrichment in report generation (`fetchMsLearnContext`) sends only the fixed keyword query mapped to each known finding category. A category without a mapped query may be customer-derived text, so it is dropped instead of being interpolated into the search URL. The BYO egress notice on the AI Engine page now names Microsoft Learn as a recipient of those category keywords only; the acknowledgement itself is unchanged.
     - A key save racing an acknowledgement is covered by the credential version. A test replays the interleaving: the save's delete finds no acknowledgement, the acknowledgement is inserted with the old version, then the new key commits. Every read then refuses that acknowledgement.
     - `safeErrorFields` logs the constructor name for an `Error` subclass that does not assign `name`, such as `AiEngineUnavailableError`, and keeps an explicitly assigned name.
+    - The data-egress acknowledgement form hides a "recorded" success once a key change withdraws the acknowledgement, and a "withdrawn" success once the page shows an acknowledgement again. Errors from the last action always show.
+    - An engine refusal raised mid-completion, such as an unreadable stored key, now follows the preflight's admin-only disclosure rule in the compliance checks (single and all, including settled rejections), deliverable generation and analysis. A deliverable that fails for any other reason reports that the error class and status were logged, not "check the server logs".
+    - `AiEngineConfigurationError` (an invalid `CNA_BYO_AI_PROVIDERS` or an incompatible default engine) follows the same admin-only rule as `AiEngineUnavailableError` in the AI generation preflight and in analysis.
+    - The chat API marks an engine configuration refusal with `X-CNA-Refusal: engine-configuration`. Only that refusal becomes "contact an administrator" for non-admins; any other 503, such as a busy database pool, keeps its detail and `Retry-After`.
 
   **Owner and appliance work that remains:**
   - the F-01 customer data-handling sign-off;

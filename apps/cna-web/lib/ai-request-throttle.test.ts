@@ -45,7 +45,7 @@ vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
 
 import { POST } from "../app/api/engagements/[id]/chat/route";
 import { runAllAnalysis, runAnalysis } from "../app/(dashboard)/engagements/[id]/analysis/actions";
-import { AiEngineUnavailableError } from "@/lib/ai-engine-rules";
+import { AiEngineConfigurationError, AiEngineUnavailableError } from "@/lib/ai-engine-rules";
 
 const CONFIG_DETAIL = "Bring-your-own AI is blocked until an admin acknowledges on the AI Engine page.";
 
@@ -79,7 +79,10 @@ beforeEach(() => {
   mocks.engagementUpdate.mockReturnValue("update-op");
   mocks.transaction.mockResolvedValue([]);
   mocks.fetch.mockResolvedValue(
-    new Response(JSON.stringify({ detail: CONFIG_DETAIL }), { status: 503 }),
+    new Response(JSON.stringify({ detail: CONFIG_DETAIL }), {
+      status: 503,
+      headers: { "X-CNA-Refusal": "engine-configuration" },
+    }),
   );
 });
 
@@ -124,6 +127,23 @@ describe("chat route throttling and error detail", () => {
 
     expect(res.status).toBe(503);
     expect(body.error).toContain("acknowledges");
+  });
+
+  it("keeps retry guidance for a retryable 503 such as a busy database pool (PR #305 review)", async () => {
+    mocks.fetch.mockResolvedValue(
+      new Response(JSON.stringify({ detail: "database busy; retry shortly" }), {
+        status: 503,
+        headers: { "Retry-After": "2" },
+      }),
+    );
+
+    const res = await POST(chatRequest(), params);
+    const body = (await res.json()) as { error: string };
+
+    expect(res.status).toBe(503);
+    expect(res.headers.get("Retry-After")).toBe("2");
+    expect(body.error).toBe("database busy; retry shortly");
+    expect(body.error).not.toContain("Contact an administrator");
   });
 });
 
@@ -250,5 +270,19 @@ describe("runAnalysis engine-unavailable detail (CORE #179, L-3)", () => {
 
     expect(result.error).toContain("Contact an administrator");
     expect(result.error).not.toContain("acknowledges");
+  });
+});
+describe("analysis discloses an engine configuration error to admins only (PR #305 review)", () => {
+  const CONFIG = "CNA_BYO_AI_PROVIDERS must be a JSON array of enabled BYO providers.";
+
+  it("runAnalysis gives non-admins the generic refusal and admins the detail", async () => {
+    mocks.assertAiEngineReady.mockRejectedValue(new AiEngineConfigurationError(CONFIG));
+
+    expect((await runAnalysis(null, form())).error).toBe(
+      "AI analysis is not available right now. Contact an administrator.",
+    );
+    mocks.requireSession.mockResolvedValue({ id: "a1", email: "a1@example.test", platformRole: "ADMIN" });
+    expect((await runAnalysis(null, form())).error).toBe(`AI analysis is unavailable: ${CONFIG}`);
+    expect(mocks.analyzeEngagement).not.toHaveBeenCalled();
   });
 });

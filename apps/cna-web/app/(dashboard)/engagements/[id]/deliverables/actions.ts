@@ -43,7 +43,11 @@ const COMPLETION_FAILED_MESSAGE =
 // Engagement update applied when a generated assessment completes.
 const ENGAGEMENT_REVIEW_UPDATE = { status: "REVIEW" } as const;
 import { safeErrorFields } from "@/lib/safe-error-log";
-import { aiGenerationNotReadyMessage } from "@/lib/ai-engine-preflight";
+import {
+  AI_GENERATION_FAILED_MESSAGE,
+  aiEngineRefusalMessage,
+  aiGenerationNotReadyMessage,
+} from "@/lib/ai-engine-preflight";
 
 // ─── Multi-subscription topology merge ────────────────────────────────────────
 // Each CloudCredential is one subscription sync group. We take the latest
@@ -488,10 +492,14 @@ export async function generateDeliverable(
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       console.error("[generateDeliverable][error]", safeErrorFields(err));
+      // Same admin-only rule as the preflight for a refusal raised mid-completion.
+      // Returning an error releases this call's claimed row (generateInlineClaimed).
+      const refusal = await aiEngineRefusalMessage(err);
+      if (refusal) return { error: refusal };
       if (msg.includes("401") || msg.includes("PermissionDenied") || msg.includes("lacks the required")) {
         return { error: "AI generation failed: the web app is missing the required 'Cognitive Services User' access on the active AI resource." };
       }
-      return { error: "AI generation failed. Please check the server logs for details." };
+      return { error: AI_GENERATION_FAILED_MESSAGE };
     }
   });
 

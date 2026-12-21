@@ -69,6 +69,23 @@ vi.mock("@/lib/report-orchestrator", () => ({ generateComprehensiveReport: mocks
 vi.mock("@/lib/api-client", () => ({ apiHeaders: (h: Record<string, string>) => h }));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
 vi.mock("next/server", () => ({ after: mocks.after }));
+// CORE #164 leased generation: the claim runs its create on the prisma mock and
+// the heartbeat just runs the work; releaseClaim stays real (a guarded deleteMany).
+vi.mock("@/lib/job-lease", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/job-lease")>();
+  const { prisma } = await import("@/lib/prisma");
+  return {
+    ...actual,
+    createDeliverablesExclusive: async (_e: string, _t: unknown, create: (tx: unknown) => Promise<unknown>) => ({
+      ok: true,
+      value: await create(prisma),
+    }),
+    withDeliverableHeartbeat: async (_id: string, work: () => Promise<unknown>) => work(),
+    completeDeliverableWithEngagement: vi.fn().mockResolvedValue(true),
+    finishDeliverable: vi.fn().mockResolvedValue(true),
+    discardBlobUnlessReferenced: vi.fn(),
+  };
+});
 
 import { createInteractiveAssessment } from "../app/(dashboard)/engagements/[id]/client-deliverables/actions";
 import {
@@ -113,6 +130,7 @@ beforeEach(() => {
   mocks.deliverableFindMany.mockResolvedValue([]);
   mocks.deliverableCreate.mockResolvedValue({ id: "d1" });
   mocks.transaction.mockResolvedValue([{ id: "d1" }]);
+  mocks.deliverableDeleteMany.mockResolvedValue({ count: 1 });
 });
 
 describe("AI generation preflight (CORE #179, R-1)", () => {
@@ -264,6 +282,11 @@ describe("engine refusals follow the admin-only disclosure rule wherever they ar
     mocks.requireSession.mockResolvedValue({ id: "u1", email: "u1@example.test", platformRole: "USER" });
     expect((await generateDeliverable(null, form("EXECUTIVE_SUMMARY"))).error).toBe(GENERIC);
     expect(mocks.uploadDeliverable).not.toHaveBeenCalled();
+    // CORE #164: both refused runs released their claimed row (owner-guarded delete).
+    expect(mocks.deliverableDeleteMany).toHaveBeenCalledTimes(2);
+    expect(mocks.deliverableDeleteMany).toHaveBeenCalledWith({
+      where: expect.objectContaining({ id: "d1", status: "RUNNING" }),
+    });
   });
 
   it("generateDeliverable's generic failure no longer points at server-log detail", async () => {

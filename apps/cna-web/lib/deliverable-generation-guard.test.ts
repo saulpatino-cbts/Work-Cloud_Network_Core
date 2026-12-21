@@ -68,6 +68,8 @@ vi.mock("@/lib/prisma", () => {
   };
 });
 vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: vi.fn().mockResolvedValue(true) }));
+// CORE #179: the AI engine preflight runs before any claim; the engine is ready here.
+vi.mock("@/lib/ai-engine", () => ({ assertAiEngineReady: vi.fn().mockResolvedValue("anthropic") }));
 vi.mock("@/lib/storage", () => ({ isBlobStorageAvailable: () => true, STORAGE_UNAVAILABLE_MESSAGE: "storage unavailable" }));
 vi.mock("@/lib/blob", () => ({ uploadDeliverable: mocks.upload, deleteBlob: mocks.deleteBlob }));
 vi.mock("@/lib/openai", () => ({ generateDeliverableContent: mocks.generateContent }));

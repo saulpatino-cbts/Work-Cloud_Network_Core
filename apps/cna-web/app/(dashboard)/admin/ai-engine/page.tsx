@@ -94,7 +94,8 @@ const BYO_EGRESS_DATA = [
 const MS_LEARN_EGRESS_NOTE =
   "Report generation also searches Microsoft Learn, Microsoft's public documentation site, " +
   "using fixed keyword queries for the finding categories only (for example \"azure network " +
-  "security firewall best practices\"). No customer names, identifiers, addresses or finding text " +
+  "security firewall best practices\"). The categories present in the findings determine which " +
+  "of these fixed queries are sent. No customer names, identifiers, addresses or finding text " +
   "are sent to Microsoft Learn.";
 
 function formatAckTime(iso: string): string {

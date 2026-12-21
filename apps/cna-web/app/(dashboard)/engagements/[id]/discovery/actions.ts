@@ -10,6 +10,19 @@ import { apiHeaders } from "@/lib/api-client";
 import { sanitizeBackendDetail } from "@/lib/summarize-error";
 import { isRunnableCredential } from "@/lib/discovery-readiness";
 import type { CloudCredential } from "@prisma/client";
+import {
+  ACTIVE_DISCOVERY_STATUSES,
+  CANCEL_LEGACY_JOB_MESSAGE,
+  DISCOVERY_CANCEL_CONFLICT_STATUS,
+  DISCOVERY_CANCEL_LEGACY_MARKER,
+  DISCOVERY_CANCEL_NOT_FOUND_STATUS,
+  cancelQueuedJobLocally,
+  claimDiscoveryJobs,
+  discoveryReapOutcome,
+  failQueuedJob,
+  isAlreadyClaimedResponse,
+  reapStaleDiscoveryJobs,
+} from "@/lib/discovery-jobs";
 
 // Board CORE #193 (security review F1/F2): an appliance-identity credential is
 // usable only once it has passed the appliance-identity test, which proves the
@@ -22,6 +35,11 @@ const UNVERIFIED_APPLIANCE_CREDENTIAL_ERROR =
 // shared validator; its (sanitised) detail says what to re-save, so show it.
 const HTTP_UNPROCESSABLE_ENTITY = 422;
 const START_REFUSED_FALLBACK = "Discovery refused this credential. Re-save it on Cloud Credentials.";
+
+// CORE #164: the API answers 503 (with Retry-After) when its discovery queue is
+// full; the job stays QUEUED there, so it is failed here only while still QUEUED.
+const HTTP_SERVICE_UNAVAILABLE = 503;
+const DISCOVERY_BUSY_MESSAGE = "The discovery service is busy — try again shortly.";
 
 function applianceCloudFor(cred: CloudCredential): "aws" | "azure" {
   return cred.platform === "AWS" ? "aws" : "azure";
@@ -61,12 +79,32 @@ function buildStartPayload(cred: CloudCredential, jobId: string, engagementId: s
   };
 }
 
-export type StartAllDiscoveryResult = {
+/** Result of startAllDiscovery; `alreadyRunning` counts credentials whose job was already active. */
+export interface StartAllDiscoveryResult {
   error?: string;
   started?: number;
+  alreadyRunning?: number;
+  message?: string;
   /** Review R4: labels of appliance-identity credentials not yet verified. */
   skippedUnverified?: string[];
-};
+}
+
+function startAllMessage(started: number, alreadyRunning: number): string {
+  const parts: string[] = [];
+  if (started > 0) parts.push(`Started ${started} discovery job(s).`);
+  if (alreadyRunning > 0) parts.push(`${alreadyRunning} credential(s) already had discovery in progress — not started again.`);
+  return parts.join(" ");
+}
+
+/**
+ * Message for a failed /discovery/start. A 503 means the API's discovery queue
+ * is full (DISCOVERY_MAX_PENDING) — say so rather than echoing the body; any
+ * other status gets the sanitised backend detail, which names the fix on a 422.
+ */
+function startFailureMessage(status: number, body: string, cred: CloudCredential): string {
+  if (status === HTTP_SERVICE_UNAVAILABLE) return DISCOVERY_BUSY_MESSAGE;
+  return sanitizeBackendDetail(body, `Discovery failed to start (API error ${status}).`, applianceCloudFor(cred));
+}
 
 export async function startAllDiscovery(engagementId: string): Promise<StartAllDiscoveryResult> {
   const gate = await authorizeEngagement(engagementId, "discovery:run");
@@ -105,63 +143,57 @@ export async function startAllDiscovery(engagementId: string): Promise<StartAllD
   const apiUrl = process.env.CNA_API_INTERNAL_URL;
   if (!apiUrl) return { error: "Discovery API is not configured." };
 
-  // Create all job records first in a single transaction so the UI
-  // can display them immediately before any network I/O starts.
-  const jobs = await prisma.$transaction(
-    credentials.map((cred) =>
-      prisma.discoveryJob.create({
-        data: { engagementId, credentialId: cred.id, status: "QUEUED" },
-      }),
-    ),
-  );
+  // CORE #164: claim one job per credential in a single transaction, under a
+  // per-credential advisory lock, reusing any job already QUEUED/RUNNING. The
+  // UI can display the rows immediately, before any network I/O starts.
+  const claims = await claimDiscoveryJobs(engagementId, credentials.map((c) => c.id));
+  const toDispatch = credentials
+    .map((cred, i) => ({ cred, claim: claims[i] }))
+    .filter(({ claim }) => !claim.reused);
+  let alreadyRunning = claims.length - toDispatch.length;
 
-  // Fan out all API calls concurrently — previously sequential (for…of await)
-  // which meant N credentials = N * round-trip latency before the action returned.
+  // Fan out all API calls concurrently.
   const results = await Promise.allSettled(
-    credentials.map(async (cred, i) => {
-      const job = jobs[i];
+    toDispatch.map(async ({ cred, claim }) => {
       const res = await fetch(`${apiUrl}/discovery/start`, {
         method: "POST",
         headers: apiHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify(buildStartPayload(cred, job.id, engagementId)),
+        body: JSON.stringify(buildStartPayload(cred, claim.job.id, engagementId)),
       });
+      // 409: the API already claimed this job (it is no longer QUEUED) — not a failure.
+      if (isAlreadyClaimedResponse(res.status)) return "already-running" as const;
       if (!res.ok) {
         // Same rule as startDiscovery: the raw body stays in the server log;
-        // the job row gets the sanitised detail, which names the fix on a 422.
+        // the job row gets the sanitised detail (failQueuedJob, below).
         const body = await res.text();
-        console.error(`[startAllDiscovery] job ${job.id} API ${res.status}:`, body.slice(0, 500));
-        const message = sanitizeBackendDetail(
-          body,
-          `Discovery failed to start (API error ${res.status}).`,
-          applianceCloudFor(cred),
-        );
-        await prisma.discoveryJob.update({
-          where: { id: job.id },
-          data: { status: "FAILED", errorMessage: message },
-        });
-        throw new Error(message);
+        console.error(`[startAllDiscovery] job ${claim.job.id} API ${res.status}:`, body.slice(0, 500));
+        throw new Error(startFailureMessage(res.status, body, cred));
       }
+      return "started" as const;
     }),
   );
 
-  const started = results.filter((r) => r.status === "fulfilled").length;
-  const failed = results.filter((r) => r.status === "rejected").length;
+  let started = 0;
+  let failed = 0;
+  const failures: Promise<boolean>[] = [];
+  results.forEach((r, i) => {
+    if (r.status === "fulfilled") {
+      if (r.value === "already-running") alreadyRunning += 1;
+      else started += 1;
+      return;
+    }
+    failed += 1;
+    // Only a still-QUEUED job is marked FAILED; the API's own status wins otherwise.
+    const reason = r.reason instanceof Error ? r.reason.message : String(r.reason);
+    failures.push(failQueuedJob(toDispatch[i].claim.job.id, reason).catch(() => false));
+  });
   if (failed > 0) {
     console.error(
       `startAllDiscovery: ${failed} job(s) failed for engagement ${engagementId}:`,
-      results.filter((r) => r.status === "rejected").map((r) => (r as PromiseRejectedResult).reason),
+      results.filter((r) => r.status === "rejected").map((r) => String((r as PromiseRejectedResult).reason)),
     );
-    await Promise.allSettled(
-      results.map((r, i) => {
-        if (r.status === "rejected") {
-          return prisma.discoveryJob.update({
-            where: { id: jobs[i].id },
-            data: { status: "FAILED", errorMessage: String((r as PromiseRejectedResult).reason) },
-          });
-        }
-      }),
-    );
-    if (started === 0)
+    await Promise.all(failures);
+    if (started === 0 && alreadyRunning === 0)
       return {
         error: `All ${failed} discovery job(s) failed to start. Check the credential configuration and try again — details are in the job list below.`,
         skippedUnverified,
@@ -169,7 +201,7 @@ export async function startAllDiscovery(engagementId: string): Promise<StartAllD
   }
 
   revalidatePath(`/engagements/${engagementId}`);
-  return { started, skippedUnverified };
+  return { started, alreadyRunning, message: startAllMessage(started, alreadyRunning), skippedUnverified };
 }
 
 export async function startDiscovery(
@@ -198,16 +230,18 @@ export async function startDiscovery(
   // Clean up legacy duplicate findings at this mutation point (see helper).
   await dedupeDiscoveryFindings(engagementId);
 
-  const job = await prisma.discoveryJob.create({
-    data: { engagementId, credentialId, status: "QUEUED" },
-  });
+  // CORE #164: one active job per credential — reuse an in-flight job rather
+  // than queueing a second, concurrent discovery for the same credential.
+  const [claim] = await claimDiscoveryJobs(engagementId, [credentialId]);
+  const job = claim.job;
+  if (claim.reused) {
+    revalidatePath(`/engagements/${engagementId}`);
+    return { jobId: job.id };
+  }
 
   const apiUrl = process.env.CNA_API_INTERNAL_URL;
   if (!apiUrl) {
-    await prisma.discoveryJob.update({
-      where: { id: job.id },
-      data: { status: "FAILED", errorMessage: "CNA_API_INTERNAL_URL is not configured." },
-    });
+    await failQueuedJob(job.id, "CNA_API_INTERNAL_URL is not configured.");
     return { error: "Discovery API is not configured." };
   }
 
@@ -218,36 +252,102 @@ export async function startDiscovery(
       body: JSON.stringify(buildStartPayload(cred, job.id, engagementId)),
     });
 
-    if (!res.ok) {
+    // 409: the API already claimed this job (no longer QUEUED) — it is running, not failed.
+    if (!res.ok && !isAlreadyClaimedResponse(res.status)) {
       // PY-011 / C4: the raw API response body may echo request input (including
       // secrets) — keep it in the server log only and persist a bounded, sanitised
       // summary to the job row that the UI renders.
       const body = await res.text();
       console.error(`[startDiscovery] job ${job.id} API ${res.status}:`, body.slice(0, 500));
-      const message = sanitizeBackendDetail(
-        body,
-        `Discovery failed to start (API error ${res.status}).`,
-        applianceCloudFor(cred),
-      );
-      await prisma.discoveryJob.update({
-        where: { id: job.id },
-        data: { status: "FAILED", errorMessage: message },
-      });
+      const message = startFailureMessage(res.status, body, cred);
+      // Only a still-QUEUED job is marked FAILED; the API's own status wins otherwise.
+      await failQueuedJob(job.id, message);
       if (res.status === HTTP_UNPROCESSABLE_ENTITY) {
         return { error: message || START_REFUSED_FALLBACK };
       }
+      if (res.status === HTTP_SERVICE_UNAVAILABLE) return { error: DISCOVERY_BUSY_MESSAGE };
       return { error: "Failed to start discovery. Check API logs." };
     }
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
     console.error(`Discovery start failed for job ${job.id}:`, err);
-    await prisma.discoveryJob.update({
-      where: { id: job.id },
-      data: { status: "FAILED", errorMessage: message },
-    });
+    await failQueuedJob(job.id, message);
     return { error: "Could not reach the discovery service. Please try again, or contact your administrator if it persists." };
   }
 
   revalidatePath(`/engagements/${engagementId}`);
   return { jobId: job.id };
+}
+
+/** Result of cancelDiscovery. `cancelRequested` means a RUNNING job will stop at its next checkpoint. */
+export interface CancelDiscoveryResult {
+  error?: string;
+  status?: "CANCELLED" | "CANCEL_REQUESTED";
+}
+
+const CANCEL_UNREACHABLE_MESSAGE =
+  "Could not reach the discovery service to cancel this job. Try again, or contact your administrator if it persists.";
+
+export async function cancelDiscovery(jobId: string): Promise<CancelDiscoveryResult> {
+  if (!jobId) return { error: "Missing parameters." };
+  // The job's engagement is what the caller must be authorized on.
+  const leaseSelect = {
+    engagementId: true, status: true, heartbeatAt: true, updatedAt: true, createdAt: true, cancelRequestedAt: true,
+  } as const;
+  let found = await prisma.discoveryJob.findUnique({ where: { id: jobId }, select: leaseSelect });
+  if (!found) return { error: "Discovery job not found." };
+  const { engagementId } = found;
+
+  const gate = await authorizeEngagement(engagementId, "discovery:run");
+  if (!gate.ok) return { error: denialMessage(gate) };
+
+  // A dead job (runner gone) is expired here, so a retried cancel resolves it
+  // instead of waiting on a runner that will never honour the request.
+  if (discoveryReapOutcome(found) && (await reapStaleDiscoveryJobs({ id: jobId }).catch(() => 0)) > 0) {
+    found = await prisma.discoveryJob.findUnique({ where: { id: jobId }, select: leaseSelect });
+    revalidatePath(`/engagements/${engagementId}`);
+    if (found?.status === "CANCELLED") return { status: "CANCELLED" };
+    return { error: "This discovery job had stopped responding and was marked failed — start it again." };
+  }
+
+  if (!ACTIVE_DISCOVERY_STATUSES.includes(found.status)) {
+    return { error: "This discovery job has already finished." };
+  }
+
+  const apiUrl = process.env.CNA_API_INTERNAL_URL;
+  let res: Response | null = null;
+  if (apiUrl) {
+    try {
+      res = await fetch(`${apiUrl}/discovery/jobs/${encodeURIComponent(jobId)}/cancel`, {
+        method: "POST",
+        headers: apiHeaders(),
+      });
+    } catch (err: unknown) {
+      console.error(`[cancelDiscovery] job ${jobId}: API unreachable:`, err instanceof Error ? err.message : String(err));
+      res = null;
+    }
+  }
+
+  let result: CancelDiscoveryResult;
+  if (!res) {
+    // API unreachable (or not configured): a QUEUED job never reached a runner,
+    // so it is safe to cancel it here. A RUNNING job needs the API.
+    const cancelled = await cancelQueuedJobLocally(jobId);
+    result = cancelled ? { status: "CANCELLED" } : { error: CANCEL_UNREACHABLE_MESSAGE };
+  } else if (res.status === DISCOVERY_CANCEL_CONFLICT_STATUS) {
+    const body = (await res.json().catch(() => ({}))) as { detail?: unknown };
+    const legacy = typeof body.detail === "string" && body.detail.includes(DISCOVERY_CANCEL_LEGACY_MARKER);
+    result = { error: legacy ? CANCEL_LEGACY_JOB_MESSAGE : "This discovery job has already finished." };
+  } else if (res.status === DISCOVERY_CANCEL_NOT_FOUND_STATUS) {
+    result = { error: "Discovery job not found." };
+  } else if (!res.ok) {
+    console.error(`[cancelDiscovery] job ${jobId}: API ${res.status}`);
+    result = { error: "Failed to cancel discovery. Check API logs." };
+  } else {
+    const body = (await res.json().catch(() => ({}))) as { status?: string; cancel_requested?: boolean };
+    result = body.cancel_requested ? { status: "CANCEL_REQUESTED" } : { status: "CANCELLED" };
+  }
+
+  revalidatePath(`/engagements/${engagementId}`);
+  return result;
 }

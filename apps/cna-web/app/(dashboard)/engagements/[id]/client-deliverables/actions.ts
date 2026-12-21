@@ -13,6 +13,7 @@ import {
 } from "@/lib/storage";
 import { sanitizeBackendDetail } from "@/lib/summarize-error";
 import { apiHeaders } from "@/lib/api-client";
+import { finishDeliverable, leaseClaimFields, withDeliverableHeartbeat, writeIfOwned } from "@/lib/job-lease";
 import { recordAuditEvent } from "@/lib/audit";
 import {
   boundPortalTtlHours,
@@ -80,43 +81,40 @@ async function runInteractiveAssessmentInBackground(
   ctx: DeliverableContext,
 ): Promise<void> {
   const steps: ProgressUpdate[] = [];
+  // CORE #164: lease-guarded writes — see lib/job-lease.ts.
   const persistProgress = async (update: ProgressUpdate) => {
     const existing = steps.findIndex((s) => s.stepId === update.stepId);
     if (existing >= 0) steps[existing] = update;
     else steps.push(update);
-    await prisma.deliverable
-      .update({
-        where: { id: deliverableId },
-        data: { progressLog: JSON.stringify(steps) },
-      })
-      .catch(() => {}); // progress persistence must never kill the run
+    await writeIfOwned(deliverableId, { progressLog: JSON.stringify(steps) })
+      .catch(() => false); // progress persistence must never kill the run
   };
 
-  try {
-    const content = await generateComprehensiveReport(ctx, persistProgress);
-    const fileName = `interactive_assessment-${Date.now()}.md`;
-    const blobPath = await uploadDeliverable(engagementId, fileName, content).catch(() => null);
-    await prisma.deliverable.update({
-      where: { id: deliverableId },
-      data: { content, blobPath, status: "COMPLETED", progressLog: JSON.stringify(steps) },
-    });
-  } catch (err) {
-    console.error("[runInteractiveAssessmentInBackground][error]", err);
-    const msg = err instanceof Error ? err.message : String(err);
-    const label =
-      msg.includes("401") || msg.includes("PermissionDenied") || msg.includes("lacks the required")
-        ? "Generation failed: the web app is missing the required 'Cognitive Services User' access on the active AI resource."
-        : "Generation failed — the error has been logged. Retry, or contact your administrator if it persists.";
-    await prisma.deliverable
-      .update({
-        where: { id: deliverableId },
-        data: {
-          status: "FAILED",
-          progressLog: JSON.stringify([...steps, { stepId: "fatal", label, status: "failed" }]),
-        },
-      })
-      .catch(() => {});
-  }
+  await withDeliverableHeartbeat(deliverableId, async () => {
+    try {
+      const content = await generateComprehensiveReport(ctx, persistProgress);
+      const fileName = `interactive_assessment-${Date.now()}.md`;
+      const blobPath = await uploadDeliverable(engagementId, fileName, content).catch(() => null);
+      const finished = await finishDeliverable(deliverableId, "COMPLETED", {
+        content, blobPath, progressLog: JSON.stringify(steps),
+      });
+      if (!finished) {
+        // Lease lost (row replaced by a newer generation, deleted or reaped).
+        console.warn("[runInteractiveAssessmentInBackground][lease-lost]", deliverableId);
+        if (blobPath) await deleteBlob(blobPath, engagementId).catch(() => {});
+      }
+    } catch (err) {
+      console.error("[runInteractiveAssessmentInBackground][error]", err);
+      const msg = err instanceof Error ? err.message : String(err);
+      const label =
+        msg.includes("401") || msg.includes("PermissionDenied") || msg.includes("lacks the required")
+          ? "Generation failed: the web app is missing the required 'Cognitive Services User' access on the active AI resource."
+          : "Generation failed — the error has been logged. Retry, or contact your administrator if it persists.";
+      await finishDeliverable(deliverableId, "FAILED", {
+        progressLog: JSON.stringify([...steps, { stepId: "fatal", label, status: "failed" }]),
+      }).catch(() => false);
+    }
+  });
 }
 
 // Create a single INTERACTIVE_ASSESSMENT deliverable record (replaces existing).
@@ -198,6 +196,7 @@ export async function createInteractiveAssessment(
       progressLog: "[]",
       publishedAt: new Date(),
       publishedBy: gate.userId,
+      ...leaseClaimFields(),
     },
   });
 

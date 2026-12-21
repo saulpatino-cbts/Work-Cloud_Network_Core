@@ -118,6 +118,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Web: one live discovery job per credential, Cancel, and deliverables that cannot
+  spin forever (CORE #164 / CORE T-706, part 2).** Starting discovery takes a per-credential
+  advisory lock, expires a dead job (no heartbeat for 3 minutes, or QUEUED for 3
+  minutes) and reuses a live one instead of running the credential twice; a 409 from
+  the API means "already running", not a failure. Running jobs get a Cancel button.
+  Background deliverable generation (`after()`) now holds the same heartbeat lease: it
+  renews `heartbeatAt` every 30 seconds, only the lease owner can complete or fail the
+  row, a web restart's orphans are reaped to FAILED with an "interrupted — generate
+  again" step when the page or the progress poll loads, and a second live generation of
+  the same type is refused.
+
 - **API: discovery jobs hold a heartbeat lease and persist in one transaction (CORE
   #164 / CORE T-706, part 1).** `/discovery/start` claims a job only from QUEUED (a repeated
   POST returns 409 and starts nothing), a heartbeat thread renews `heartbeatAt` every 30

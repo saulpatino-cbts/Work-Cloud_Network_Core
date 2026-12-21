@@ -1,0 +1,193 @@
+import { hostname } from "node:os";
+import { randomUUID } from "node:crypto";
+import type { DeliverableStatus, DeliverableType, Prisma } from "@prisma/client";
+import { prisma } from "@/lib/prisma";
+
+// CORE #164 (T-706): heartbeat lease for deliverables generated under
+// next/server after() in the web process. The runner that created the row owns
+// it (`leaseOwner`), renews `heartbeatAt` every HEARTBEAT_MS, and is the only
+// writer allowed to move it out of RUNNING. A row whose lease has expired has no
+// live owner (the process restarted or crashed) and is reaped to FAILED, so the
+// polling UI always reaches a terminal state.
+
+/** How often a live runner renews its lease. */
+export const HEARTBEAT_MS = 30_000;
+/** A RUNNING row whose heartbeat is older than this has no live owner. */
+export const LEASE_MS = 180_000;
+/** Rows written by an image older than the lease (heartbeatAt null) fall back to updatedAt. */
+export const LEGACY_STALE_MS = 30 * 60_000;
+
+/** Statuses a generation can be "in flight" in. */
+export const IN_FLIGHT_STATUSES: DeliverableStatus[] = ["QUEUED", "RUNNING"];
+
+/** The step appended to a reaped row's progress log; the UI renders `label`. */
+export const INTERRUPTED_STEP = {
+  stepId: "interrupted",
+  label: "Generation was interrupted — generate again.",
+  status: "failed",
+} as const;
+
+/** Identity of this process for the lifetime of the module: host, pid and a random suffix. */
+export const LEASE_OWNER = `${hostname()}:${process.pid}:${randomUUID().slice(0, 8)}`;
+
+/** The client surface the lease functions use; a transaction client satisfies it. */
+type DeliverableDb = Pick<Prisma.TransactionClient, "deliverable">;
+
+// ─── Pure decision logic (no database) ───────────────────────────────────────
+
+export interface LeaseRow {
+  status: DeliverableStatus | string;
+  heartbeatAt: Date | null;
+  updatedAt: Date;
+}
+
+/**
+ * True when an in-flight row has no live owner: its heartbeat expired, or it
+ * predates the lease (no heartbeat) and has not been touched for LEGACY_STALE_MS.
+ */
+export function isLeaseStale(row: LeaseRow, now: Date = new Date()): boolean {
+  if (!IN_FLIGHT_STATUSES.includes(row.status as DeliverableStatus)) return false;
+  if (row.heartbeatAt) return row.heartbeatAt.getTime() < now.getTime() - LEASE_MS;
+  return row.updatedAt.getTime() < now.getTime() - LEGACY_STALE_MS;
+}
+
+/** The same predicate as isLeaseStale, as a Prisma filter, so the write re-checks it. */
+export function staleLeaseWhere(now: Date = new Date()): Prisma.DeliverableWhereInput {
+  return {
+    status: { in: IN_FLIGHT_STATUSES },
+    OR: [
+      { heartbeatAt: { lt: new Date(now.getTime() - LEASE_MS) } },
+      { heartbeatAt: null, updatedAt: { lt: new Date(now.getTime() - LEGACY_STALE_MS) } },
+    ],
+  };
+}
+
+/** progressLog with the interrupted step appended; tolerates a missing or malformed log. */
+export function appendInterruptedStep(progressLog: string | null): string {
+  let steps: unknown[] = [];
+  if (progressLog) {
+    try {
+      const parsed: unknown = JSON.parse(progressLog);
+      if (Array.isArray(parsed)) steps = parsed;
+    } catch {
+      /* malformed log — start a fresh one */
+    }
+  }
+  return JSON.stringify([...steps, INTERRUPTED_STEP]);
+}
+
+/** The predicate every lease-holder write uses: only the live owner may write. */
+export function ownedWhere(id: string, owner: string = LEASE_OWNER): Prisma.DeliverableWhereInput {
+  return { id, status: "RUNNING", leaseOwner: owner };
+}
+
+/** Fields that claim a row for this process; spread into the create. */
+export function leaseClaimFields(now: Date = new Date()): { leaseOwner: string; heartbeatAt: Date } {
+  return { leaseOwner: LEASE_OWNER, heartbeatAt: now };
+}
+
+// ─── Database operations ─────────────────────────────────────────────────────
+
+/**
+ * Mark every in-flight deliverable matching `where` whose lease has expired as
+ * FAILED with an "interrupted" step. Each write re-applies the stale predicate,
+ * so a row whose owner heartbeats in between is left alone. Returns the count.
+ */
+export async function reapStaleDeliverables(
+  where: Prisma.DeliverableWhereInput,
+  db: DeliverableDb = prisma,
+  now: Date = new Date(),
+): Promise<number> {
+  const stale = await db.deliverable.findMany({
+    where: { AND: [where, staleLeaseWhere(now)] },
+    select: { id: true, progressLog: true },
+  });
+  let reaped = 0;
+  for (const row of stale) {
+    const res = await db.deliverable.updateMany({
+      where: { AND: [{ id: row.id }, staleLeaseWhere(now)] },
+      data: { status: "FAILED", progressLog: appendInterruptedStep(row.progressLog) },
+    });
+    reaped += res.count;
+  }
+  return reaped;
+}
+
+/**
+ * Write a terminal (or progress) update only while this process still owns the
+ * running row. Returns false when the lease was lost — the row was reaped,
+ * deleted or replaced — and nothing was written.
+ */
+export async function writeIfOwned(
+  id: string,
+  data: Prisma.DeliverableUpdateManyMutationInput,
+  db: DeliverableDb = prisma,
+): Promise<boolean> {
+  const res = await db.deliverable.updateMany({ where: ownedWhere(id), data });
+  return res.count > 0;
+}
+
+/** Guarded finish: COMPLETED/FAILED is written only by the live lease owner. */
+export function finishDeliverable(
+  id: string,
+  status: Extract<DeliverableStatus, "COMPLETED" | "FAILED">,
+  data: Omit<Prisma.DeliverableUpdateManyMutationInput, "status"> = {},
+  db: DeliverableDb = prisma,
+): Promise<boolean> {
+  return writeIfOwned(id, { ...data, status }, db);
+}
+
+/**
+ * Renew the lease every HEARTBEAT_MS while `work` runs; stop renewing once the
+ * row is no longer ours (0 rows updated). The interval is always cleared.
+ */
+export async function withDeliverableHeartbeat<T>(
+  id: string,
+  work: () => Promise<T>,
+  db: DeliverableDb = prisma,
+): Promise<T> {
+  const timer = setInterval(() => {
+    db.deliverable
+      .updateMany({ where: ownedWhere(id), data: { heartbeatAt: new Date() } })
+      .then((res) => {
+        if (res.count === 0) clearInterval(timer);
+      })
+      .catch((err: unknown) => {
+        // A transient failure keeps renewing; the lease absorbs a few misses.
+        console.error("[job-lease][heartbeat-error]", id, err instanceof Error ? err.message : String(err));
+      });
+  }, HEARTBEAT_MS);
+  timer.unref?.();
+  try {
+    return await work();
+  } finally {
+    clearInterval(timer);
+  }
+}
+
+/** Outcome of createDeliverablesExclusive: the created value, or the types still generating. */
+export type ExclusiveCreateResult<T> = { ok: true; value: T } | { ok: false; busyTypes: DeliverableType[] };
+
+/**
+ * Create deliverable rows only if no live RUNNING generation of `guardTypes`
+ * exists for the engagement. Serialised per engagement with a transaction-scoped
+ * advisory lock; stale rows are reaped first so a crashed run never blocks.
+ */
+export async function createDeliverablesExclusive<T>(
+  engagementId: string,
+  guardTypes: DeliverableType[],
+  create: (tx: Prisma.TransactionClient) => Promise<T>,
+): Promise<ExclusiveCreateResult<T>> {
+  return prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${engagementId}))`;
+    await reapStaleDeliverables({ engagementId, type: { in: guardTypes } }, tx);
+    const live = await tx.deliverable.findMany({
+      where: { engagementId, type: { in: guardTypes }, status: "RUNNING" },
+      select: { type: true },
+    });
+    if (live.length > 0) {
+      return { ok: false as const, busyTypes: [...new Set(live.map((r) => r.type))] };
+    }
+    return { ok: true as const, value: await create(tx) };
+  });
+}

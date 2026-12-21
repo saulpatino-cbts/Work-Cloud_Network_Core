@@ -11,6 +11,9 @@ const mocks = vi.hoisted(() => ({
   findMany: vi.fn(),
   jobCreate: vi.fn(),
   jobUpdate: vi.fn(),
+  jobUpdateMany: vi.fn(),
+  jobFindFirst: vi.fn(),
+  executeRaw: vi.fn(),
   transaction: vi.fn(),
   fetch: vi.fn(),
 }));
@@ -18,8 +21,12 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/lib/prisma", () => ({
   prisma: {
     cloudCredential: { findUnique: mocks.findUnique, findMany: mocks.findMany },
-    discoveryJob: { create: mocks.jobCreate, update: mocks.jobUpdate },
+    discoveryJob: {
+      create: mocks.jobCreate, update: mocks.jobUpdate,
+      updateMany: mocks.jobUpdateMany, findFirst: mocks.jobFindFirst,
+    },
     $transaction: mocks.transaction,
+    $executeRaw: mocks.executeRaw,
   },
 }));
 vi.mock("@/lib/engagement-authz", () => ({
@@ -61,7 +68,14 @@ function form(): FormData {
 beforeEach(() => {
   for (const m of Object.values(mocks)) m.mockReset();
   mocks.jobCreate.mockResolvedValue({ id: "job-1" });
-  mocks.transaction.mockImplementation(async (ops: unknown[]) => Promise.all(ops));
+  mocks.jobFindFirst.mockResolvedValue(null);
+  mocks.jobUpdateMany.mockResolvedValue({ count: 0 });
+  // CORE #164: jobs are claimed in an interactive transaction (lock, reap, reuse-or-create).
+  mocks.transaction.mockImplementation(async (fn: (tx: unknown) => unknown) =>
+    fn({
+      discoveryJob: { create: mocks.jobCreate, findFirst: mocks.jobFindFirst, updateMany: mocks.jobUpdateMany },
+      $executeRaw: mocks.executeRaw,
+    }));
   mocks.fetch.mockResolvedValue({ ok: true, text: async () => "" });
   vi.stubGlobal("fetch", mocks.fetch);
   vi.stubEnv("CNA_API_INTERNAL_URL", "http://api.internal");
@@ -77,6 +91,13 @@ const SEALED_KEY_FIXTURE = "sealed-fixture";
 /** The shape of the API's review-R3 422 detail for a non-conforming stored row. */
 const REFUSAL =
   "Re-save this AWS credential on Cloud Credentials: Role ARN is not a valid IAM role ARN. Copy the role ARN from the IAM console.";
+
+/** CORE #164: start failures go through failQueuedJob — conditional on QUEUED. */
+const failedMessages = () =>
+  mocks.jobUpdateMany.mock.calls
+    .map(([a]) => a as { where: { status?: string }; data: { status: string; errorMessage?: string } })
+    .filter((a) => a.where.status === "QUEUED" && a.data.status === "FAILED")
+    .map((a) => a.data.errorMessage);
 
 describe("startDiscovery with appliance identity", () => {
   it("sends the generated external ID and no key", async () => {
@@ -115,7 +136,18 @@ describe("startDiscovery with appliance identity", () => {
     const result = await startDiscovery(null, form());
     expect(result.error).toContain("Re-save this AWS credential");
     expect(result.error).toContain("Copy the role ARN");
-    expect(mocks.jobUpdate.mock.calls[0][0].data.errorMessage).toBe(result.error);
+    expect(failedMessages()).toEqual([result.error]);
+  });
+
+  it("tells the user the service is busy on a 503 and fails the job only while QUEUED", async () => {
+    mocks.findUnique.mockResolvedValue(APPLIANCE);
+    mocks.fetch.mockResolvedValue({ ok: false, status: 503, text: async () => "queue full" });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const result = await startDiscovery(null, form());
+    error.mockRestore();
+    expect(result.error).toMatch(/busy.*try again shortly/i);
+    expect(failedMessages()).toEqual([result.error]);
+    expect(mocks.jobUpdate).not.toHaveBeenCalled();
   });
 });
 
@@ -125,7 +157,9 @@ describe("startAllDiscovery with appliance identity", () => {
     mocks.findMany.mockResolvedValue([APPLIANCE, unverified]);
     // Review R4: the skipped label is returned and logged, not dropped silently.
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    expect(await startAllDiscovery(ENGAGEMENT)).toEqual({ started: 1, skippedUnverified: ["Pending AWS"] });
+    expect(await startAllDiscovery(ENGAGEMENT)).toMatchObject({
+      started: 1, alreadyRunning: 0, skippedUnverified: ["Pending AWS"],
+    });
     expect(warn.mock.calls[0][1]).toEqual(["Pending AWS"]);
     warn.mockRestore();
     expect(mocks.jobCreate).toHaveBeenCalledTimes(1);
@@ -147,7 +181,19 @@ describe("startAllDiscovery with appliance identity", () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     await startAllDiscovery(ENGAGEMENT);
     error.mockRestore();
-    const failed = mocks.jobUpdate.mock.calls.map((c) => c[0].data.errorMessage);
-    expect(failed.every((m: string) => m.includes("Re-save this AWS credential"))).toBe(true);
+    const failed = failedMessages();
+    expect(failed).toHaveLength(1);
+    expect(failed[0]).toContain("Re-save this AWS credential");
+    expect(failed[0]).not.toMatch(/^Error:/);
+  });
+
+  it("marks a 503 (queue full) job FAILED with the busy message, conditionally", async () => {
+    mocks.findMany.mockResolvedValue([APPLIANCE]);
+    mocks.fetch.mockResolvedValue({ ok: false, status: 503, text: async () => "queue full" });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const result = await startAllDiscovery(ENGAGEMENT);
+    error.mockRestore();
+    expect(result.error).toBeDefined();
+    expect(failedMessages()).toEqual([expect.stringMatching(/busy.*try again shortly/i)]);
   });
 });

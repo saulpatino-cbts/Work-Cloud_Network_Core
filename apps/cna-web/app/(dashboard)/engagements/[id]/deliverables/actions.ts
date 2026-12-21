@@ -12,6 +12,19 @@ import { after } from "next/server";
 import type { DeliverableType } from "@prisma/client";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { apiHeaders } from "@/lib/api-client";
+import {
+  createDeliverablesExclusive,
+  finishDeliverable,
+  isLeaseStale,
+  leaseClaimFields,
+  reapStaleDeliverables,
+  withDeliverableHeartbeat,
+  writeIfOwned,
+} from "@/lib/job-lease";
+
+// CORE #164: shown when a generation of the requested type is still live.
+const GENERATION_IN_PROGRESS_MESSAGE =
+  "An assessment of this type is already being generated for this engagement. Wait for it to finish, then generate again.";
 
 // ─── Multi-subscription topology merge ────────────────────────────────────────
 // Each CloudCredential is one subscription sync group. We take the latest
@@ -106,42 +119,39 @@ async function runComprehensiveInBackground(
   ctx: DeliverableContext,
 ): Promise<void> {
   const steps: ProgressUpdate[] = [];
+  // CORE #164: every write is lease-guarded — a run whose row was reaped,
+  // deleted or replaced writes nothing.
   const persistProgress = async (update: ProgressUpdate) => {
     const existing = steps.findIndex((s) => s.stepId === update.stepId);
     if (existing >= 0) steps[existing] = update;
     else steps.push(update);
-    await prisma.deliverable
-      .update({
-        where: { id: deliverableId },
-        data: { progressLog: JSON.stringify(steps) },
-      })
-      .catch(() => {}); // progress persistence must never kill the run
+    await writeIfOwned(deliverableId, { progressLog: JSON.stringify(steps) })
+      .catch(() => false); // progress persistence must never kill the run
   };
 
-  try {
-    const content = await generateComprehensiveReport(ctx, persistProgress);
-    const fileName = `comprehensive_assessment-${Date.now()}.md`;
-    const blobPath = await uploadDeliverable(engagementId, fileName, content);
-    await prisma.deliverable.update({
-      where: { id: deliverableId },
-      data: { content, blobPath, status: "COMPLETED", progressLog: JSON.stringify(steps) },
-    });
-    await prisma.engagement.update({
-      where: { id: engagementId },
-      data: { status: "REVIEW" },
-    });
-  } catch (err) {
-    console.error("[runComprehensiveInBackground][error]", err);
-    await prisma.deliverable
-      .update({
-        where: { id: deliverableId },
-        data: {
-          status: "FAILED",
-          progressLog: JSON.stringify([...steps, { stepId: "fatal", label: "Generation failed — the error has been logged. Retry, or contact your administrator if it persists.", status: "failed" }]),
-        },
-      })
-      .catch(() => {});
-  }
+  await withDeliverableHeartbeat(deliverableId, async () => {
+    try {
+      const content = await generateComprehensiveReport(ctx, persistProgress);
+      const fileName = `comprehensive_assessment-${Date.now()}.md`;
+      const blobPath = await uploadDeliverable(engagementId, fileName, content);
+      const finished = await finishDeliverable(deliverableId, "COMPLETED", {
+        content, blobPath, progressLog: JSON.stringify(steps),
+      });
+      if (!finished) {
+        await discardOrphanBlob(deliverableId, blobPath, engagementId);
+        return;
+      }
+      await prisma.engagement.update({
+        where: { id: engagementId },
+        data: { status: "REVIEW" },
+      });
+    } catch (err) {
+      console.error("[runComprehensiveInBackground][error]", err);
+      await finishDeliverable(deliverableId, "FAILED", {
+        progressLog: JSON.stringify([...steps, { stepId: "fatal", label: "Generation failed — the error has been logged. Retry, or contact your administrator if it persists.", status: "failed" }]),
+      }).catch(() => false);
+    }
+  });
 }
 
 async function runSingleShotInBackground(
@@ -149,40 +159,56 @@ async function runSingleShotInBackground(
   engagementId: string,
   ctx: DeliverableContext,
 ): Promise<void> {
-  try {
-    const content = await generateDeliverableContent(ctx);
-    const fileName = `${ctx.type.toLowerCase()}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.md`;
-    const blobPath = await uploadDeliverable(engagementId, fileName, content);
-    await prisma.deliverable.update({
-      where: { id: deliverableId },
-      data: { content, blobPath, status: "COMPLETED" },
-    });
-  } catch (err) {
-    console.error("[runSingleShotInBackground][error]", err);
-    await prisma.deliverable
-      .update({
-        where: { id: deliverableId },
-        data: { status: "FAILED" },
-      })
-      .catch((statusError) => {
+  await withDeliverableHeartbeat(deliverableId, async () => {
+    try {
+      const content = await generateDeliverableContent(ctx);
+      const fileName = `${ctx.type.toLowerCase()}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.md`;
+      const blobPath = await uploadDeliverable(engagementId, fileName, content);
+      const finished = await finishDeliverable(deliverableId, "COMPLETED", { content, blobPath });
+      if (!finished) await discardOrphanBlob(deliverableId, blobPath, engagementId);
+    } catch (err) {
+      console.error("[runSingleShotInBackground][error]", err);
+      await finishDeliverable(deliverableId, "FAILED").catch((statusError) => {
         console.error("[runSingleShotInBackground][status-update-error]", statusError);
+        return false;
       });
-  }
+    }
+  });
+}
+
+// The lease was lost after the upload (row reaped, deleted or replaced): the
+// blob belongs to no row, so remove it rather than leave it orphaned.
+async function discardOrphanBlob(deliverableId: string, blobPath: string, engagementId: string) {
+  console.warn("[deliverables][lease-lost]", deliverableId);
+  await deleteBlob(blobPath, engagementId).catch(() => {});
 }
 
 /** Poll target for the deliverables page while a report is QUEUED/RUNNING. */
 export async function getDeliverableProgress(
   deliverableId: string,
 ): Promise<{ status: string; steps: ProgressUpdate[] } | null> {
-  const deliverable = await prisma.deliverable.findUnique({
+  const progressSelect = {
+    status: true, progressLog: true, engagementId: true, heartbeatAt: true, updatedAt: true,
+  } as const;
+  let deliverable = await prisma.deliverable.findUnique({
     where: { id: deliverableId },
-    select: { status: true, progressLog: true, engagementId: true },
+    select: progressSelect,
   });
   if (!deliverable) return null;
 
   // Progress of an in-flight generation is work in progress, not published output.
   const gate = await authorizeEngagement(deliverable.engagementId, "engagement:readInternal");
   if (!gate.ok) return null;
+
+  // CORE #164: a row whose runner died (web restart) is reaped here so polling
+  // always reaches a terminal state.
+  if (isLeaseStale(deliverable) && (await reapStaleDeliverables({ id: deliverableId }).catch(() => 0)) > 0) {
+    deliverable = await prisma.deliverable.findUnique({
+      where: { id: deliverableId },
+      select: progressSelect,
+    });
+    if (!deliverable) return null;
+  }
 
   let steps: ProgressUpdate[] = [];
   try {
@@ -338,15 +364,21 @@ export async function generateDeliverable(
   // Sectioned Comprehensive Assessment: 12+ AI calls exceed edge timeouts, so
   // create the row immediately (RUNNING) and generate in the background.
   if (type === "COMPREHENSIVE_ASSESSMENT") {
-    const row = await prisma.deliverable.create({
-      data: {
-        engagementId,
-        title,
-        type: type as DeliverableType,
-        status: "RUNNING",
-        progressLog: "[]",
-      },
-    });
+    // CORE #164: one live generation per type per engagement, claimed with a lease.
+    const created = await createDeliverablesExclusive(engagementId, ["COMPREHENSIVE_ASSESSMENT"], (tx) =>
+      tx.deliverable.create({
+        data: {
+          engagementId,
+          title,
+          type: type as DeliverableType,
+          status: "RUNNING",
+          progressLog: "[]",
+          ...leaseClaimFields(),
+        },
+      }),
+    );
+    if (!created.ok) return { error: GENERATION_IN_PROGRESS_MESSAGE };
+    const row = created.value;
     after(() => runComprehensiveInBackground(row.id, engagementId, deliverableCtx));
     revalidatePath(`/engagements/${engagementId}`);
     return { success: true };
@@ -446,28 +478,44 @@ export async function generateAllAssessments(
     engagement.clientOrg,
     existingDeliverables.length + 1,
   );
-  const rows = await prisma.$transaction([
-    prisma.deliverable.create({
-      data: {
-        engagementId,
-        title: comprehensiveTitle,
-        type: "COMPREHENSIVE_ASSESSMENT",
-        status: "RUNNING",
-        progressLog: "[]",
-      },
-    }),
-    ...SINGLE_SHOT_TYPES.map((type, i) =>
-      prisma.deliverable.create({
-        data: {
-          engagementId,
-          title: buildTitle(type, engagement.clientOrg, existingDeliverables.length + i + 2),
-          type: type as DeliverableType,
-          status: "RUNNING",
-          progressLog: "[]",
-        },
-      }),
-    ),
-  ]);
+  // CORE #164: refuse while any of these types is still generating, and claim
+  // every new row with this process's lease in the same create.
+  const created = await createDeliverablesExclusive(
+    engagementId,
+    ["COMPREHENSIVE_ASSESSMENT", ...SINGLE_SHOT_TYPES],
+    async (tx) => {
+      const lease = leaseClaimFields();
+      const newRows = [
+        await tx.deliverable.create({
+          data: {
+            engagementId,
+            title: comprehensiveTitle,
+            type: "COMPREHENSIVE_ASSESSMENT",
+            status: "RUNNING",
+            progressLog: "[]",
+            ...lease,
+          },
+        }),
+      ];
+      for (const [i, type] of SINGLE_SHOT_TYPES.entries()) {
+        newRows.push(
+          await tx.deliverable.create({
+            data: {
+              engagementId,
+              title: buildTitle(type, engagement.clientOrg, existingDeliverables.length + i + 2),
+              type: type as DeliverableType,
+              status: "RUNNING",
+              progressLog: "[]",
+              ...lease,
+            },
+          }),
+        );
+      }
+      return newRows;
+    },
+  );
+  if (!created.ok) return { error: GENERATION_IN_PROGRESS_MESSAGE };
+  const rows = created.value;
   const [comprehensiveRow, ...singleShotRows] = rows;
 
   after(async () => {

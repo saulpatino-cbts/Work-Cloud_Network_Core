@@ -68,7 +68,7 @@ const SEVERITY_STYLE: Record<string, string> = {
 
 // ─── Cancel an active discovery job (CORE #164) ──────────────────────────────
 
-function CancelDiscoveryButton({
+export function CancelDiscoveryButton({
   job,
   onUpdate,
 }: {
@@ -102,12 +102,13 @@ function CancelDiscoveryButton({
   return (
     <span className="inline-flex items-center gap-2">
       {error && <span className="text-xs text-red-600 dark:text-red-400">{error}</span>}
+      {/* CORE #164: never disabled — a hung cancel request must stay retryable. */}
       <button
         type="button"
         onClick={handleClick}
-        disabled={isPending}
+        aria-busy={isPending}
         title={cancelRequested ? "Cancellation requested — click to ask again" : undefined}
-        className="rounded px-2 py-0.5 text-xs font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-900/20 focus:outline-none focus:ring-2 focus:ring-red-500 disabled:cursor-not-allowed disabled:opacity-60"
+        className="rounded px-2 py-0.5 text-xs font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-900/20 focus:outline-none focus:ring-2 focus:ring-red-500 aria-busy:opacity-60"
       >
         {cancelButtonLabel(cancelRequested, isPending)}
       </button>

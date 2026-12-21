@@ -127,7 +127,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   renews `heartbeatAt` every 30 seconds, only the lease owner can complete or fail the
   row, a web restart's orphans are reaped to FAILED with an "interrupted — generate
   again" step when the page or the progress poll loads, and a second live generation of
-  the same type is refused.
+  the same type is refused. Encyclopedia editions and single-shot generation use the
+  same locked claim; a live (leased) deliverable cannot be deleted; the engagement moves
+  to REVIEW only when a generation actually completes, in the same transaction; a
+  completion write that fails marks the row FAILED and removes its orphaned blob; and
+  one credential that cannot be claimed no longer strands the others.
 
 - **API: discovery jobs hold a heartbeat lease and persist in one transaction (CORE
   #164 / CORE T-706, part 1).** `/discovery/start` claims a job only from QUEUED (a repeated

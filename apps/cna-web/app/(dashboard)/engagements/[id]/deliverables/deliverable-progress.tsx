@@ -8,6 +8,7 @@
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { getDeliverableProgress } from "./actions";
+import { generationFailureMessage } from "@/lib/deliverable-failure";
 
 interface Step {
   stepId: string;
@@ -16,6 +17,8 @@ interface Step {
 }
 
 const POLL_MS = 3_000;
+// Shown for a FAILED generation whose progress log records no reason.
+const FAILED_FALLBACK = "Generation failed — delete and regenerate";
 
 export function DeliverableProgress({ deliverableId }: { deliverableId: string }) {
   const router = useRouter();
@@ -48,6 +51,11 @@ export function DeliverableProgress({ deliverableId }: { deliverableId: string }
     };
   }, [deliverableId, router]);
 
+  return <DeliverableProgressView status={status} steps={steps} />;
+}
+
+/** Presentational half of DeliverableProgress (no polling), so each state renders testably. */
+export function DeliverableProgressView({ status, steps }: { status: string; steps: Step[] }) {
   const done = steps.filter((s) => s.status === "done" || s.status === "skipped").length;
   const total = 14; // 12 domain sections + executive summary + assembly
   const running = steps.filter((s) => s.status === "running").map((s) => s.label);
@@ -55,7 +63,7 @@ export function DeliverableProgress({ deliverableId }: { deliverableId: string }
   if (status === "FAILED") {
     return (
       <span className="rounded border border-red-800/40 bg-red-50 dark:bg-red-900/20 px-2 py-1 text-xs font-medium text-red-600 dark:text-red-400">
-        Generation failed — delete and regenerate
+        {generationFailureMessage(steps, FAILED_FALLBACK)}
       </span>
     );
   }

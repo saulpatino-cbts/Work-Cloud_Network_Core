@@ -21,6 +21,7 @@ import {
   discoveryReapOutcome,
   failQueuedJob,
   isAlreadyClaimedResponse,
+  isFailedClaim,
   reapStaleDiscoveryJobs,
 } from "@/lib/discovery-jobs";
 
@@ -89,10 +90,11 @@ export interface StartAllDiscoveryResult {
   skippedUnverified?: string[];
 }
 
-function startAllMessage(started: number, alreadyRunning: number): string {
+function startAllMessage(started: number, alreadyRunning: number, notQueued = 0): string {
   const parts: string[] = [];
   if (started > 0) parts.push(`Started ${started} discovery job(s).`);
   if (alreadyRunning > 0) parts.push(`${alreadyRunning} credential(s) already had discovery in progress — not started again.`);
+  if (notQueued > 0) parts.push(`${notQueued} credential(s) could not be queued — try again.`);
   return parts.join(" ");
 }
 
@@ -143,14 +145,18 @@ export async function startAllDiscovery(engagementId: string): Promise<StartAllD
   const apiUrl = process.env.CNA_API_INTERNAL_URL;
   if (!apiUrl) return { error: "Discovery API is not configured." };
 
-  // CORE #164: claim one job per credential in a single transaction, under a
-  // per-credential advisory lock, reusing any job already QUEUED/RUNNING. The
-  // UI can display the rows immediately, before any network I/O starts.
-  const claims = await claimDiscoveryJobs(engagementId, credentials.map((c) => c.id));
-  const toDispatch = credentials
-    .map((cred, i) => ({ cred, claim: claims[i] }))
-    .filter(({ claim }) => !claim.reused);
-  let alreadyRunning = claims.length - toDispatch.length;
+  // CORE #164: claim one job per credential (each in its own short transaction
+  // under a per-credential advisory lock), reusing any job already
+  // QUEUED/RUNNING. A credential whose claim failed is reported and skipped;
+  // the others are still dispatched. The UI can display the rows immediately.
+  const claimResults = await claimDiscoveryJobs(engagementId, credentials.map((c) => c.id));
+  const claimFailures = claimResults.filter(isFailedClaim);
+  const claimed = credentials.flatMap((cred, i) => {
+    const claim = claimResults[i];
+    return isFailedClaim(claim) ? [] : [{ cred, claim }];
+  });
+  const toDispatch = claimed.filter(({ claim }) => !claim.reused);
+  let alreadyRunning = claimed.length - toDispatch.length;
 
   // Fan out all API calls concurrently.
   const results = await Promise.allSettled(
@@ -174,7 +180,7 @@ export async function startAllDiscovery(engagementId: string): Promise<StartAllD
   );
 
   let started = 0;
-  let failed = 0;
+  let failed = claimFailures.length;
   const failures: Promise<boolean>[] = [];
   results.forEach((r, i) => {
     if (r.status === "fulfilled") {
@@ -201,7 +207,12 @@ export async function startAllDiscovery(engagementId: string): Promise<StartAllD
   }
 
   revalidatePath(`/engagements/${engagementId}`);
-  return { started, alreadyRunning, message: startAllMessage(started, alreadyRunning), skippedUnverified };
+  return {
+    started,
+    alreadyRunning,
+    message: startAllMessage(started, alreadyRunning, claimFailures.length),
+    skippedUnverified,
+  };
 }
 
 export async function startDiscovery(
@@ -233,6 +244,7 @@ export async function startDiscovery(
   // CORE #164: one active job per credential — reuse an in-flight job rather
   // than queueing a second, concurrent discovery for the same credential.
   const [claim] = await claimDiscoveryJobs(engagementId, [credentialId]);
+  if (isFailedClaim(claim)) return { error: claim.error };
   const job = claim.job;
   if (claim.reused) {
     revalidatePath(`/engagements/${engagementId}`);

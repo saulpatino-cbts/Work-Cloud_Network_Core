@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // CORE #164 (T-706): generateDeliverable(COMPREHENSIVE_ASSESSMENT) and
 // generateAllAssessments must not start a second live generation of the same
@@ -15,6 +15,8 @@ const mocks = vi.hoisted(() => ({
   generateContent: vi.fn(),
   generateComprehensive: vi.fn(),
   upload: vi.fn(),
+  deleteBlob: vi.fn(),
+  deliverableFindFirst: vi.fn(),
   /** One entry per $transaction: every op it ran, and whether it committed. */
   txLog: [] as { ops: string[]; committed: boolean }[],
   /** Ops run on the root client, outside any transaction. */
@@ -37,6 +39,7 @@ vi.mock("@/lib/prisma", () => {
         create: rec("deliverable.create", (...a: unknown[]) => mocks.deliverableCreate(...a)),
         updateMany: rec("deliverable.updateMany", (...a: unknown[]) => mocks.deliverableUpdateMany(...a)),
         deleteMany: rec("deliverable.deleteMany", (...a: unknown[]) => mocks.deliverableDeleteMany(...a)),
+        findFirst: rec("deliverable.findFirst", (...a: unknown[]) => mocks.deliverableFindFirst(...a)),
       },
       engagement: {
         findUnique: async () => ({ id: "eng-1", name: "E", clientOrg: "Org" }),
@@ -65,7 +68,7 @@ vi.mock("@/lib/prisma", () => {
 });
 vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: vi.fn().mockResolvedValue(true) }));
 vi.mock("@/lib/storage", () => ({ isBlobStorageAvailable: () => true, STORAGE_UNAVAILABLE_MESSAGE: "storage unavailable" }));
-vi.mock("@/lib/blob", () => ({ uploadDeliverable: mocks.upload, deleteBlob: vi.fn().mockResolvedValue(undefined) }));
+vi.mock("@/lib/blob", () => ({ uploadDeliverable: mocks.upload, deleteBlob: mocks.deleteBlob }));
 vi.mock("@/lib/openai", () => ({ generateDeliverableContent: mocks.generateContent }));
 vi.mock("@/lib/report-orchestrator", () => ({ generateComprehensiveReport: mocks.generateComprehensive }));
 vi.mock("@/lib/api-client", () => ({ apiHeaders: () => ({}) }));
@@ -73,7 +76,7 @@ vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
 vi.mock("next/server", () => ({ after: mocks.after }));
 
 import {
-  generateAllAssessments, generateDeliverable,
+  deleteDeliverable, generateAllAssessments, generateDeliverable,
 } from "../app/(dashboard)/engagements/[id]/deliverables/actions";
 
 function form(type?: string): FormData {
@@ -103,6 +106,9 @@ beforeEach(() => {
   mocks.generateContent.mockResolvedValue("# body");
   mocks.generateComprehensive.mockResolvedValue("# report");
   mocks.upload.mockResolvedValue("blob/path.md");
+  mocks.deleteBlob.mockResolvedValue(undefined);
+  mocks.deliverableFindFirst.mockResolvedValue(null);
+  mocks.engagementUpdate.mockResolvedValue({});
 });
 
 /** The transaction that wrote the guarded COMPLETED, if any. */
@@ -221,5 +227,154 @@ describe("completion and engagement → REVIEW commit together (review finding 2
     mocks.deliverableUpdateMany.mockResolvedValue({ count: 0 });
     await run();
     expect(mocks.engagementUpdate).not.toHaveBeenCalled();
+  });
+});
+const failedWrites = () =>
+  mocks.deliverableUpdateMany.mock.calls.filter(([a]) => (a as { data: { status?: string } }).data.status === "FAILED");
+
+describe("blob cleanup when the completion write throws (PRRT_kwDOUbVS1c7HHnMs)", () => {
+  it("comprehensive runner deletes the uploaded blob when completion throws (row never references it)", async () => {
+    liveRunOf(null);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await generateDeliverable(null, form("COMPREHENSIVE_ASSESSMENT"));
+    mocks.engagementUpdate.mockRejectedValueOnce(new Error("db down"));
+    await (mocks.after.mock.calls[0][0] as () => Promise<void>)();
+    expect(failedWrites()).toHaveLength(1);
+    expect(mocks.deleteBlob).toHaveBeenCalledWith("blob/path.md", "eng-1");
+  });
+
+  it("keeps the blob when the row turns out to reference it (ambiguous commit)", async () => {
+    liveRunOf(null);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await generateDeliverable(null, form("COMPREHENSIVE_ASSESSMENT"));
+    mocks.engagementUpdate.mockRejectedValueOnce(new Error("db down"));
+    mocks.deliverableFindFirst.mockResolvedValue({ id: "d-COMPREHENSIVE_ASSESSMENT" });
+    await (mocks.after.mock.calls[0][0] as () => Promise<void>)();
+    expect(mocks.deleteBlob).not.toHaveBeenCalled();
+  });
+
+  it("generate-all single-shot runner deletes the blob when completion throws", async () => {
+    liveRunOf(null);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    mocks.generateComprehensive.mockRejectedValue(new Error("skip comprehensive"));
+    mocks.upload.mockImplementation(async (_e: string, fileName: string) => `blob/${fileName}`);
+    mocks.engagementUpdate.mockRejectedValue(new Error("db down"));
+    await generateAllAssessments(null, form());
+    await (mocks.after.mock.calls[0][0] as () => Promise<void>)();
+    expect(mocks.deleteBlob).toHaveBeenCalledTimes(4); // one per single-shot type
+    mocks.engagementUpdate.mockReset();
+  });
+});
+
+describe("single-shot completion throws (PRRT_kwDOUbVS1c7HH4Df)", () => {
+  it("marks the still-owned row FAILED, removes the blob and returns an error", async () => {
+    liveRunOf(null);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    mocks.engagementUpdate.mockRejectedValueOnce(new Error("db down"));
+    const result = await generateDeliverable(null, form("EXECUTIVE_SUMMARY"));
+    expect(result.error).toMatch(/could not be saved/);
+    const [[failed]] = failedWrites();
+    expect(failed.where).toMatchObject({ id: "d-EXECUTIVE_SUMMARY", status: "RUNNING" });
+    expect(typeof (failed.where as { leaseOwner?: unknown }).leaseOwner).toBe("string");
+    expect(mocks.deleteBlob).toHaveBeenCalledWith("blob/path.md", "eng-1");
+  });
+});
+
+describe("generate-all moves the engagement to REVIEW on completion only (PRRT_kwDOUbVS1c7HH4D2)", () => {
+  it("does not touch the engagement at dispatch; each runner commits REVIEW with its completion", async () => {
+    liveRunOf(null);
+    await generateAllAssessments(null, form());
+    expect(mocks.engagementUpdate).not.toHaveBeenCalled();
+
+    await (mocks.after.mock.calls[0][0] as () => Promise<void>)();
+    const completions = mocks.txLog.filter((t) => t.ops.includes("engagement.update"));
+    expect(completions).toHaveLength(5); // comprehensive + 4 single-shot
+    for (const tx of completions) {
+      expect(tx.ops).toEqual(["deliverable.updateMany", "engagement.update"]);
+      expect(tx.committed).toBe(true);
+    }
+    expect(mocks.rootOps).not.toContain("engagement.update");
+  });
+
+  it("leaves the engagement alone when every runner fails", async () => {
+    liveRunOf(null);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    mocks.generateComprehensive.mockRejectedValue(new Error("x"));
+    mocks.generateContent.mockRejectedValue(new Error("x"));
+    await generateAllAssessments(null, form());
+    await (mocks.after.mock.calls[0][0] as () => Promise<void>)();
+    expect(mocks.engagementUpdate).not.toHaveBeenCalled();
+  });
+});
+
+describe("encyclopedia editions use the leased claim (PRRT_kwDOUbVS1c7HIWq9)", () => {
+  const fetchMock = vi.fn();
+  beforeEach(() => {
+    vi.stubEnv("CNA_API_INTERNAL_URL", "http://api.internal");
+    vi.stubGlobal("fetch", fetchMock);
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ content: "<html/>" }), { status: 200 }));
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  });
+
+  it("refuses while a live run of the edition exists, before calling the report API", async () => {
+    liveRunOf("ENCYCLOPEDIA_CONDENSED");
+    const result = await generateDeliverable(null, form("ENCYCLOPEDIA_CONDENSED"));
+    expect(result.error).toMatch(/already being generated/);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(mocks.deliverableCreate).not.toHaveBeenCalled();
+  });
+
+  it("claims a leased RUNNING row first, then completes guarded with REVIEW in one transaction", async () => {
+    liveRunOf(null);
+    fetchMock.mockImplementation(async () => {
+      expect(mocks.deliverableCreate).toHaveBeenCalledTimes(1); // claimed before the render
+      return new Response(JSON.stringify({ content: "<html/>" }), { status: 200 });
+    });
+    await expect(generateDeliverable(null, form("ENCYCLOPEDIA_CONDENSED"))).resolves.toEqual({ success: true });
+    expect(mocks.deliverableCreate.mock.calls[0][0].data).toMatchObject({ status: "RUNNING", type: "ENCYCLOPEDIA_CONDENSED" });
+    expect(completionTx()?.ops).toEqual(["deliverable.updateMany", "engagement.update"]);
+    expect(mocks.rootOps).not.toContain("deliverable.create");
+  });
+
+  it("removes its own claim when the report API fails", async () => {
+    liveRunOf(null);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    fetchMock.mockResolvedValue(new Response("nope", { status: 502 }));
+    const result = await generateDeliverable(null, form("ENCYCLOPEDIA_EXPANDED"));
+    expect(result.error).toMatch(/API error 502/);
+    expect(mocks.deliverableDeleteMany.mock.calls[0][0].where).toMatchObject({ id: "d-ENCYCLOPEDIA_EXPANDED", status: "RUNNING" });
+  });
+});
+
+describe("delete refuses a live generation (PRRT_kwDOUbVS1c7HIqI1)", () => {
+  function deleteForm() {
+    const f = new FormData();
+    f.set("engagementId", "eng-1");
+    f.set("deliverableId", "d-1");
+    return f;
+  }
+
+  it("does not delete a RUNNING row whose lease is current", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    mocks.deliverableFindFirst.mockResolvedValue({
+      blobPath: null, status: "RUNNING", heartbeatAt: new Date(), updatedAt: new Date(),
+    });
+    await deleteDeliverable(deleteForm());
+    expect(mocks.deliverableDeleteMany).not.toHaveBeenCalled();
+    expect(mocks.deleteBlob).not.toHaveBeenCalled();
+  });
+
+  it("deletes an expired RUNNING row, re-checking deletability in the delete", async () => {
+    mocks.deliverableFindFirst.mockResolvedValue({
+      blobPath: null, status: "RUNNING", heartbeatAt: new Date(Date.now() - 3_600_000), updatedAt: new Date(0),
+    });
+    await deleteDeliverable(deleteForm());
+    const where = mocks.deliverableDeleteMany.mock.calls[0][0].where as { AND: unknown[] };
+    expect(where.AND[0]).toEqual({ id: "d-1", engagementId: "eng-1" });
+    expect(where.AND[1]).toMatchObject({ OR: [{ status: { notIn: ["QUEUED", "RUNNING"] } }, expect.anything()] });
   });
 });

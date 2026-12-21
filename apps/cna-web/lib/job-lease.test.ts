@@ -8,10 +8,16 @@ const mocks = vi.hoisted(() => ({
   create: vi.fn(),
   executeRaw: vi.fn(),
   transaction: vi.fn(),
+  findFirst: vi.fn(),
+  deleteBlob: vi.fn(),
 }));
 
+vi.mock("@/lib/blob", () => ({ deleteBlob: mocks.deleteBlob }));
+
 vi.mock("@/lib/prisma", () => {
-  const deliverable = { findMany: mocks.findMany, updateMany: mocks.updateMany, create: mocks.create };
+  const deliverable = {
+    findMany: mocks.findMany, updateMany: mocks.updateMany, create: mocks.create, findFirst: mocks.findFirst,
+  };
   const tx = { deliverable, $executeRaw: mocks.executeRaw };
   mocks.transaction.mockImplementation(async (fn: (t: typeof tx) => unknown) => fn(tx));
   return { prisma: { deliverable, $transaction: mocks.transaction } };
@@ -25,6 +31,9 @@ import {
   LEGACY_STALE_MS,
   appendInterruptedStep,
   createDeliverablesExclusive,
+  deletableWhere,
+  discardBlobUnlessReferenced,
+  isLiveGeneration,
   finishDeliverable,
   isLeaseStale,
   leaseClaimFields,
@@ -43,6 +52,8 @@ beforeEach(() => {
   mocks.updateMany.mockReset();
   mocks.create.mockReset();
   mocks.executeRaw.mockReset();
+  mocks.findFirst.mockReset();
+  mocks.deleteBlob.mockReset();
   mocks.updateMany.mockResolvedValue({ count: 1 });
 });
 
@@ -205,5 +216,74 @@ describe("createDeliverablesExclusive", () => {
     mocks.findMany.mockResolvedValue([]);
     const result = await createDeliverablesExclusive("eng-1", ["COMPREHENSIVE_ASSESSMENT"], async () => "row");
     expect(result).toEqual({ ok: true, value: "row" });
+  });
+});
+
+describe("withDeliverableHeartbeat — serialised renewals (review PRRT_kwDOUbVS1c7HHnL5)", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it("never starts a renewal while the previous one is still in flight", async () => {
+    let settle: (v: { count: number }) => void = () => {};
+    mocks.updateMany.mockImplementationOnce(() => new Promise((resolve) => { settle = resolve; }));
+    let finish: () => void = () => {};
+    const run = withDeliverableHeartbeat("d1", () => new Promise<void>((resolve) => { finish = resolve; }));
+
+    // The first UPDATE hangs; several intervals pass — no overlapping second write.
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_MS * 4);
+    expect(mocks.updateMany).toHaveBeenCalledTimes(1);
+
+    // Once it settles, the next renewal is scheduled a full HEARTBEAT_MS later.
+    settle({ count: 1 });
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_MS - 1);
+    expect(mocks.updateMany).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mocks.updateMany).toHaveBeenCalledTimes(2);
+
+    finish();
+    await run;
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_MS * 3);
+    expect(mocks.updateMany).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not schedule another renewal when an in-flight one settles after the work finished", async () => {
+    let settle: (v: { count: number }) => void = () => {};
+    mocks.updateMany.mockImplementationOnce(() => new Promise((resolve) => { settle = resolve; }));
+    let finish: () => void = () => {};
+    const run = withDeliverableHeartbeat("d1", () => new Promise<void>((resolve) => { finish = resolve; }));
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_MS);
+    finish();
+    await run;
+    settle({ count: 1 });
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_MS * 3);
+    expect(mocks.updateMany).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("delete guard (review PRRT_kwDOUbVS1c7HIqI1)", () => {
+  it("treats an unexpired in-flight row as live and an expired or terminal one as deletable", () => {
+    expect(isLiveGeneration({ status: "RUNNING", heartbeatAt: ago(1_000), updatedAt: ago(1_000) }, NOW)).toBe(true);
+    expect(isLiveGeneration({ status: "RUNNING", heartbeatAt: ago(LEASE_MS + 1), updatedAt: NOW }, NOW)).toBe(false);
+    expect(isLiveGeneration({ status: "RUNNING", heartbeatAt: null, updatedAt: ago(LEGACY_STALE_MS + 1) }, NOW)).toBe(false);
+    expect(isLiveGeneration({ status: "COMPLETED", heartbeatAt: NOW, updatedAt: NOW }, NOW)).toBe(false);
+  });
+
+  it("deletes only terminal rows or rows matching the stale-lease predicate", () => {
+    expect(deletableWhere(NOW)).toEqual({ OR: [{ status: { notIn: ["QUEUED", "RUNNING"] } }, staleLeaseWhere(NOW)] });
+  });
+});
+
+describe("discardBlobUnlessReferenced", () => {
+  it("deletes the blob when no row references it (completion rolled back)", async () => {
+    mocks.findFirst.mockResolvedValue(null);
+    await discardBlobUnlessReferenced("d1", "deliverables/eng-1/x.md", "eng-1");
+    expect(mocks.findFirst).toHaveBeenCalledWith({ where: { id: "d1", blobPath: "deliverables/eng-1/x.md" }, select: { id: true } });
+    expect(mocks.deleteBlob).toHaveBeenCalledWith("deliverables/eng-1/x.md", "eng-1");
+  });
+
+  it("keeps the blob when the row references it (an ambiguous commit landed)", async () => {
+    mocks.findFirst.mockResolvedValue({ id: "d1" });
+    await discardBlobUnlessReferenced("d1", "deliverables/eng-1/x.md", "eng-1");
+    expect(mocks.deleteBlob).not.toHaveBeenCalled();
   });
 });

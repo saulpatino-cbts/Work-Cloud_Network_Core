@@ -14,8 +14,10 @@ import {
 import { sanitizeBackendDetail } from "@/lib/summarize-error";
 import { apiHeaders } from "@/lib/api-client";
 import {
-  createDeliverablesExclusive, finishDeliverable, leaseClaimFields, withDeliverableHeartbeat, writeIfOwned,
+  DELETE_LIVE_GENERATION_MESSAGE, createDeliverablesExclusive, deletableWhere, discardBlobUnlessReferenced,
+  finishDeliverable, isLiveGeneration, leaseClaimFields, withDeliverableHeartbeat, writeIfOwned,
 } from "@/lib/job-lease";
+import { FATAL_STEP_ID } from "@/lib/deliverable-failure";
 import { recordAuditEvent } from "@/lib/audit";
 import {
   boundPortalTtlHours,
@@ -98,10 +100,13 @@ async function runInteractiveAssessmentInBackground(
   };
 
   await withDeliverableHeartbeat(deliverableId, async () => {
+    // Kept in scope for the error path: a completion write that throws after
+    // the upload must not leave the blob orphaned.
+    let blobPath: string | null = null;
     try {
       const content = await generateComprehensiveReport(ctx, persistProgress);
       const fileName = `interactive_assessment-${Date.now()}.md`;
-      const blobPath = await uploadDeliverable(engagementId, fileName, content).catch(() => null);
+      blobPath = await uploadDeliverable(engagementId, fileName, content).catch(() => null);
       const finished = await finishDeliverable(deliverableId, "COMPLETED", {
         content, blobPath, progressLog: JSON.stringify(steps),
       });
@@ -118,8 +123,9 @@ async function runInteractiveAssessmentInBackground(
           ? "Generation failed: the web app is missing the required 'Cognitive Services User' access on the active AI resource."
           : "Generation failed — the error has been logged. Retry, or contact your administrator if it persists.";
       await finishDeliverable(deliverableId, "FAILED", {
-        progressLog: JSON.stringify([...steps, { stepId: "fatal", label, status: "failed" }]),
+        progressLog: JSON.stringify([...steps, { stepId: FATAL_STEP_ID, label, status: "failed" }]),
       }).catch(() => false);
+      if (blobPath) await discardBlobUnlessReferenced(deliverableId, blobPath, engagementId);
     }
   });
 }
@@ -233,9 +239,15 @@ export async function deleteDeliverableFromPortal(formData: FormData) {
   // artifacts are not orphaned in object storage.
   const record = await prisma.deliverable.findFirst({
     where: { id: deliverableId, engagementId },
-    select: { blobPath: true },
+    select: { blobPath: true, status: true, heartbeatAt: true, updatedAt: true },
   });
   if (!record) return;
+  // CORE #164: never delete a live generation under its runner — that would
+  // free the duplicate guard for a concurrent second run. Expired leases may go.
+  if (isLiveGeneration(record)) {
+    console.warn("[deleteDeliverableFromPortal][refused-live]", deliverableId, DELETE_LIVE_GENERATION_MESSAGE);
+    return;
+  }
   // Scope storage cleanup to this authorized engagement on either cloud.
   if (record.blobPath && isBlobStorageAvailable()) {
     try {
@@ -245,7 +257,7 @@ export async function deleteDeliverableFromPortal(formData: FormData) {
     }
   }
 
-  await prisma.deliverable.deleteMany({ where: { id: deliverableId, engagementId } });
+  await prisma.deliverable.deleteMany({ where: { AND: [{ id: deliverableId, engagementId }, deletableWhere()] } });
   revalidatePath(`/engagements/${engagementId}`);
 }
 

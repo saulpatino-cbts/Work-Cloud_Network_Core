@@ -11,6 +11,10 @@ const mocks = vi.hoisted(() => ({
   updateMany: vi.fn(),
   deleteMany: vi.fn(),
   executeRaw: vi.fn(),
+  findFirst: vi.fn(),
+  upload: vi.fn(),
+  deleteBlob: vi.fn(),
+  generate: vi.fn(),
   after: vi.fn(),
   /** Per transaction: ops in order. Root-client ops go to rootOps. */
   txOps: [] as string[][],
@@ -29,6 +33,7 @@ vi.mock("@/lib/prisma", () => {
       create: (...a: unknown[]) => { log.push("create"); return mocks.create(...a); },
       updateMany: (...a: unknown[]) => { log.push("updateMany"); return mocks.updateMany(...a); },
       deleteMany: (...a: unknown[]) => { log.push("deleteMany"); return mocks.deleteMany(...a); },
+      findFirst: (...a: unknown[]) => { log.push("findFirst"); return mocks.findFirst(...a); },
     },
     $executeRaw: (...a: unknown[]) => { log.push("lock"); return mocks.executeRaw(...a); },
   });
@@ -53,8 +58,8 @@ vi.mock("@/lib/storage", () => ({
   isBlobStorageAvailable: () => true, isPortalPublishingAvailable: () => true,
   PORTAL_UNAVAILABLE_MESSAGE: "portal unavailable", STORAGE_UNAVAILABLE_MESSAGE: "storage unavailable",
 }));
-vi.mock("@/lib/blob", () => ({ uploadDeliverable: vi.fn(), deleteBlob: vi.fn() }));
-vi.mock("@/lib/report-orchestrator", () => ({ generateComprehensiveReport: vi.fn() }));
+vi.mock("@/lib/blob", () => ({ uploadDeliverable: mocks.upload, deleteBlob: mocks.deleteBlob }));
+vi.mock("@/lib/report-orchestrator", () => ({ generateComprehensiveReport: mocks.generate }));
 vi.mock("@/lib/summarize-error", () => ({ sanitizeBackendDetail: (_: unknown, f: string) => f }));
 vi.mock("@/lib/api-client", () => ({ apiHeaders: () => ({}) }));
 vi.mock("@/lib/audit", () => ({ recordAuditEvent: vi.fn() }));
@@ -62,7 +67,7 @@ vi.mock("@/lib/portal-token", () => ({}));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
 vi.mock("next/server", () => ({ after: mocks.after }));
 
-import { createInteractiveAssessment } from "../app/(dashboard)/engagements/[id]/client-deliverables/actions";
+import { createInteractiveAssessment, deleteDeliverableFromPortal } from "../app/(dashboard)/engagements/[id]/client-deliverables/actions";
 
 type FindManyArgs = { where?: { status?: unknown; AND?: unknown; type?: unknown } };
 
@@ -82,6 +87,10 @@ beforeEach(() => {
   mocks.create.mockResolvedValue({ id: "ia-new" });
   mocks.deleteMany.mockResolvedValue({ count: 1 });
   mocks.updateMany.mockResolvedValue({ count: 0 });
+  mocks.findFirst.mockResolvedValue(null);
+  mocks.upload.mockResolvedValue("deliverables/eng-1/ia.md");
+  mocks.deleteBlob.mockResolvedValue(undefined);
+  mocks.generate.mockResolvedValue("# report");
 });
 
 describe("createInteractiveAssessment — one live generation per engagement", () => {
@@ -112,5 +121,63 @@ describe("createInteractiveAssessment — one live generation per engagement", (
     const { data } = mocks.create.mock.calls[0][0];
     expect(data).toMatchObject({ status: "RUNNING", type: "INTERACTIVE_ASSESSMENT" });
     expect(typeof data.leaseOwner).toBe("string");
+  });
+});
+
+type UpdateArgs = { where: Record<string, unknown>; data: { status?: string } };
+
+describe("interactive runner — blob cleanup when completion throws (PRRT_kwDOUbVS1c7HIqJn)", () => {
+  async function runBackground() {
+    liveInteractive(false);
+    await createInteractiveAssessment("eng-1");
+    await (mocks.after.mock.calls[0][0] as () => Promise<void>)();
+  }
+
+  it("deletes the uploaded blob and fails the row when the guarded COMPLETED write throws", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    mocks.updateMany.mockImplementation(async ({ data }: UpdateArgs) => {
+      if (data.status === "COMPLETED") throw new Error("db down");
+      return { count: 1 };
+    });
+    await runBackground();
+    const failed = mocks.updateMany.mock.calls.find(([a]) => (a as UpdateArgs).data.status === "FAILED");
+    expect(failed?.[0].where).toMatchObject({ id: "ia-new", status: "RUNNING" });
+    expect(mocks.findFirst).toHaveBeenCalledWith({ where: { id: "ia-new", blobPath: "deliverables/eng-1/ia.md" }, select: { id: true } });
+    expect(mocks.deleteBlob).toHaveBeenCalledWith("deliverables/eng-1/ia.md", "eng-1");
+  });
+
+  it("keeps the blob on a normal completion", async () => {
+    mocks.updateMany.mockResolvedValue({ count: 1 });
+    await runBackground();
+    expect(mocks.deleteBlob).not.toHaveBeenCalled();
+  });
+});
+
+describe("portal delete refuses a live generation (PRRT_kwDOUbVS1c7HIqI1)", () => {
+  function deleteForm() {
+    const f = new FormData();
+    f.set("engagementId", "eng-1");
+    f.set("deliverableId", "ia-1");
+    return f;
+  }
+
+  it("does not delete a RUNNING interactive row whose lease is current", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    mocks.findFirst.mockResolvedValue({
+      blobPath: null, status: "RUNNING", heartbeatAt: new Date(), updatedAt: new Date(),
+    });
+    await deleteDeliverableFromPortal(deleteForm());
+    expect(mocks.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it("deletes a terminal row, re-checking deletability in the delete", async () => {
+    mocks.findFirst.mockResolvedValue({
+      blobPath: "deliverables/eng-1/ia.md", status: "COMPLETED", heartbeatAt: new Date(), updatedAt: new Date(),
+    });
+    await deleteDeliverableFromPortal(deleteForm());
+    expect(mocks.deleteBlob).toHaveBeenCalledWith("deliverables/eng-1/ia.md", "eng-1");
+    const where = mocks.deleteMany.mock.calls[0][0].where as { AND: unknown[] };
+    expect(where.AND[0]).toEqual({ id: "ia-1", engagementId: "eng-1" });
+    expect(where.AND[1]).toMatchObject({ OR: [{ status: { notIn: ["QUEUED", "RUNNING"] } }, expect.anything()] });
   });
 });

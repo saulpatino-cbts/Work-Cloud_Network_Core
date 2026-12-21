@@ -2,6 +2,8 @@ import { hostname } from "node:os";
 import { randomUUID } from "node:crypto";
 import type { DeliverableStatus, DeliverableType, Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
+import { deleteBlob } from "@/lib/blob";
+import { INTERRUPTED_STEP_ID } from "@/lib/deliverable-failure";
 
 // CORE #164 (T-706): heartbeat lease for deliverables generated under
 // next/server after() in the web process. The runner that created the row owns
@@ -22,7 +24,7 @@ export const IN_FLIGHT_STATUSES: DeliverableStatus[] = ["QUEUED", "RUNNING"];
 
 /** The step appended to a reaped row's progress log; the UI renders `label`. */
 export const INTERRUPTED_STEP = {
-  stepId: "interrupted",
+  stepId: INTERRUPTED_STEP_ID,
   label: "Generation was interrupted — generate again.",
   status: "failed",
 } as const;
@@ -61,6 +63,24 @@ export function staleLeaseWhere(now: Date = new Date()): Prisma.DeliverableWhere
     ],
   };
 }
+
+/**
+ * Rows a user may delete: anything not in flight, or an in-flight row whose
+ * lease has expired (no live owner). A live generation is never deleted under
+ * its runner — deleting it would free the duplicate guard for a second run.
+ */
+export function deletableWhere(now: Date = new Date()): Prisma.DeliverableWhereInput {
+  return { OR: [{ status: { notIn: IN_FLIGHT_STATUSES } }, staleLeaseWhere(now)] };
+}
+
+/** Pure: true when the row is a live (owned, unexpired) generation that must not be deleted. */
+export function isLiveGeneration(row: LeaseRow, now: Date = new Date()): boolean {
+  return IN_FLIGHT_STATUSES.includes(row.status as DeliverableStatus) && !isLeaseStale(row, now);
+}
+
+/** Shown when a delete targets a generation that is still running. */
+export const DELETE_LIVE_GENERATION_MESSAGE =
+  "This deliverable is still being generated. Wait for it to finish (or be marked interrupted), then delete it.";
 
 /** progressLog with the interrupted step appended; tolerates a missing or malformed log. */
 export function appendInterruptedStep(progressLog: string | null): string {
@@ -169,30 +189,59 @@ export async function completeDeliverableWithEngagement(
 }
 
 /**
+ * After a write that may have failed half-way (it threw), delete the uploaded
+ * blob unless the row actually references it — a rolled-back completion leaves
+ * it orphaned, while an ambiguous commit that did land must keep it.
+ */
+export async function discardBlobUnlessReferenced(
+  id: string,
+  blobPath: string,
+  engagementId: string,
+): Promise<void> {
+  try {
+    const referenced = await prisma.deliverable.findFirst({ where: { id, blobPath }, select: { id: true } });
+    if (!referenced) await deleteBlob(blobPath, engagementId);
+  } catch (err) {
+    console.error("[job-lease][blob-cleanup-error]", id, err instanceof Error ? err.message : String(err));
+  }
+}
+
+/**
  * Renew the lease every HEARTBEAT_MS while `work` runs; stop renewing once the
- * row is no longer ours (0 rows updated). The interval is always cleared.
+ * row is no longer ours (0 rows updated). Renewals are serialised: the next one
+ * is scheduled only after the previous UPDATE settles, so a slow write can never
+ * land after (and overwrite) a newer heartbeatAt. The timer is always cleared.
  */
 export async function withDeliverableHeartbeat<T>(
   id: string,
   work: () => Promise<T>,
   db: DeliverableDb = prisma,
 ): Promise<T> {
-  const timer = setInterval(() => {
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const schedule = () => {
+    if (stopped) return;
+    timer = setTimeout(renew, HEARTBEAT_MS);
+    timer.unref?.();
+  };
+  const renew = () => {
     db.deliverable
       .updateMany({ where: ownedWhere(id), data: { heartbeatAt: new Date() } })
       .then((res) => {
-        if (res.count === 0) clearInterval(timer);
+        if (res.count === 0) stopped = true;
       })
       .catch((err: unknown) => {
         // A transient failure keeps renewing; the lease absorbs a few misses.
         console.error("[job-lease][heartbeat-error]", id, err instanceof Error ? err.message : String(err));
-      });
-  }, HEARTBEAT_MS);
-  timer.unref?.();
+      })
+      .finally(schedule);
+  };
+  schedule();
   try {
     return await work();
   } finally {
-    clearInterval(timer);
+    stopped = true;
+    if (timer) clearTimeout(timer);
   }
 }
 

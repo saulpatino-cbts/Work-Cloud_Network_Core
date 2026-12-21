@@ -56,7 +56,7 @@ import {
   CANCEL_LEGACY_JOB_MESSAGE,
   DISCOVERY_INTERRUPTED_MESSAGE, DISCOVERY_NEVER_STARTED_MESSAGE, deadQueuedWhere, deadRunningWhere,
   discoveryReapOutcome, reapStaleDiscoveryJobs, type DiscoveryLeaseRow,
-  CLAIM_TX_MAX_WAIT_MS, CLAIM_TX_TIMEOUT_MS,
+  CLAIM_TX_MAX_WAIT_MS, CLAIM_TX_TIMEOUT_MS, DISCOVERY_CLAIM_FAILED_MESSAGE, claimDiscoveryJobs,
 } from "./discovery-jobs";
 import { LEASE_MS, LEGACY_STALE_MS } from "./job-lease";
 import { CANCEL_RETRY_LABEL, cancelButtonLabel } from "./discovery-cancel-label";
@@ -196,7 +196,8 @@ describe("cancelDiscovery", () => {
     await expect(cancelDiscovery("job-1")).resolves.toEqual({ status: "CANCELLED" });
     expect(mocks.jobUpdateMany).toHaveBeenCalledWith({
       where: { id: "job-1", status: "QUEUED" },
-      data: { status: "CANCELLED" },
+      // Review PRRT_kwDOUbVS1c7HHnNk: a locally cancelled job is terminal, so it gets completedAt.
+      data: { status: "CANCELLED", completedAt: expect.any(Date) },
     });
   });
 
@@ -346,5 +347,41 @@ describe("cancel button label", () => {
     expect(cancelButtonLabel(true, false)).toBe(CANCEL_RETRY_LABEL);
     expect(CANCEL_RETRY_LABEL).toMatch(/retry/i);
     expect(cancelButtonLabel(true, true)).toBe("Cancelling…");
+  });
+});
+
+describe("a failed claim does not strand the others (PRRT_kwDOUbVS1c7HH4EB)", () => {
+  const credB = { ...CRED, id: "cred-b" };
+  const failOn = (credentialId: string) =>
+    mocks.executeRaw.mockImplementation(async (_s: unknown, id: string) => {
+      if (id === credentialId) throw new Error("lock timeout");
+      return 1;
+    });
+
+  it("claimDiscoveryJobs reports the failing credential and keeps the earlier claim", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    failOn("cred-b");
+    const results = await claimDiscoveryJobs(ENG, ["cred-a", "cred-b"]);
+    expect(results).toEqual([
+      expect.objectContaining({ job: expect.objectContaining({ id: "job-new" }) }),
+      { credentialId: "cred-b", error: DISCOVERY_CLAIM_FAILED_MESSAGE },
+    ]);
+  });
+
+  it("startAllDiscovery still dispatches the successful claims and counts the failure", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    mocks.credFindMany.mockResolvedValue([CRED, credB]);
+    failOn("cred-a");
+    const result = await startAllDiscovery(ENG);
+    expect(mocks.fetch).toHaveBeenCalledTimes(1); // cred-b dispatched
+    expect(result).toMatchObject({ started: 1 });
+    expect(result.message).toMatch(/1 credential\(s\) could not be queued/);
+  });
+
+  it("startDiscovery returns the claim error", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    failOn("cred-a");
+    await expect(startDiscovery(null, form())).resolves.toEqual({ error: DISCOVERY_CLAIM_FAILED_MESSAGE });
+    expect(mocks.fetch).not.toHaveBeenCalled();
   });
 });

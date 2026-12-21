@@ -160,29 +160,50 @@ export const CLAIM_TX_MAX_WAIT_MS = 5_000;
 /** Explicit interactive-transaction options for a claim, instead of Prisma's 5 s default. */
 export const CLAIM_TX_OPTIONS = { timeout: CLAIM_TX_TIMEOUT_MS, maxWait: CLAIM_TX_MAX_WAIT_MS } as const;
 
+/** A credential whose claim transaction threw; its error is reported, the others still dispatch. */
+export interface FailedDiscoveryClaim {
+  credentialId: string;
+  error: string;
+}
+
+export type DiscoveryClaimResult = ClaimedDiscoveryJob | FailedDiscoveryClaim;
+
+/** User-facing reason for a claim that failed (the database detail stays in the server log). */
+export const DISCOVERY_CLAIM_FAILED_MESSAGE = "Discovery could not be queued for this credential — try again.";
+
+export function isFailedClaim(claim: DiscoveryClaimResult): claim is FailedDiscoveryClaim {
+  return "error" in claim;
+}
+
 /**
  * Claim one discovery job per credential, reusing any active job. Each
  * credential is claimed in its own short transaction holding exactly one
  * advisory lock, so a large bulk start never runs one long transaction and two
- * concurrent bulk starts cannot deadlock. Returns results in the order of
- * `credentialIds`.
+ * concurrent bulk starts cannot deadlock. A claim that throws is reported for
+ * that credential only — earlier and later claims are still returned so the
+ * caller dispatches them rather than stranding them QUEUED. Returns results in
+ * the order of `credentialIds`.
  */
 export async function claimDiscoveryJobs(
   engagementId: string,
   credentialIds: readonly string[],
-): Promise<ClaimedDiscoveryJob[]> {
-  const byId = new Map<string, ClaimedDiscoveryJob>();
+): Promise<DiscoveryClaimResult[]> {
+  const byId = new Map<string, DiscoveryClaimResult>();
   for (const credentialId of [...new Set(credentialIds)].sort()) {
-    byId.set(
-      credentialId,
-      await prisma.$transaction((tx) => claimInTx(tx, engagementId, credentialId), CLAIM_TX_OPTIONS),
-    );
+    try {
+      byId.set(
+        credentialId,
+        await prisma.$transaction((tx) => claimInTx(tx, engagementId, credentialId), CLAIM_TX_OPTIONS),
+      );
+    } catch (err) {
+      console.error(
+        `[claimDiscoveryJobs] credential ${credentialId}: claim failed:`,
+        err instanceof Error ? err.message : String(err),
+      );
+      byId.set(credentialId, { credentialId, error: DISCOVERY_CLAIM_FAILED_MESSAGE });
+    }
   }
-  return credentialIds.map((id) => {
-    const claimed = byId.get(id);
-    if (!claimed) throw new Error("discovery job claim missing for a credential");
-    return claimed;
-  });
+  return credentialIds.map((id) => byId.get(id) ?? { credentialId: id, error: DISCOVERY_CLAIM_FAILED_MESSAGE });
 }
 
 /**
@@ -192,7 +213,7 @@ export async function claimDiscoveryJobs(
 export async function failQueuedJob(jobId: string, errorMessage: string): Promise<boolean> {
   const { count } = await prisma.discoveryJob.updateMany({
     where: { id: jobId, status: "QUEUED" },
-    data: { status: "FAILED", errorMessage },
+    data: { status: "FAILED", errorMessage, completedAt: new Date() },
   });
   return count > 0;
 }
@@ -201,7 +222,7 @@ export async function failQueuedJob(jobId: string, errorMessage: string): Promis
 export async function cancelQueuedJobLocally(jobId: string): Promise<boolean> {
   const { count } = await prisma.discoveryJob.updateMany({
     where: { id: jobId, status: "QUEUED" },
-    data: { status: "CANCELLED" },
+    data: { status: "CANCELLED", completedAt: new Date() },
   });
   return count > 0;
 }

@@ -51,6 +51,7 @@ export default async function ConnectionsPage({ params }: PageProps) {
     errorMessage: j.errorMessage,
     progressLog: j.progressLog,
     credentialId: j.credentialId,
+    cancelRequestedAt: j.cancelRequestedAt,
   }));
 
   return (

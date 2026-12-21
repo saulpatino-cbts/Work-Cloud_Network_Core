@@ -60,6 +60,7 @@ const mocks = vi.hoisted(() => ({
   jobFindFirst: vi.fn(),
   jobFindMany: vi.fn(),
   jobUpdate: vi.fn(),
+  jobUpdateMany: vi.fn(),
   engagementFindUnique: vi.fn(),
   engagementCreate: vi.fn(),
   memberFindFirst: vi.fn(),
@@ -77,7 +78,7 @@ vi.mock("@/lib/prisma", () => ({
       findUnique: mocks.credentialFindUnique,
     },
     discoveryJob: {
-      create: mocks.jobCreate, update: mocks.jobUpdate, updateMany: vi.fn(),
+      create: mocks.jobCreate, update: mocks.jobUpdate, updateMany: mocks.jobUpdateMany,
       findUnique: mocks.jobFindUnique, findFirst: mocks.jobFindFirst, findMany: mocks.jobFindMany,
     },
     deliverable: {
@@ -138,7 +139,7 @@ import {
   addAwsCredential, addBulkCredentials, addCloudCredential, deleteCloudCredential,
   testAwsConnection, testAzureConnection,
 } from "../app/(dashboard)/engagements/[id]/cloud-credentials/actions";
-import { startAllDiscovery, startDiscovery } from "../app/(dashboard)/engagements/[id]/discovery/actions";
+import { cancelDiscovery, startAllDiscovery, startDiscovery } from "../app/(dashboard)/engagements/[id]/discovery/actions";
 import { runAllAnalysis, runAnalysis } from "../app/(dashboard)/engagements/[id]/analysis/actions";
 import {
   runAllComplianceChecks, runComplianceCheck, uploadDocument,
@@ -247,6 +248,8 @@ const CASES: Case[] = [
     run: () => startDiscovery(null, form()), mutators: () => [mocks.jobCreate] },
   { name: "startAllDiscovery", capability: "discovery:run", denialError: "Access denied.",
     run: () => startAllDiscovery(ENGAGEMENT), mutators: () => [mocks.jobCreate, mocks.transaction] },
+  { name: "cancelDiscovery", capability: "discovery:run", denialError: "Access denied.",
+    run: () => cancelDiscovery("job-1"), mutators: () => [mocks.fetch, mocks.jobUpdateMany] },
 
   // ── analysis & compliance ──────────────────────────────────────────────────
   { name: "runAnalysis", capability: "analysis:run", denialError: "Access denied.",

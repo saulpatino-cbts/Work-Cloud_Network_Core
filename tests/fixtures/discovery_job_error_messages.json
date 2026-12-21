@@ -1,0 +1,27 @@
+{
+  "_comment": "CORE #319: every DiscoveryJob.errorMessage today's code writes. The web shows a stored errorMessage as-is only when it is in 'exact' or matches a 'patterns' entry (FIXED_JOB_ERRORS / FIXED_JOB_ERROR_PATTERNS in apps/cna-web/lib/discovery-job-display.ts); anything else is shown as fixed text. tests/unit/test_discovery_job_error_messages.py pins the API writers, discovery-job-display.test.ts the web writers.",
+  "exact": [
+    "Discovery stopped reporting progress (the API restarted or the job was interrupted). Start discovery again.",
+    "Discovery was interrupted by an API restart — start discovery again.",
+    "The API is restarting — start discovery again.",
+    "Discovery was cancelled at the operator's request.",
+    "Discovery never started — start it again.",
+    "A downstream Azure service request failed. See the API logs for details.",
+    "A downstream AWS service request failed. See the API logs for details.",
+    "A downstream database request failed. See the API logs for details.",
+    "A downstream service request failed. See the API logs for details.",
+    "This API is already running or queueing its maximum number of discovery jobs — retry shortly.",
+    "aws_role_arn is required for AWS discovery",
+    "tenant_id is required",
+    "job not found",
+    "Discovery was interrupted — start it again.",
+    "The discovery service is busy — try again shortly.",
+    "CNA_API_INTERNAL_URL is not configured."
+  ],
+  "patterns": [
+    "^AWS discovery refused \\((?:assume_role_denied|own_account_refused|external_id_not_enforced|trust_probe_failed|list_accounts_denied)\\): ",
+    "^Re-save this AWS credential on Cloud Credentials: ",
+    "^Discovery failed to start \\(API error \\d{3}\\)\\.$",
+    "^job is [A-Z_]+, not QUEUED — it cannot be started again$"
+  ]
+}

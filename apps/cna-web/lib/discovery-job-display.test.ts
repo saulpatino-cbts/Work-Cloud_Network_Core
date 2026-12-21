@@ -41,7 +41,10 @@ import ConnectionsPage from "../app/(dashboard)/engagements/[id]/connections/pag
 import { ConnectionsPanel } from "../app/(dashboard)/engagements/[id]/connections/connections-panel";
 import { GET } from "../app/api/discovery-jobs/[jobId]/route";
 import { AZURE_BLOCK_REMEDIATION } from "./discovery-block";
+import { DISCOVERY_INTERRUPTED_MESSAGE, DISCOVERY_NEVER_STARTED_MESSAGE } from "./discovery-jobs";
 import {
+  FIXED_JOB_ERRORS,
+  FIXED_JOB_ERROR_PATTERNS,
   JOB_ERROR_SEE_LOGS,
   METRICS_SDK_MISSING,
   PROGRESS_SEE_LOGS,
@@ -83,7 +86,7 @@ const T = "[09:14:02 UTC] ";
 // (git show bd3505ea^:cna/modules/network/discovery/azure_discovery.py), with
 // its display form.
 const LEGACY_LINES: Array<[string, string]> = [
-  ...["NVA scan", "BGP data", "Observability data", "Metrics", "Front Door WAF scan", "Defender for Cloud"].map(
+  ...["NVA scan", "BGP data", "Observability data", "Metrics", "Front Door WAF scan", "Defender for Cloud", "Workload inventory"].map(
     (label): [string, string] => [`${T}[Prod] ${label} skipped: ${RAW}`, `${T}[Prod] ${label} skipped: ${PROGRESS_SEE_LOGS}`],
   ),
   [`${T}FinOps/BC-DR analysis skipped: ${RAW}`, `${T}FinOps/BC-DR analysis skipped: ${PROGRESS_SEE_LOGS}`],
@@ -156,20 +159,32 @@ describe("displaySafeProgressLog (CORE #319)", () => {
   });
 });
 
-// errorMessage written by runs before PY-011 (str(exc)) next to the messages
-// written today, which are shown unchanged.
+// errorMessage written by runs before PY-011 (str(exc)), and any other value
+// that is not known to be fixed, next to the messages written today, which are
+// shown unchanged.
 const LEGACY_ERRORS = [
   RAW,
   `An error occurred (AccessDenied) when calling the AssumeRole operation: User: ${SENTINELS[0]} is not authorized`,
   `DefaultAzureCredential failed to retrieve a token. AADSTS700016: application SENTINEL-319 not found. ${SENTINELS[1]}`,
   `Code: ResourceGroupNotFound\nMessage: Resource group 'RG-SECRET-319' could not be found. ${SENTINELS[2]}`,
 ];
+// Provider text with none of the usual provider shapes: no ARN, id or SDK name.
+const UNSHAPED_PROVIDER_ERRORS = [
+  "Resource 'kv-secret-prod' in group 'rg-finance' was not found",
+  "other: Resource 'kv-secret-prod' in group 'rg-finance' was not found",
+  "fetch failed",
+];
+const JOB_MESSAGES = JSON.parse(readFileSync(findFixture("discovery_job_error_messages.json"), "utf-8")) as {
+  exact: string[];
+  patterns: string[];
+};
 const CURRENT_ERRORS = [
-  "Discovery failed. See the API logs for details.",
-  "Discovery interrupted: the API restarted while the job was running. Re-run discovery.",
-  "Job cancelled by user",
-  "AWS discovery refused (access_denied): Access denied by AWS. Fix: grant the role read access.",
-  "Discovery failed to start: the discovery API is unavailable.",
+  ...JOB_MESSAGES.exact,
+  `AWS discovery refused (assume_role_denied): AssumeRole failed for arn:aws:iam::123456789012:role/CNADiscovery: access denied. Fix: Check the role's trust policy names this identity and, when set, the external ID.`,
+  "AWS discovery refused (list_accounts_denied): arn:aws:iam::123456789012:role/CNAOrg may not call organizations:ListAccounts.",
+  "Re-save this AWS credential on Cloud Credentials: AWS credential mode AMBIENT is not accepted by the API.",
+  "Discovery failed to start (API error 500).",
+  "job is RUNNING, not QUEUED — it cannot be started again",
 ];
 
 describe("displaySafeJobError (CORE #319)", () => {
@@ -181,6 +196,12 @@ describe("displaySafeJobError (CORE #319)", () => {
     }
   });
 
+  it.each(UNSHAPED_PROVIDER_ERRORS)("shows an unknown message as fixed text: %s", (message) => {
+    for (const cloud of ["azure", "aws"] as const) {
+      expect(displaySafeJobError(message, cloud)).toBe(JOB_ERROR_SEE_LOGS);
+    }
+  });
+
   it("maps legacy authorization text to the fixed advice", () => {
     expect(displaySafeJobError(RAW, "azure")).toMatch(/^Access denied by Azure/);
     expect(displaySafeJobError(LEGACY_ERRORS[3], "azure")).toBe(JOB_ERROR_SEE_LOGS);
@@ -189,6 +210,41 @@ describe("displaySafeJobError (CORE #319)", () => {
   it.each(CURRENT_ERRORS)("shows a current message unchanged: %s", (message) => {
     expect(displaySafeJobError(message, "azure")).toBe(message);
     expect(displaySafeJobError(message, "aws")).toBe(message);
+  });
+
+  it("an AWS refusal needs a known category", () => {
+    expect(displaySafeJobError("AWS discovery refused (leak): Resource 'kv-secret-prod' was not found", "aws")).toBe(
+      JOB_ERROR_SEE_LOGS,
+    );
+  });
+});
+
+describe("the errorMessage allow-list mirrors the writers (CORE #319)", () => {
+  it("matches the shared fixture", () => {
+    expect([...FIXED_JOB_ERRORS].sort()).toEqual([...JOB_MESSAGES.exact].sort());
+    expect(FIXED_JOB_ERROR_PATTERNS.map((p) => p.source)).toEqual(JOB_MESSAGES.patterns);
+  });
+
+  it("allows every message the web reaper writes", () => {
+    for (const message of [DISCOVERY_INTERRUPTED_MESSAGE, DISCOVERY_NEVER_STARTED_MESSAGE]) {
+      expect(FIXED_JOB_ERRORS.has(message)).toBe(true);
+    }
+  });
+
+  it("allows every literal the discovery actions store with failQueuedJob", () => {
+    const source = readFileSync(
+      join(process.cwd(), "app", "(dashboard)", "engagements", "[id]", "discovery", "actions.ts"),
+      "utf-8",
+    );
+    const busy = /const DISCOVERY_BUSY_MESSAGE = "([^"]+)";/.exec(source)?.[1];
+    expect(busy).toBeDefined();
+    const literals = [...source.matchAll(/failQueuedJob\([^,]+, "([^"]+)"\)/g)].map((m) => m[1]);
+    expect(literals.length).toBeGreaterThan(0);
+    const fallback = /`(Discovery failed to start \(API error )\$\{status\}(\)\.)`/.exec(source);
+    expect(fallback).not.toBeNull();
+    for (const message of [busy as string, ...literals, `${fallback?.[1]}503${fallback?.[2]}`]) {
+      expect(displaySafeJobError(message, "azure")).toBe(message);
+    }
   });
 });
 

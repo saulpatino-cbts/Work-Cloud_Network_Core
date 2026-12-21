@@ -19,10 +19,6 @@ export const UNKNOWN_BLOCK_REASON = "unknown error";
 // network_metrics.collection_error when the monitor SDK is absent
 // (_collect_network_metrics in azure_discovery.py); every other value is a category.
 export const METRICS_SDK_MISSING = "azure-mgmt-monitor not installed";
-// An AWS refusal (_aws_refusal_message in apps/cna-api/main.py): a fixed
-// category, message and remediation since CORE #193, never AWS's error text.
-const AWS_REFUSAL_PREFIX = /^AWS discovery refused \(/;
-
 const CATEGORY = DISCOVERY_REASON_CATEGORIES.join("|");
 const CATEGORY_ONLY = new RegExp(`^(?:${CATEGORY})$`);
 // "<collector>: <category>" (an Azure collector failure since CORE #312).
@@ -117,33 +113,57 @@ export function displaySafeProgressLog(progressLog: string | null): string | nul
   return unchanged ? progressLog : JSON.stringify(shown);
 }
 
-// Shapes of raw AWS / Azure SDK error text (str(exc) before PY-011). None of the
-// messages written today contain them: the sanitized downstream errors, the
-// stale / restart / cancel messages and the web dispatch failures.
-const PROVIDER_TEXT_SHAPES: readonly RegExp[] = [
-  /\barn:aws[\w-]*:/i,
-  /\/subscriptions\/[^\s/]+/i,
-  /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i,
-  /\b\d{12}\b/,
-  /\bAADSTS\d+/,
-  /\b(?:request|correlation|trace)[ _-]?id\b/i,
-  /An error occurred \(\w+\)/,
-  /^\s*\(\w+\)/m,
-  /^(?:Code|Message|Target|Inner ?error):/im,
-  /\b(?:AuthorizationFailed|AccessDenied\w*|UnauthorizedOperation|AuthFailure|InvalidClientTokenId)\b/,
-  /\b(?:ClientAuthenticationError|HttpResponseError|ClientError|botocore|azure\.core|get_token)\b/,
+// Every errorMessage today's code writes verbatim (pinned in
+// tests/fixtures/discovery_job_error_messages.json): the API's stale, restart,
+// shutdown, cancel and never-started messages, the sanitize_downstream_error
+// client messages, the /discovery/start details the web dispatch stores, and
+// the web's own reaper and dispatch messages.
+export const FIXED_JOB_ERRORS: ReadonlySet<string> = new Set([
+  "Discovery stopped reporting progress (the API restarted or the job was interrupted). Start discovery again.",
+  "Discovery was interrupted by an API restart — start discovery again.",
+  "The API is restarting — start discovery again.",
+  "Discovery was cancelled at the operator's request.",
+  "Discovery never started — start it again.",
+  "A downstream Azure service request failed. See the API logs for details.",
+  "A downstream AWS service request failed. See the API logs for details.",
+  "A downstream database request failed. See the API logs for details.",
+  "A downstream service request failed. See the API logs for details.",
+  "This API is already running or queueing its maximum number of discovery jobs — retry shortly.",
+  "aws_role_arn is required for AWS discovery",
+  "tenant_id is required",
+  "job not found",
+  "Discovery was interrupted — start it again.",
+  "The discovery service is busy — try again shortly.",
+  "CNA_API_INTERNAL_URL is not configured.",
+]);
+
+// Messages built from fixed parts. The AWS refusal (_aws_refusal_message in
+// apps/cna-api/main.py) is a category, a fixed message naming the operator's
+// own role ARN and a remediation since CORE #193, never AWS's error text; the
+// credential refusal names the mode and missing input, never a value.
+export const FIXED_JOB_ERROR_PATTERNS: readonly RegExp[] = [
+  /^AWS discovery refused \((?:assume_role_denied|own_account_refused|external_id_not_enforced|trust_probe_failed|list_accounts_denied)\): /,
+  /^Re-save this AWS credential on Cloud Credentials: /,
+  /^Discovery failed to start \(API error \d{3}\)\.$/,
+  /^job is [A-Z_]+, not QUEUED — it cannot be started again$/,
 ];
 
-// A stored errorMessage for display. Raw provider text from a run before PY-011
-// becomes its fixed advice (legacy authorization errors) or JOB_ERROR_SEE_LOGS;
-// every message written today is returned unchanged.
+// A categorised first line that fixedErrorSummary echoes rather than replaces.
+const ECHOED_CATEGORY = new RegExp(`^(?:${CATEGORY}): `);
+
+// A stored errorMessage for display (CORE #319), by allow-list: a message
+// today's code writes is shown unchanged. Anything else — raw provider text
+// from a run before PY-011, or any value not known to be fixed — becomes its
+// fixed advice (legacy authorization errors) or JOB_ERROR_SEE_LOGS.
 export function displaySafeJobError(errorMessage: string | null, cloud: ApplianceCloud): string | null {
-  if (typeof errorMessage !== "string" || AWS_REFUSAL_PREFIX.test(errorMessage)) return errorMessage;
-  if (!PROVIDER_TEXT_SHAPES.some((shape) => shape.test(errorMessage))) return errorMessage;
-  // Only fixed advice is kept; a categorised first line that still carries
-  // provider-shaped text is not trusted either.
+  if (typeof errorMessage !== "string") return errorMessage;
+  if (FIXED_JOB_ERRORS.has(errorMessage) || FIXED_JOB_ERROR_PATTERNS.some((p) => p.test(errorMessage))) {
+    return errorMessage;
+  }
+  // Only replacement advice is kept: a categorised first line is echoed by
+  // fixedErrorSummary, and its tail is not trusted here.
   const fixed = fixedErrorSummary(errorMessage, cloud);
-  return fixed === null || PROVIDER_TEXT_SHAPES.some((shape) => shape.test(fixed)) ? JOB_ERROR_SEE_LOGS : fixed;
+  return fixed === null || ECHOED_CATEGORY.test(fixed) ? JOB_ERROR_SEE_LOGS : fixed;
 }
 
 // A discovery job row for a page prop or API response (CORE #319).

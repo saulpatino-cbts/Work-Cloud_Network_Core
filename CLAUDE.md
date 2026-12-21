@@ -96,7 +96,8 @@ or leave linked board issues open naming them — never leave one side implied.
    `CREDENTIAL_ENCRYPTION_KEY` (web always; api in `byo-api`), and the image-update
    check inputs the web tier reads (`CNA_WEB_IMAGE`, `CNA_IMAGE_REGISTRY_USERNAME`,
    `CNA_IMAGE_REGISTRY_TOKEN`, `CNA_APPLIANCE_REPO`, optional
-   `CNA_IMAGE_UPDATE_CHECK_INTERVAL_MINUTES`). `CNA_BUILD_SHA` is baked into every
+   `CNA_IMAGE_UPDATE_CHECK_INTERVAL_MINUTES`), and the web tier's opt-in
+   `CNA_WEB_TLS_MODE` (`off` default | `self-signed`; CORE #251). `CNA_BUILD_SHA` is baked into every
    image by `200-build-images.yml`, never injected. The authoritative inventory is
    `.env.example`.
 5. **Image signatures and provenance.** `200-build-images.yml` signs every

@@ -80,6 +80,11 @@ NOT_IN_INVENTORY = {
     # says so in a comment rather than as an entry, because setting it by hand would lie about
     # which build is running.
     "CNA_BUILD_SHA",
+    # Listen address of the Next.js standalone server, set by `ENV` in apps/cna-web/Dockerfile
+    # and read by apps/cna-web/runtime/start.mjs to put the CORE #251 TLS listener where server.js
+    # would have listened. Image defaults, not something the appliances inject.
+    "PORT",
+    "HOSTNAME",
 }
 
 # The readers are bound to names rather than repeated as literals. Besides removing the duplication,

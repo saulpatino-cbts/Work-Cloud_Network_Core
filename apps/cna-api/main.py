@@ -63,12 +63,42 @@ from cna.modules.network.analysis import (
     generate_finops_findings,
 )
 from cna.modules.network.discovery.azure_discovery import (
+    AZURE_BLOCK_REMEDIATION,
     AzureDiscovery,
     AzureDiscoveryOptions,
 )
 from cna.modules.network.discovery.azure_permissions import (
     discovery_blocked_recommendation,
 )
+from cna.modules.network.discovery.provider_errors import (
+    ACCESS_DENIED,
+    AUTH_FAILED,
+    BLOCKED_FINDING_TITLE_PREFIX,
+    BLOCKED_FINDING_UNKNOWN_REASON,
+    OTHER,
+    THROTTLED,
+    block_reason_category,
+)
+
+#: Blocked-subscription finding text (CORE #312). ``{cause}`` comes from the
+#: map below, keyed by the stored reason's category; nothing is copied from the
+#: stored reason itself.
+BLOCKED_FINDING_DESCRIPTION = (
+    "Discovery could not read subscription {sub_id}. Reason category: {category}. "
+    "{cause} Network topology is unknown for this subscription."
+)
+_BLOCKED_FINDING_CAUSES: dict[str, str] = {
+    AUTH_FAILED: "Azure rejected the discovery credential.",
+    ACCESS_DENIED: "The discovery identity lacks permission to read the subscription.",
+    THROTTLED: "Azure Resource Manager throttled discovery.",
+    OTHER: "An unexpected Azure API error occurred; see the discovery logs.",
+}
+#: A reason with no category: missing, or free text from a run before CORE #312.
+BLOCKED_FINDING_LEGACY_DESCRIPTION = (
+    "The service principal lacks permissions to discover subscription {sub_id}. "
+    "Reason: {reason}. Network topology is unknown for this subscription."
+)
+BLOCKED_FINDING_MISSING_REASON = "insufficient permissions"
 
 
 def _configure_structured_logging() -> None:
@@ -2051,24 +2081,45 @@ def _check_network_metrics(net_metrics, vnet_gateways, sub_name):
     return findings
 
 
+def _blocked_subscription_finding(sub_topo: dict, sub_name: str, sub_id: str) -> dict:
+    """The finding for a subscription discovery could not read (CORE #312).
+
+    Description and recommendation come from fixed text keyed by the stored
+    reason's leading category; the reason's own text is never copied, because a
+    run before CORE #312 stored raw Azure error text there.
+    """
+    category = block_reason_category(sub_topo.get("block_reason"))
+    if category in _BLOCKED_FINDING_CAUSES:
+        description = BLOCKED_FINDING_DESCRIPTION.format(
+            sub_id=sub_id, category=category, cause=_BLOCKED_FINDING_CAUSES[category]
+        )
+        if category == ACCESS_DENIED:
+            recommendation = discovery_blocked_recommendation()
+        else:
+            recommendation = AZURE_BLOCK_REMEDIATION[category]
+    else:
+        reason = (
+            BLOCKED_FINDING_MISSING_REASON
+            if not sub_topo.get("block_reason")
+            else BLOCKED_FINDING_UNKNOWN_REASON
+        )
+        description = BLOCKED_FINDING_LEGACY_DESCRIPTION.format(sub_id=sub_id, reason=reason)
+        recommendation = discovery_blocked_recommendation()
+    return {
+        "title": f"{BLOCKED_FINDING_TITLE_PREFIX} '{sub_name}'",
+        "severity": "HIGH",
+        "category": "Access Control",
+        "description": description,
+        "recommendation": recommendation,
+    }
+
+
 def _topology_to_findings(sub_topo: dict) -> list[dict]:
     """Rule-based security checks on a single AzureSubscriptionTopology dict."""
     sub_name = sub_topo.get("subscription_name") or sub_topo.get("subscription_id", "unknown")
     sub_id = sub_topo.get("subscription_id", "unknown")
     if sub_topo.get("discovery_blocked"):
-        return [
-            {
-                "title": f"Discovery blocked for subscription '{sub_name}'",
-                "severity": "HIGH",
-                "category": "Access Control",
-                "description": (
-                    f"The service principal lacks permissions to discover subscription {sub_id}. "
-                    f"Reason: {sub_topo.get('block_reason', 'insufficient permissions')}. "
-                    "Network topology is unknown for this subscription."
-                ),
-                "recommendation": discovery_blocked_recommendation(),
-            }
-        ]
+        return [_blocked_subscription_finding(sub_topo, sub_name, sub_id)]
     vnets = sub_topo.get("vnets", [])
     firewalls = sub_topo.get("firewalls", [])
     vnet_gws = sub_topo.get("virtual_network_gateways", [])

@@ -25,6 +25,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import cached_property
+from http import HTTPStatus
 
 import boto3
 import botocore.exceptions
@@ -42,7 +43,7 @@ from cna.core.auth import (
 )
 from cna.core.exceptions import CNAAuthError
 from cna.core.persistence import EngagementStore
-from cna.core.throttle import PaginationCursor, with_retry
+from cna.core.throttle import BOTO_THROTTLE_CODES, PaginationCursor, with_retry
 from cna.core.topology_schema import (
     NACL,
     VPC,
@@ -69,6 +70,14 @@ from cna.core.topology_schema import (
     TransitGateway,
     VpcPeeringConnection,
     VpnGateway,
+)
+from cna.modules.network.discovery.provider_errors import (
+    ACCESS_DENIED,
+    OPT_IN_REQUIRED,
+    OTHER,
+    THROTTLED,
+    format_block_reason,
+    log_safe,
 )
 
 logger = logging.getLogger("cna.discovery.aws")
@@ -103,6 +112,51 @@ EXTERNAL_ID_TRUST_REMEDIATION = (
     "appliance's check is a heuristic; it cannot detect every partial wildcard "
     "(such as cna-*-0*) or a multi-value list, so set the condition exactly."
 )
+
+#: Error codes that classify a failed region (CORE #312). The region's
+#: ``block_reason`` records only the category and its remediation below;
+#: AWS's ``Error.Message`` goes to the server-side logger alone.
+_REGION_ACCESS_DENIED_CODES = frozenset(
+    {"UnauthorizedOperation", "AccessDenied", "AccessDeniedException"}
+)
+_REGION_OPT_IN_CODES = frozenset({"OptInRequired"})
+#: Same list the retry wrapper treats as throttling (``cna.core.throttle``).
+_REGION_THROTTLE_CODES = BOTO_THROTTLE_CODES
+#: A 429 is throttling whatever the code says, including a code not listed above.
+_REGION_THROTTLE_STATUSES = frozenset({HTTPStatus.TOO_MANY_REQUESTS})
+#: The code AWS returns for an invalid or expired credential: fatal, not per region.
+_AUTH_FAILURE_CODE = "AuthFailure"
+
+#: Static remediation per category, stored in ``AWSRegionTopology.block_reason``.
+AWS_REGION_BLOCK_REMEDIATION: dict[str, str] = {
+    ACCESS_DENIED: (
+        "The discovery role may not read this region's network resources. Grant it "
+        "read access to EC2, Direct Connect, Network Firewall and WAF, then re-run "
+        "discovery. Otherwise an SCP or region restriction denies it; remove the region "
+        "from the discovery regions if so."
+    ),
+    OPT_IN_REQUIRED: (
+        "The region is not enabled for this account. Enable it, or remove it from the "
+        "discovery regions, then re-run discovery."
+    ),
+    THROTTLED: "AWS throttled discovery in this region. Re-run discovery later.",
+    OTHER: (
+        "An unexpected AWS API error blocked this region. See the API logs for details, "
+        "then re-run discovery."
+    ),
+}
+
+
+def aws_region_error_category(code: str, status: int | None = None) -> str:
+    """The fixed category for an AWS error ``code`` / HTTP ``status`` that blocked a region."""
+    if code in _REGION_ACCESS_DENIED_CODES:
+        return ACCESS_DENIED
+    if code in _REGION_OPT_IN_CODES:
+        return OPT_IN_REQUIRED
+    if code in _REGION_THROTTLE_CODES or status in _REGION_THROTTLE_STATUSES:
+        return THROTTLED
+    return OTHER
+
 
 #: Trust-checked sessions refresh only inside botocore's mandatory window
 #: (see :func:`assume_role_session`); 10 minutes is botocore's own default.
@@ -704,18 +758,35 @@ class AWSDiscovery:
             if self.opts.collect_surpass_depth:
                 self._collect_surpass_depth(session, ec2, topo, account_id, region)
         except botocore.exceptions.ClientError as e:
-            code = e.response["Error"]["Code"]
-            msg = e.response["Error"]["Message"]
-            if code in ("UnauthorizedOperation", "AccessDenied", "AccessDeniedException"):
-                logger.warning("Permission denied in %s/%s: %s", account_id, region, msg)
-                topo.discovery_blocked = True
-                topo.block_reason = f"Permission denied: {code} — {msg}"
-                return topo
-            if code == "AuthFailure":
-                raise CNAAuthError(f"Auth failure in {account_id}/{region}: {msg}") from e
-            logger.error("Unexpected error in %s/%s: %s", account_id, region, e)
+            error = e.response.get("Error", {})
+            code = error.get("Code", "")
+            # AWS's own text can carry account ids, ARNs, policy fragments and
+            # request ids: server-side log only, never the stored topology or
+            # the exception the job may surface (CORE #312).
+            raw_message = log_safe(error.get("Message", ""))
+            if code == _AUTH_FAILURE_CODE:
+                logger.error(
+                    "Auth failure in %s/%s: %s — %s", account_id, region, code, raw_message
+                )
+                raise CNAAuthError(
+                    f"Auth failure in {account_id}/{region}: the credential was rejected."
+                ) from e
+            category = aws_region_error_category(
+                code, e.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            )
+            logger.log(
+                logging.ERROR if category == OTHER else logging.WARNING,
+                "Region %s/%s blocked (%s): %s — %s",
+                account_id,
+                region,
+                category,
+                code,
+                raw_message,
+            )
             topo.discovery_blocked = True
-            topo.block_reason = f"Unexpected API error: {code} — {msg}"
+            topo.block_reason = format_block_reason(
+                category, AWS_REGION_BLOCK_REMEDIATION[category]
+            )
 
         return topo
 

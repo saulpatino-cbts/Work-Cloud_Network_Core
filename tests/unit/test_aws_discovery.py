@@ -936,7 +936,9 @@ class TestDiscoverRegion:
         topo = discovery._discover_region(session, "123456789012", "us-east-1")
 
         assert topo.discovery_blocked is True
-        assert "InternalError" in topo.block_reason
+        assert topo.block_reason.startswith("other: ")
+        assert "InternalError" not in topo.block_reason
+        assert "boom" not in topo.block_reason
 
 
 class TestCollectVpcs:

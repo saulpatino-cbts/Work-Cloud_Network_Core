@@ -132,7 +132,8 @@ class JobLease:
 
     def attach(self) -> None:
         """The worker has started running this job; the start deadline no longer applies."""
-        self._attached.set()
+        with self._lock:
+            self._attached.set()
 
     def stop(self) -> None:
         """End the heartbeat (the worker's ``finally``). Does not set a reason."""
@@ -146,10 +147,14 @@ class JobLease:
 
     def _beat(self) -> None:
         while not self._stop.wait(self._interval):
-            if (
-                not self._attached.is_set()
-                and time.monotonic() - self._started_at > self._worker_start_timeout
-            ):
+            # One locked decision: attach() takes the same lock, so a worker that
+            # attached before the deadline is never treated as abandoned.
+            with self._lock:
+                abandoned = (
+                    not self._attached.is_set()
+                    and time.monotonic() - self._started_at > self._worker_start_timeout
+                )
+            if abandoned:
                 logger.warning(
                     "[job:%s] no worker started within %ss — letting the lease expire",
                     self.job_id,

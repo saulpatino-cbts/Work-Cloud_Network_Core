@@ -810,6 +810,7 @@ def test_azure_discovery_removes_its_scratch_dir_when_it_fails(api_main, monkeyp
 
     monkeypatch.setattr(api_main, "EngagementStore", _Store)
     monkeypatch.setattr(api_main, "AzureDiscovery", _explode)
+    monkeypatch.setattr(api_main, "DATABASE_URL", "", raising=False)
     monkeypatch.setattr(api_main, "_update_job", lambda *a, **k: True)
 
     request = api_main.DiscoveryStartRequest(
@@ -844,6 +845,7 @@ def test_azure_discovery_removes_its_scratch_dir_when_it_succeeds(api_main, monk
 
     monkeypatch.setattr(api_main, "EngagementStore", _Store)
     monkeypatch.setattr(api_main, "AzureDiscovery", _Discovery)
+    monkeypatch.setattr(api_main, "DATABASE_URL", "", raising=False)
     monkeypatch.setattr(api_main, "_update_job", lambda *a, **k: True)
     monkeypatch.setattr(api_main, "generate_finops_findings", lambda t: [])
     monkeypatch.setattr(api_main, "generate_bcdr_findings", lambda t: [])

@@ -1648,3 +1648,100 @@ def test_batched_release_sql_and_its_no_op_cases(api_main, fake_db, monkeypatch)
     monkeypatch.setattr(api_main, "DATABASE_URL", "", raising=False)
     assert api_main._release_cancelled_jobs(["c"]) == 0
     assert len(fake_db.executed) == 1
+
+
+# ── PR #301 re-review 5: re-entrant signal, bounded exit, attach race ────────
+
+
+def test_a_second_signal_does_not_rerun_cleanup_but_still_chains(api_main, monkeypatch):
+    import signal
+
+    chained: list[int] = []
+    cleanups: list[str] = []
+    previous = signal.signal(signal.SIGTERM, lambda signum, _frame: chained.append(signum))
+    try:
+        originals = api_main._install_shutdown_signal_hooks()
+        handler = signal.getsignal(signal.SIGTERM)
+
+        def cleanup_interrupted_by_a_second_signal() -> None:
+            cleanups.append("cleanup")
+            if len(cleanups) == 1:
+                handler(signal.SIGTERM, None)  # nested signal during the first cleanup
+
+        monkeypatch.setattr(api_main, "_on_shutdown_signal", cleanup_interrupted_by_a_second_signal)
+        handler(signal.SIGTERM, None)
+        assert cleanups == ["cleanup"], "a nested signal must not re-enter cleanup"
+        assert chained == [signal.SIGTERM, signal.SIGTERM], "every signal reaches uvicorn"
+        api_main._restore_signal_handlers(originals)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def test_discovery_workers_are_daemon_threads(api_main):
+    started = threading.Event()
+    unblock = threading.Event()
+
+    def blocked() -> None:
+        started.set()
+        unblock.wait(10)
+
+    future = api_main._discovery_pool.submit(blocked)
+    try:
+        assert started.wait(5)
+        workers = [
+            t
+            for t in threading.enumerate()
+            if t.name.startswith(api_main.DISCOVERY_THREAD_NAME_PREFIX)
+        ]
+        assert workers and all(t.daemon for t in workers)
+    finally:
+        unblock.set()
+        future.result(5)
+
+
+def test_a_blocked_discovery_worker_does_not_hold_process_exit(tmp_path):
+    """Interpreter exit must not join a worker stuck in an SDK call or SQL statement."""
+    import os
+    import subprocess
+
+    script = tmp_path / "exit_with_blocked_worker.py"
+    script.write_text(
+        "import importlib.util, sys, threading\n"
+        f"sys.path.insert(0, {str(_REPO_ROOT)!r})\n"
+        f"spec = importlib.util.spec_from_file_location('m', {str(_API_MAIN)!r})\n"
+        "m = importlib.util.module_from_spec(spec)\n"
+        "sys.modules['m'] = m\n"
+        "spec.loader.exec_module(m)\n"
+        "started = threading.Event()\n"
+        "def blocked():\n"
+        "    started.set()\n"
+        "    threading.Event().wait()\n"
+        "m._discovery_pool.submit(blocked)\n"
+        "assert started.wait(10)\n"
+        "m.job_lease.begin_shutdown()\n"
+        "m._discovery_pool.shutdown()\n"
+        "print('exiting')\n",
+        encoding="utf-8",
+    )
+    env = {k: v for k, v in os.environ.items() if k != "DATABASE_URL"}
+    result = subprocess.run(  # noqa: S603 — fixed interpreter and a script this test wrote
+        [sys.executable, str(script)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=env,
+        cwd=str(_REPO_ROOT),
+    )
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert "exiting" in result.stdout
+
+
+def test_attach_and_the_start_deadline_are_one_locked_decision(job_lease):
+    lease = job_lease.JobLease("job-attach", lambda _j: job_lease.LEASE_HELD, interval=3600)
+    attached = threading.Event()
+    with lease._lock:
+        attacher = threading.Thread(target=lambda: (lease.attach(), attached.set()))
+        attacher.start()
+        assert not attached.wait(0.2), "attach must wait for the lease lock"
+    assert attached.wait(5)
+    attacher.join(5)

@@ -97,7 +97,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   takes a per-credential advisory lock, SIGTERM releases jobs before uvicorn drains
   background tasks, and AWS discovery checks the lease between accounts and regions.
   The final shutdown sweep is bounded like the signal path, so a stalled database
-  cannot hang exit. **Upgrade note (one-time):** during the single rolling deploy that
+  cannot hang exit; discovery workers are daemon threads, so one blocked in a cloud
+  call cannot hold the process open, and a second signal never re-enters the cleanup. **Upgrade note (one-time):** during the single rolling deploy that
   introduces this, a still-running older API task writes job rows unconditionally, as
   it does today, so a discovery started in that window is not protected by the lease.
   Start no discovery while the API revision is rolling (both appliances' deploy takes

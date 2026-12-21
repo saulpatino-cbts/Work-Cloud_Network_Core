@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import queue
 import shutil
 import signal
 import sys
@@ -17,7 +18,7 @@ import threading
 import unicodedata
 import uuid
 from collections.abc import Callable, Mapping
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from functools import partial
@@ -811,12 +812,19 @@ def _install_shutdown_signal_hooks() -> dict[int, Any]:
     if threading.current_thread() is not threading.main_thread():
         return {}
     originals: dict[int, Any] = {}
+    # A second signal can arrive while the first cleanup holds a non-reentrant
+    # lock (``begin_shutdown``, a lease's ``interrupt``); running cleanup again
+    # from the nested handler would deadlock the main thread. Clean up once per
+    # install; every signal still chains to uvicorn straight away.
+    cleanup_started = threading.Event()
     for sig in _SHUTDOWN_SIGNALS:
         try:
             original = signal.getsignal(sig)
 
             def _handler(signum: int, frame: Any, _original: Any = original) -> None:
-                _on_shutdown_signal()
+                if not cleanup_started.is_set():
+                    cleanup_started.set()
+                    _on_shutdown_signal()
                 _chain_signal(_original, signum, frame)
 
             signal.signal(sig, _handler)
@@ -936,6 +944,80 @@ def _on_worker_done(job_id: str, lease: job_lease.JobLease | None, future: Futur
         _discovery_pool.release_slot()
 
 
+class _DaemonThreadExecutor:
+    """A bounded thread pool whose workers are daemon threads (CORE #164).
+
+    ``ThreadPoolExecutor`` workers are joined at interpreter exit even after
+    ``shutdown(wait=False)``, so a discovery blocked in a cloud SDK call or a SQL
+    statement would hold the process open after a graceful shutdown. Daemon
+    workers are not joined: by the time the interpreter exits their jobs have
+    already been released (owner-guarded), and any row a worker still holds is
+    ended by lease expiry on another task. Workers start lazily, up to
+    ``max_workers``, and pick submitted work in order.
+    """
+
+    def __init__(self, max_workers: int, thread_name_prefix: str) -> None:
+        self._max_workers = max_workers
+        self._thread_name_prefix = thread_name_prefix
+        self._queue: queue.SimpleQueue[
+            tuple[Future[Any], Callable[..., Any], tuple[Any, ...]] | None
+        ]
+        self._queue = queue.SimpleQueue()
+        self._threads: list[threading.Thread] = []
+        self._idle = threading.Semaphore(0)
+        self._lock = threading.Lock()
+        self._shutdown = False
+
+    def submit(self, fn: Callable[..., Any], *args: Any) -> Future[Any]:
+        with self._lock:
+            if self._shutdown:
+                raise RuntimeError("cannot schedule new futures after shutdown")
+            future: Future[Any] = Future()
+            self._queue.put((future, fn, args))
+            if not self._idle.acquire(blocking=False) and len(self._threads) < self._max_workers:
+                worker = threading.Thread(
+                    target=self._work,
+                    name=f"{self._thread_name_prefix}_{len(self._threads)}",
+                    daemon=True,
+                )
+                worker.start()
+                self._threads.append(worker)
+            return future
+
+    def _work(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            future, fn, args = item
+            if future.set_running_or_notify_cancel():
+                try:
+                    future.set_result(fn(*args))
+                except BaseException as exc:  # noqa: BLE001 — delivered through the future
+                    future.set_exception(exc)
+            del item, future
+            self._idle.release()
+
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        with self._lock:
+            self._shutdown = True
+            threads = list(self._threads)
+        if cancel_futures:
+            # Cancelling runs each future's done-callbacks inline, outside our lock.
+            while True:
+                try:
+                    item = self._queue.get_nowait()
+                except queue.Empty:
+                    break
+                if item is not None:
+                    item[0].cancel()
+        for _ in threads:
+            self._queue.put(None)
+        if wait:
+            for worker in threads:
+                worker.join()
+
+
 class _DiscoveryPool:
     """The bounded executor discovery workers run on (CORE #164).
 
@@ -949,7 +1031,7 @@ class _DiscoveryPool:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._executor: ThreadPoolExecutor | None = None
+        self._executor: _DaemonThreadExecutor | None = None
         self._pending = 0
         # Jobs whose future was cancelled before running; released by ``shutdown``.
         self._cancelled: list[str] = []
@@ -979,7 +1061,7 @@ class _DiscoveryPool:
             if job_lease.is_shutting_down():
                 raise RuntimeError("the API is shutting down")
             if self._executor is None:
-                self._executor = ThreadPoolExecutor(
+                self._executor = _DaemonThreadExecutor(
                     max_workers=DISCOVERY_MAX_WORKERS,
                     thread_name_prefix=DISCOVERY_THREAD_NAME_PREFIX,
                 )

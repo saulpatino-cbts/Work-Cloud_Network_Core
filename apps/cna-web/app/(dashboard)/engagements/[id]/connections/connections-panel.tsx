@@ -10,6 +10,7 @@ import { SubmitButton } from "@/components/ui/submit-button";
 import { summarizeErrorText } from "@/lib/summarize-error";
 import type { ApplianceCloud } from "@/lib/ai-engine-rules";
 import { useCoarseNow } from "@/lib/use-clock";
+import { bulkDiscoveryReadiness } from "@/lib/discovery-readiness";
 import type { CloudCredential, DiscoveryJob } from "@prisma/client";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -409,10 +410,13 @@ function DeleteCredentialButton({
 interface ConnectionsPanelProps {
   cloud: ApplianceCloud;
   engagementId: string;
-  credentials: Pick<
+  credentials: (Pick<
     CloudCredential,
     "id" | "label" | "platform" | "tenantId" | "subscriptionIds" | "awsRoleArn" | "awsRegions"
-  >[];
+  > & {
+    // Whether discovery would run it now (lib/discovery-readiness).
+    runnable: boolean;
+  })[];
   jobs: JobSummary[];
 }
 
@@ -719,10 +723,9 @@ export function ConnectionsPanel({
   }
 
   const credentialsWithJobs = new Set(jobs.map((j) => j.credentialId).filter(Boolean));
-  const allHaveRun =
-    credentials.length > 0 && credentials.every((c) => credentialsWithJobs.has(c.id));
-  const noneHaveRun =
-    credentials.length > 0 && credentials.every((c) => !credentialsWithJobs.has(c.id));
+  // Counted over the credentials startAllDiscovery would run: an unverified
+  // draft never blocks bulk discovery or re-sync of the verified ones.
+  const { allHaveRun, noneHaveRun } = bulkDiscoveryReadiness(credentials, credentialsWithJobs);
   const anyActive = jobs.some((j) => ACTIVE_STATUSES.has(j.status));
 
   return (

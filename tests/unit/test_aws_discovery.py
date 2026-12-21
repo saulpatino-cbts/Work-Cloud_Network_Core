@@ -27,7 +27,8 @@ import pytest
 from cna.core.auth import (
     APPLIANCE_CLOUD_ENV,
     AWS_DISCOVERY_SESSION_NAME,
-    AWS_TRUST_PROBE_SESSION_NAME,
+    AWS_DISCOVERY_SESSION_SECONDS,
+    AWS_TEST_CONNECTION_SESSION_NAME,
     AwsCredentialSource,
     CredentialSourceError,
     is_appliance_external_id,
@@ -44,6 +45,7 @@ from cna.core.topology_schema import (
 from cna.modules.network.discovery.aws_discovery import (
     ASSUME_ROLE_DENIED,
     EXTERNAL_ID_NOT_ENFORCED,
+    LIST_ACCOUNTS_DENIED,
     OWN_ACCOUNT_REFUSED,
     TRUST_PROBE_FAILED,
     AwsAssumeRoleError,
@@ -659,23 +661,66 @@ class TestAssumeRole:
         assert "ExternalId" not in kwargs, "no external id was configured"
         assert _frozen_access_key(session) == "ASIAEXAMPLE"
 
-    def test_member_arn_keeps_the_org_roles_partition_and_path(self, store):
-        """Review F6: member ARNs come from org_role_arn's partition and path."""
+    @staticmethod
+    def _pathed(store, source=AwsCredentialSource.AMBIENT):
         opts = DiscoveryOptions(
             org_role_arn="arn:aws-us-gov:iam::123456789012:role/scanners/cna/CNA-ReadOnly",
-            credential_source=AwsCredentialSource.AMBIENT,
+            credential_source=source,
         )
         d = AWSDiscovery(store=store, options=opts)
         d._mgmt_session = MagicMock()
-        sts = d._mgmt_session.client.return_value
+        return d, d._mgmt_session.client.return_value
+
+    @pytest.mark.parametrize(
+        "source", [AwsCredentialSource.AMBIENT, AwsCredentialSource.ACCESS_KEY]
+    )
+    def test_a_pathed_org_role_still_assumes_the_root_path_member_first(self, store, source):
+        """PR #307 review: before CORE #193 member roles were always role/<name>.
+
+        A configuration with a pathed management ARN and root-path member
+        roles must keep working after upgrade: one call, the legacy ARN (the
+        org role's partition is kept).
+        """
+        d, sts = self._pathed(store, source)
         sts.assume_role.return_value = _sts_credentials("ASIAEXAMPLE")
 
         d._assume_role("222222222222")
 
-        assert (
-            sts.assume_role.call_args.kwargs["RoleArn"]
-            == "arn:aws-us-gov:iam::222222222222:role/scanners/cna/CNA-ReadOnly"
-        )
+        assert [c.kwargs["RoleArn"] for c in sts.assume_role.call_args_list] == [
+            "arn:aws-us-gov:iam::222222222222:role/CNA-ReadOnly"
+        ]
+
+    def test_a_denied_root_path_member_falls_back_to_the_org_roles_path(self, store):
+        d, sts = self._pathed(store)
+        sts.assume_role.side_effect = [
+            _client_error("AccessDenied", "no such role", "AssumeRole"),
+            _sts_credentials("ASIAPATHED"),
+        ]
+
+        session = d._assume_role("222222222222")
+
+        assert [c.kwargs["RoleArn"] for c in sts.assume_role.call_args_list] == [
+            "arn:aws-us-gov:iam::222222222222:role/CNA-ReadOnly",
+            "arn:aws-us-gov:iam::222222222222:role/scanners/cna/CNA-ReadOnly",
+        ]
+        assert _frozen_access_key(session) == "ASIAPATHED"
+
+    def test_both_member_paths_denied_is_a_categorised_refusal(self, store):
+        d, sts = self._pathed(store)
+        sts.assume_role.side_effect = _client_error("AccessDenied", "denied", "AssumeRole")
+
+        with pytest.raises(AwsAssumeRoleError, match="scanners/cna/CNA-ReadOnly") as excinfo:
+            d._assume_role("222222222222")
+        assert excinfo.value.category == ASSUME_ROLE_DENIED
+        assert sts.assume_role.call_count == 2
+
+    def test_a_non_denial_does_not_fall_back(self, store):
+        d, sts = self._pathed(store)
+        sts.assume_role.side_effect = _client_error("ThrottlingException", "slow down")
+
+        with pytest.raises(botocore.exceptions.ClientError):
+            d._assume_role("222222222222")
+        assert sts.assume_role.call_count == 1
 
     def test_a_malformed_member_account_is_refused(self, discovery):
         with pytest.raises(CredentialSourceError, match="12 digits"):
@@ -1580,6 +1625,11 @@ _APPLIANCE_ACCOUNT = "999999999999"
 _TRUST_STRICT = "strict"
 _TRUST_WILDCARD = "wildcard"
 _TRUST_NONE = "none"
+#: StringLike "cna-c*": every cuid engagement's ExternalId, not this one's.
+_TRUST_PREFIX_WILDCARD = "prefix-wildcard"
+#: No ExternalId condition, but sts:RoleSessionName limited to CNA's names.
+_TRUST_SESSION_NAME_ONLY = "session-name-only"
+_CNA_SESSION_NAMES = frozenset({AWS_DISCOVERY_SESSION_NAME, AWS_TEST_CONNECTION_SESSION_NAME})
 _REAL_SESSION = boto3.Session
 
 
@@ -1603,24 +1653,38 @@ class TestApplianceIdentity:
         values.update(overrides)
         return DiscoveryOptions(**values)
 
-    def _ambient(self, *, trust: str = _TRUST_STRICT, account: str = _APPLIANCE_ACCOUNT):
+    def _ambient(
+        self,
+        *,
+        trust: str = _TRUST_STRICT,
+        account: str = _APPLIANCE_ACCOUNT,
+        expires_in: timedelta = timedelta(hours=1),
+    ):
         """The task role, against a client trust policy of the given shape.
 
         strict: StringEquals on this credential's ExternalId (a correct trust).
         wildcard: any ExternalId at all (StringLike "*"). none: no condition.
+        prefix-wildcard: StringLike "cna-c*". session-name-only: no ExternalId
+        condition, RoleSessionName limited to CNA's real session names.
+        ``ambient.trust[0]`` changes the policy mid-test.
         """
         ambient = MagicMock(name="ambient")
+        ambient.trust = [trust]
         sts = ambient.client.return_value
         sts.get_caller_identity.return_value = {"Account": account}
 
         def assume_role(**kwargs):
             given = kwargs.get("ExternalId")
-            denied = (trust == _TRUST_STRICT and given != _EXTERNAL_ID) or (
-                trust == _TRUST_WILDCARD and given is None
-            )
-            if denied:
+            allowed = {
+                _TRUST_STRICT: given == _EXTERNAL_ID,
+                _TRUST_WILDCARD: given is not None,
+                _TRUST_NONE: True,
+                _TRUST_PREFIX_WILDCARD: given is not None and given.startswith("cna-c"),
+                _TRUST_SESSION_NAME_ONLY: kwargs["RoleSessionName"] in _CNA_SESSION_NAMES,
+            }[ambient.trust[0]]
+            if not allowed:
                 raise _client_error("AccessDenied", "not authorized", "AssumeRole")
-            return _sts_credentials("ASIATEMP")
+            return _sts_credentials("ASIATEMP", expires_in=expires_in)
 
         sts.assume_role.side_effect = assume_role
         return ambient
@@ -1647,14 +1711,20 @@ class TestApplianceIdentity:
         calls = ambient.client.return_value.assume_role.call_args_list
         # Review F2/R2: two probes run first and are refused — no ExternalId,
         # then a well-formed but wrong one — and only then the real assumption.
-        assert calls[0].kwargs["RoleSessionName"] == AWS_TRUST_PROBE_SESSION_NAME
+        # PR #307 review: the probes differ from it ONLY in the ExternalId.
+        for probe in calls[:2]:
+            assert probe.kwargs["RoleSessionName"] == AWS_DISCOVERY_SESSION_NAME
+            assert probe.kwargs["DurationSeconds"] == AWS_DISCOVERY_SESSION_SECONDS
+            assert probe.kwargs["RoleArn"] == _ORG_ROLE
         assert "ExternalId" not in calls[0].kwargs
-        assert calls[1].kwargs["RoleSessionName"] == AWS_TRUST_PROBE_SESSION_NAME
         assert is_appliance_external_id(calls[1].kwargs["ExternalId"])
         assert calls[1].kwargs["ExternalId"] != _EXTERNAL_ID
+        # Same engagement prefix as the real one; only the random part differs.
+        assert calls[1].kwargs["ExternalId"].startswith("cna-clengagement01-")
         assert calls[2].kwargs["RoleArn"] == _ORG_ROLE
         assert calls[2].kwargs["ExternalId"] == _EXTERNAL_ID
         assert calls[2].kwargs["RoleSessionName"] == AWS_DISCOVERY_SESSION_NAME
+        assert calls[2].kwargs["DurationSeconds"] == AWS_DISCOVERY_SESSION_SECONDS
         # The management session is the assumed role, not the task role.
         assert _frozen_access_key(discovery._mgmt) == "ASIATEMP"
         assert discovery._assumer is ambient
@@ -1696,7 +1766,85 @@ class TestApplianceIdentity:
         assert excinfo.value.category == EXTERNAL_ID_NOT_ENFORCED
         calls = ambient.client.return_value.assume_role.call_args_list
         assert len(calls) == 2, "never assumed with the real ExternalId"
-        assert all(c.kwargs["RoleSessionName"] == AWS_TRUST_PROBE_SESSION_NAME for c in calls)
+        assert all(c.kwargs["RoleSessionName"] == AWS_DISCOVERY_SESSION_NAME for c in calls)
+
+    def test_a_role_accepting_a_cuid_wide_prefix_is_refused(self, store, monkeypatch):
+        """PR #307 review: StringLike "cna-c*" accepts every engagement's ExternalId.
+
+        A probe with a fixed ``cna-trustprobe-`` prefix is denied by it, so the
+        wrong-ID probe must carry the real ID's own ``cna-<engagement>-`` prefix.
+        """
+        ambient = self._ambient(trust=_TRUST_PREFIX_WILDCARD)
+        discovery = self._ready(store, monkeypatch, ambient)
+
+        with pytest.raises(AwsAssumeRoleError, match="other than this credential") as excinfo:
+            discovery._assume_role("222222222222")
+
+        assert excinfo.value.category == EXTERNAL_ID_NOT_ENFORCED
+        calls = ambient.client.return_value.assume_role.call_args_list
+        assert len(calls) == 2, "never assumed with the real ExternalId"
+
+    def test_a_session_name_restriction_is_not_mistaken_for_external_id_enforcement(
+        self, store, monkeypatch
+    ):
+        """PR #307 review: probes under another RoleSessionName would be denied by
+        a policy limiting sts:RoleSessionName, though it has no ExternalId check."""
+        ambient = self._ambient(trust=_TRUST_SESSION_NAME_ONLY)
+        discovery = self._ready(store, monkeypatch, ambient)
+
+        with pytest.raises(AwsAssumeRoleError, match="without an sts:ExternalId") as excinfo:
+            discovery._assume_role("222222222222")
+
+        assert excinfo.value.category == EXTERNAL_ID_NOT_ENFORCED
+        assert ambient.client.return_value.assume_role.call_count == 1
+
+    def test_trust_is_re_checked_before_every_refresh(self, store, monkeypatch):
+        """PR #307 review: a trust policy loosened mid-discovery stops the refresh."""
+        ambient = self._ambient(expires_in=timedelta(minutes=1))
+        discovery = self._ready(store, monkeypatch, ambient)
+        session = discovery._assume_role("222222222222")
+        sts = ambient.client.return_value
+        assert sts.assume_role.call_count == 3  # two probes + the assumption
+
+        ambient.trust[0] = _TRUST_WILDCARD
+        with pytest.raises(AwsAssumeRoleError, match="other than this credential") as excinfo:
+            # Inside botocore's mandatory refresh window: this use refreshes.
+            session.get_credentials().get_frozen_credentials()
+
+        assert excinfo.value.category == EXTERNAL_ID_NOT_ENFORCED
+        refresh_calls = sts.assume_role.call_args_list[3:]
+        assert len(refresh_calls) == 2, "refused at the probes; never re-assumed"
+        assert all(c.kwargs.get("ExternalId") != _EXTERNAL_ID for c in refresh_calls)
+
+    def test_a_still_enforcing_role_refreshes_after_the_probes(self, store, monkeypatch):
+        ambient = self._ambient(expires_in=timedelta(minutes=1))
+        discovery = self._ready(store, monkeypatch, ambient)
+        session = discovery._assume_role("222222222222")
+
+        session.get_credentials().get_frozen_credentials()
+
+        calls = ambient.client.return_value.assume_role.call_args_list
+        assert len(calls) == 6
+        assert "ExternalId" not in calls[3].kwargs
+        assert calls[4].kwargs["ExternalId"] not in {_EXTERNAL_ID, calls[1].kwargs["ExternalId"]}
+        assert calls[5].kwargs["ExternalId"] == _EXTERNAL_ID
+
+    def test_a_pathed_org_role_is_assumed_at_its_path_in_members(self, store, monkeypatch):
+        """APPLIANCE_IDENTITY has no legacy rows: no root-path attempt."""
+        ambient = self._ambient()
+        monkeypatch.setenv(APPLIANCE_CLOUD_ENV, "aws")
+        discovery = AWSDiscovery(
+            store=store,
+            options=self._opts(org_role_arn="arn:aws:iam::123456789012:role/scanners/CNA-ReadOnly"),
+        )
+        discovery._assumer_session = ambient
+        discovery._appliance_account_id = _APPLIANCE_ACCOUNT
+        discovery._mgmt_session = MagicMock(name="mgmt")
+
+        discovery._assume_role("222222222222")
+
+        arns = {c.kwargs["RoleArn"] for c in ambient.client.return_value.assume_role.call_args_list}
+        assert arns == {"arn:aws:iam::222222222222:role/scanners/CNA-ReadOnly"}
 
     def test_the_wrong_external_id_probe_is_fresh_every_time(self, store, monkeypatch):
         ambient = self._ambient()
@@ -1827,8 +1975,12 @@ class TestApplianceIdentity:
             {"Error": {"Code": "AccessDeniedException", "Message": "denied"}}, "ListAccounts"
         )
         discovery._mgmt_session = mgmt
-        with pytest.raises(CNAAuthError, match="organizations:ListAccounts"):
+        with pytest.raises(CNAAuthError, match="organizations:ListAccounts") as excinfo:
             discovery._list_org_accounts()
+        # PR #307 review: categorised, so the API shows the fix, not a generic error.
+        assert isinstance(excinfo.value, AwsAssumeRoleError)
+        assert excinfo.value.category == LIST_ACCOUNTS_DENIED
+        assert "Grant organizations:ListAccounts" in excinfo.value.remediation
 
 
 # ── BUILD-01 surpass-depth orchestration ───────────────────────────────────

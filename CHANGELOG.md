@@ -1075,7 +1075,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     value in this mode; user-chosen external IDs remain for `ACCESS_KEY` only.
   - **A role that does not enforce the external ID, or sits in the appliance's own
     account, is refused (F2).** The connection test and every discovery run first try
-    `AssumeRole` *without* the external ID (`RoleSessionName` `CNA-TrustProbe`) and refuse
+    `AssumeRole` *without* the external ID (under the same `RoleSessionName` as the real
+    assumption) and refuse
     if it succeeds; any other result than `AccessDenied` also refuses (fail closed). A
     management or member role whose account equals the task role's own account (from
     `sts:GetCallerIdentity`) is refused. An appliance-identity credential is saved only by
@@ -1089,8 +1090,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     re-assumes the role (with the external ID) instead of failing part-way.
   - **One strict validator in both tiers (F6/F7).** Partition `aws` | `aws-us-gov` |
     `aws-cn`, a 12-digit account, an IAM path and name without wildcards, and an external
-    ID of 2-1224 characters from `[A-Za-z0-9_+=,.@:/-]`; member ARNs keep the organisation
-    role's partition and path. `CNA_APPLIANCE_CLOUD` matching (trim, then exact `aws`) is
+    ID of 2-1224 characters from `[A-Za-z0-9_+=,.@:/-]`; in appliance-identity mode member
+    ARNs keep the organisation role's partition and path. `CNA_APPLIANCE_CLOUD` matching (trim, then exact `aws`) is
     identical in both tiers. Both are pinned by one shared vector file,
     `tests/fixtures/aws_credential_vectors.json`, read by the Python and the vitest suites.
   - **Audit events store an error category, never AWS's error text (F8)**, and
@@ -1123,8 +1124,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **The trust probes are visible to the client (R5).** Before each `AssumeRole` the
     appliance makes in appliance-identity mode (the management-account role and each member-account role, once per
     discovery run or connection test) the client's CloudTrail shows **two expected `AccessDenied`
-    `AssumeRole` events from session `CNA-TrustProbe`**: one without an external ID and
+    `AssumeRole` events under the same session name as the real assumption
+    (`CNA-TestConnection` or `CNA-Discovery`)**: one without an external ID and
     one with a wrong one. They are the check working, not an attack; the form says so.
+
+  The PR review of that cut raised the following, also in this release:
+  - **The wrong-external-ID probe looks like a real one.** It keeps the credential's
+    `cna-<engagement id>-` prefix with a fresh random part (never equal to the real ID),
+    so a trust policy with `StringLike` `cna-<engagement id>-*` (or any shorter prefix)
+    is refused, not only `"*"`.
+  - **The probes use the real request's session name and duration**, so a trust policy
+    that restricts `sts:RoleSessionName` is not mistaken for external-ID enforcement.
+  - **The trust policy is re-checked before every credential refresh** during a long
+    discovery, so loosening it mid-run stops the run instead of being used.
+  - **IAM role paths follow IAM's rule** (printable ASCII, `/`-delimited, at most 512
+    characters; `*` and `?` still refused) in both tiers, pinned by new shared vectors.
+  - **Access-key and CLI configurations keep their member-role behaviour.** With a pathed
+    management role ARN, discovery still assumes the member role at the root path first
+    and falls back to the management role's path only if that is denied; appliance
+    identity uses the management role's path.
+  - **A refusal keeps its category and remediation** in the discovery job's error and
+    progress log, including a management role that may not call
+    `organizations:ListAccounts` (new category `list_accounts_denied`); other errors are
+    still sanitised.
+  - **The form locks the connection label while it generates the external ID** and drops
+    a response for a label that changed since; **"Discover all" / "Re-sync all" count only
+    connections discovery would run**, so an unverified draft no longer blocks them.
+  - Deferred: persisting `skipped_accounts` for CLI and offline runs (today they are in
+    the job log and the in-memory topology only).
 
   **What the AWS appliance must do:**
   1. Grant the API container's ECS task role `sts:AssumeRole` on the client scanner role
@@ -1181,8 +1208,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   4. Treat the setup script's scanner-user key as optional: it is needed only by an
      Azure-hosted appliance assessing AWS, or to use the access-key fallback (including,
      on an AWS appliance, assessing the appliance's own hosting account).
-  5. Tell the client to expect two `AccessDenied` `AssumeRole` events from session
-     `CNA-TrustProbe` before each successful assumption (R5), so their monitoring does
+  5. Tell the client to expect two `AccessDenied` `AssumeRole` events (same session name as
+     the successful one) before each successful assumption and each hourly refresh (R5),
+     so their monitoring does
      not treat them as an incident.
 
   **Operator note (R3):** after upgrading, an existing AWS access-key credential whose

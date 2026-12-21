@@ -47,9 +47,14 @@ export type AwsPartition = (typeof AWS_PARTITIONS)[number];
 // IAM limits: a role path is at most 512 characters, a role name at most 64.
 export const AWS_ROLE_PATH_MAX_LENGTH = 512;
 const AWS_NAME_CHARS = "A-Za-z0-9_+=,.@\\-";
+// IAM's role-path rule is wider than its name rule: "/", or "/" + printable
+// ASCII U+0021-U+007E ("/" included) + "/" (IAM CreateRole API reference).
+// "*" (U+002A) and "?" (U+003F) are excluded, so a role ARN is never a
+// wildcard pattern. Mirrors _AWS_ROLE_PATH_CHARS in cna/core/auth.py.
+const AWS_ROLE_PATH_CHARS = "\\x21-\\x29\\x2B-\\x3E\\x40-\\x7E";
 const AWS_ROLE_ARN_RE = new RegExp(
   `^arn:(${AWS_PARTITIONS.join("|")}):iam::([0-9]{12}):role` +
-    `(/(?:[${AWS_NAME_CHARS}]+/)*)([${AWS_NAME_CHARS}]{1,64})$`,
+    `(/(?:[${AWS_ROLE_PATH_CHARS}]+/)?)([${AWS_NAME_CHARS}]{1,64})$`,
 );
 const AWS_ACCOUNT_ID_RE = /^[0-9]{12}$/;
 const AWS_EXTERNAL_ID_RE = /^[A-Za-z0-9_+=,.@:/-]{2,1224}$/;
@@ -82,8 +87,10 @@ export function formatAwsRoleArn(role: AwsRoleArn): string {
   return `arn:${role.partition}:iam::${role.accountId}:role${role.path}${role.name}`;
 }
 
-// The same role (partition, path and name) in another account: how discovery
-// reaches each member account from the organisation role.
+// The same role (partition, path and name) in another account: how
+// appliance-identity discovery reaches each member account from the
+// organisation role. (Access-key and CLI discovery try the root-path role
+// first, as before CORE #193, then this ARN if that is denied.)
 export function memberRoleArn(role: AwsRoleArn, accountId: string): string | null {
   if (!AWS_ACCOUNT_ID_RE.test(accountId)) return null;
   return formatAwsRoleArn({ ...role, accountId });

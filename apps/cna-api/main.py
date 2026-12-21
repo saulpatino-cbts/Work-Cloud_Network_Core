@@ -49,6 +49,7 @@ from cna.core.auth import (
     parse_aws_role_arn,
     validate_aws_credential_source,
 )
+from cna.core.exceptions import CNAAuthError
 from cna.core.finding_taxonomy import classify_traffic_direction
 from cna.core.logging_config import JSONFormatter
 from cna.core.persistence import EngagementStore
@@ -1951,10 +1952,16 @@ def test_connection_aws(request: AwsTestConnectionRequest) -> dict:
         identity = sts.get_caller_identity()
         if request.auth_mode is AwsCredentialSource.APPLIANCE_IDENTITY:
             try:
+                # Same session name and duration as the assumption below:
+                # only the ExternalId varies, so a RoleSessionName-restricted
+                # trust policy cannot pass for ExternalId enforcement.
                 refuse_unsafe_appliance_trust(
                     session,
                     parse_aws_role_arn(request.role_arn),
                     own_account_id=identity["Account"],
+                    external_id=request.external_id or "",
+                    session_name=AWS_TEST_CONNECTION_SESSION_NAME,
+                    duration_seconds=AWS_TEST_CONNECTION_SESSION_SECONDS,
                 )
             except AwsAssumeRoleError as refusal:
                 if refusal.category not in TRUST_REFUSAL_CATEGORIES:
@@ -2208,6 +2215,28 @@ def _run_azure_discovery(request: DiscoveryStartRequest) -> None:
         _cleanup_discovery_tmpdir(job_id, tmpdir)
 
 
+def _aws_refusal_message(exc: Exception) -> str | None:
+    """The operator-facing text for a categorised AWS assumption refusal, else None.
+
+    ``AwsAssumeRoleError`` (trust refusals, denied AssumeRole, ListAccounts
+    denied) carries a fixed message naming the operator's own role ARN, a
+    category and a remediation — never AWS's error text (that stays on the
+    chained ``__cause__``, which is not read here). Anything else goes to
+    ``sanitize_downstream_error``.
+    """
+    if not isinstance(exc, CNAAuthError):
+        return None
+    # Lazy: the module imports boto3 (Azure-only deployments stay importable).
+    from cna.modules.network.discovery.aws_discovery import AwsAssumeRoleError
+
+    if not isinstance(exc, AwsAssumeRoleError):
+        return None
+    message = f"AWS discovery refused ({exc.category}): {exc}"
+    if exc.remediation:
+        message += f" Fix: {exc.remediation}"
+    return message
+
+
 def _run_aws_discovery(request: DiscoveryStartRequest) -> None:
     """AWS counterpart of _run_azure_discovery (CNA-0.90 §3: AWS end-to-end).
 
@@ -2318,14 +2347,18 @@ def _run_aws_discovery(request: DiscoveryStartRequest) -> None:
     except Exception as exc:
         # Sanitize before persisting — raw boto3/psycopg2 text can carry ARNs,
         # endpoints, or a plaintext secret into DiscoveryJob.errorMessage (PY-011).
-        sanitized = sanitize_downstream_error(
-            exc, logger=logger, context=f"aws discovery job {job_id}"
-        )
+        error_message = _aws_refusal_message(exc)
+        if error_message is None:
+            error_message = sanitize_downstream_error(
+                exc, logger=logger, context=f"aws discovery job {job_id}"
+            ).client_message
+        else:
+            progress.append(error_message)
         logger.exception("[job:%s] AWS discovery failed", job_id)
         _update_job(
             job_id,
             status="FAILED",
-            errorMessage=sanitized.client_message,
+            errorMessage=error_message,
             completedAt=datetime.now(UTC),
             progressLog=json.dumps(progress),
         )

@@ -95,9 +95,12 @@ function downloadTemplate() {
 // generated for the credential.
 const IAM_POLICY_VERSION = "2012-10-17";
 const TASK_ROLE_ARN_PLACEHOLDER = "<this appliance's ECS task role ARN>";
-// Session name of the trust probes; mirrors AWS_TRUST_PROBE_SESSION_NAME in
-// cna/core/auth.py so the CloudTrail note names exactly what clients will see.
-const AWS_TRUST_PROBE_SESSION_NAME = "CNA-TrustProbe";
+// Session names of the appliance's sign-ins (and of the trust probes before
+// each one); mirror AWS_TEST_CONNECTION_SESSION_NAME and
+// AWS_DISCOVERY_SESSION_NAME in cna/core/auth.py so the CloudTrail note names
+// exactly what clients will see.
+const AWS_TEST_CONNECTION_SESSION_NAME = "CNA-TestConnection";
+const AWS_DISCOVERY_SESSION_NAME = "CNA-Discovery";
 const EXTERNAL_ID_PLACEHOLDER = "<generate the external ID first>";
 
 function applianceTrustPolicy(externalId: string | null): string {
@@ -160,6 +163,9 @@ export function CredentialForm({ engagementId, cloud }: { engagementId: string; 
   const [awsApplianceExternalId, setAwsApplianceExternalId] = useState<string | null>(null);
   const [awsGenerateError, setAwsGenerateError] = useState<string | null>(null);
   const [isGenerating, startGenerate] = useTransition();
+  // The label as typed now, for discarding a generate response that was
+  // requested for an earlier label (the input is also locked while pending).
+  const awsLabelRef = useRef(awsLabel);
   const usesAwsKey = awsAuthMode === "ACCESS_KEY";
   const [awsTestResult, setAwsTestResult] = useState<{
     ok: boolean;
@@ -273,7 +279,11 @@ export function CredentialForm({ engagementId, cloud }: { engagementId: string; 
   function handleAwsGenerate() {
     setAwsGenerateError(null);
     startGenerate(async () => {
-      const result = await prepareAwsApplianceCredential({ engagementId, label: awsLabel });
+      const requestedLabel = awsLabel;
+      const result = await prepareAwsApplianceCredential({ engagementId, label: requestedLabel });
+      // The external ID belongs to the label it was generated for; never show
+      // it under a label that has changed since.
+      if (awsLabelRef.current !== requestedLabel) return;
       if (result.ok && result.externalId) setAwsApplianceExternalId(result.externalId);
       else setAwsGenerateError(result.error ?? "Could not generate the external ID.");
     });
@@ -700,9 +710,12 @@ export function CredentialForm({ engagementId, cloud }: { engagementId: string; 
                   access-key connection for it.
                 </p>
                 <p>
-                  Before each sign-in the appliance checks the trust policy, so the client&apos;s
-                  CloudTrail shows two expected AccessDenied AssumeRole events from session
-                  {AWS_TRUST_PROBE_SESSION_NAME} before each successful one.
+                  Before each sign-in, and each hourly credential refresh during discovery, the
+                  appliance checks the trust policy, so the client&apos;s CloudTrail shows two
+                  expected AccessDenied AssumeRole events (no external ID, then a different one)
+                  before each successful one, under the same session name:
+                  {AWS_TEST_CONNECTION_SESSION_NAME} for Test and save,
+                  {AWS_DISCOVERY_SESSION_NAME} for discovery.
                 </p>
                 <p>
                   The trust policy names the task role itself. If the appliance&apos;s task role is
@@ -722,7 +735,9 @@ export function CredentialForm({ engagementId, cloud }: { engagementId: string; 
                 <input
                   type="text"
                   id="cred-aws-label" value={awsLabel}
+                  disabled={isGenerating}
                   onChange={(e) => {
+                    awsLabelRef.current = e.target.value;
                     setAwsLabel(e.target.value);
                     // The generated external ID belongs to the label it was made for.
                     setAwsApplianceExternalId(null);

@@ -3,6 +3,7 @@ import { requireEngagement } from "@/lib/engagement-authz";
 import { normalizeApplianceCloud } from "@/lib/ai-engine-rules";
 import { notFound } from "next/navigation";
 import { CredentialForm } from "../cloud-credentials/credential-form";
+import { isRunnableCredential } from "@/lib/discovery-readiness";
 import { ConnectionsPanel } from "./connections-panel";
 
 interface PageProps {
@@ -87,6 +88,8 @@ export default async function ConnectionsPage({ params }: PageProps) {
             subscriptionIds: c.subscriptionIds,
             awsRoleArn: c.awsRoleArn,
             awsRegions: c.awsRegions,
+            // Only the verdict reaches the client, not the fields behind it.
+            runnable: isRunnableCredential(c),
           }))}
           jobs={jobsForPanel}
         />

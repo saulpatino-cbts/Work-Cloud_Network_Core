@@ -8,6 +8,7 @@ import { checkRateLimit } from "@/lib/rate-limit";
 import { dedupeDiscoveryFindings } from "@/lib/dedupe-findings";
 import { apiHeaders } from "@/lib/api-client";
 import { sanitizeBackendDetail } from "@/lib/summarize-error";
+import { isRunnableCredential } from "@/lib/discovery-readiness";
 import type { CloudCredential } from "@prisma/client";
 
 // Board CORE #193 (security review F1/F2): an appliance-identity credential is
@@ -24,11 +25,6 @@ const START_REFUSED_FALLBACK = "Discovery refused this credential. Re-save it on
 
 function applianceCloudFor(cred: CloudCredential): "aws" | "azure" {
   return cred.platform === "AWS" ? "aws" : "azure";
-}
-
-function isRunnableCredential(cred: CloudCredential): boolean {
-  if (cred.platform !== "AWS" || cred.awsAuthMode !== "APPLIANCE_IDENTITY") return true;
-  return Boolean(cred.awsVerifiedAt && cred.awsRoleArn && cred.awsApplianceExternalId);
 }
 
 // Platform-shaped /discovery/start payload; secrets are decrypted here, at the

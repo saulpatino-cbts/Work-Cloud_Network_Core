@@ -31,11 +31,17 @@ AWS discovery — three credential sources (:class:`AwsCredentialSource`)
     and shows it read-only. Before every assumption in this mode the API also
     refuses a role in the appliance's own account, a role that the
     appliance can assume WITHOUT the ExternalId (a trust policy missing the
-    condition), and a role it can assume with a random, well-formed but WRONG
-    ``cna-...`` ExternalId (:func:`trust_probe_external_id`; a ``StringLike``
-    ``"*"`` condition). Both probes run under
-    :data:`AWS_TRUST_PROBE_SESSION_NAME`, so the client's CloudTrail shows two
-    expected ``AccessDenied`` ``AssumeRole`` events before each assumption.
+    condition), and a role it can assume with a WRONG ExternalId that has the
+    real one's exact shape — same ``cna-<engagement id>-`` prefix, fresh
+    random suffix (:func:`trust_probe_external_id`) — so a ``StringLike``
+    condition such as ``"*"``, ``"cna-c*"`` or ``"cna-<engagement>-*"`` is
+    caught. The probes vary only the ExternalId: they use the same
+    ``RoleSessionName`` and duration as the assumption they guard, so a trust
+    policy that restricts ``sts:RoleSessionName`` cannot pass for one that
+    enforces the ExternalId. They run again before every credential refresh,
+    so the client's CloudTrail shows two expected ``AccessDenied``
+    ``AssumeRole`` events, under the same session name, before each
+    assumption and each hourly refresh.
     Member accounts refused this way are reported as skipped, never silently
     dropped; the appliance's own hosting account is therefore never assessed
     in this mode. Refused unless ``CNA_APPLIANCE_CLOUD``, trimmed, is exactly
@@ -92,14 +98,6 @@ APPLIANCE_CLOUD_AWS = "aws"
 AWS_DISCOVERY_SESSION_NAME = "CNA-Discovery"
 #: ``RoleSessionName`` for the credential form's connection test.
 AWS_TEST_CONNECTION_SESSION_NAME = "CNA-TestConnection"
-#: ``RoleSessionName`` for the deliberate trust probes — no ExternalId, then a
-#: wrong one (see ``aws_discovery.refuse_unsafe_appliance_trust``). In the
-#: client's CloudTrail an ``AccessDenied`` under this name is the expected,
-#: healthy result, twice before every assumption.
-AWS_TRUST_PROBE_SESSION_NAME = "CNA-TrustProbe"
-#: Middle segment of the wrong-but-well-formed probe ExternalId. Never an
-#: engagement's: the 128 random bits after it make a collision impossible.
-AWS_TRUST_PROBE_EXTERNAL_ID_LABEL = "trustprobe"
 #: Random bytes in a generated ExternalId (the web tier's generator uses the same).
 APPLIANCE_EXTERNAL_ID_RANDOM_BYTES = 16
 #: Discovery session lifetime. Also the ceiling AWS allows for a chained role
@@ -116,6 +114,13 @@ AWS_ROLE_PATH_MAX_LENGTH = 512
 # Character classes are spelled out (not \w / \d) so Python and JavaScript —
 # whose \w differ on non-ASCII — accept exactly the same strings.
 _AWS_NAME_CHARS = r"A-Za-z0-9_+=,.@-"
+# IAM's role-path rule is wider than its name rule: ``/``, or ``/`` + printable
+# ASCII U+0021-U+007E (``/`` included) + ``/``
+# (https://docs.aws.amazon.com/IAM/latest/APIReference/API_CreateRole.html,
+# checked 2026-12-21). ``*`` and ``?`` are excluded here, so a role ARN is never
+# a wildcard pattern. Mirrored by AWS_ROLE_PATH_CHARS in
+# apps/cna-web/lib/aws-auth-mode.ts.
+_AWS_ROLE_PATH_CHARS = r"\x21-\x29\x2B-\x3E\x40-\x7E"
 # What JavaScript's String.prototype.trim removes (ECMAScript WhiteSpace and
 # LineTerminator). Python's bare str.strip() differs (it strips U+001C-U+001F,
 # keeps U+FEFF), so the web tier's trim is reproduced exactly instead.
@@ -127,12 +132,12 @@ _AWS_ACCOUNT_ID_RE = re.compile(r"[0-9]{12}")
 _AWS_ROLE_ARN_RE = re.compile(
     rf"arn:(?P<partition>{'|'.join(re.escape(p) for p in AWS_PARTITIONS)})"
     rf":iam::(?P<account>[0-9]{{12}}):role"
-    rf"(?P<path>/(?:[{_AWS_NAME_CHARS}]+/)*)(?P<name>[{_AWS_NAME_CHARS}]{{1,64}})"
+    rf"(?P<path>/(?:[{_AWS_ROLE_PATH_CHARS}]+/)?)(?P<name>[{_AWS_NAME_CHARS}]{{1,64}})"
 )
 _AWS_EXTERNAL_ID_RE = re.compile(r"[A-Za-z0-9_+=,.@:/-]{2,1224}")
 #: The generated ExternalId: ``cna-<engagement id>-<32 lowercase hex = 128 bits>``.
 #: The web tier's ``generateApplianceExternalId`` is the only producer.
-_APPLIANCE_EXTERNAL_ID_RE = re.compile(r"cna-[A-Za-z0-9]{1,64}-[0-9a-f]{32}")
+_APPLIANCE_EXTERNAL_ID_RE = re.compile(r"(?P<owner>cna-[A-Za-z0-9]{1,64}-)[0-9a-f]{32}")
 
 
 class AwsCredentialSource(StrEnum):
@@ -234,14 +239,32 @@ def is_appliance_external_id(value: str) -> bool:
     return _APPLIANCE_EXTERNAL_ID_RE.fullmatch(value) is not None
 
 
-def trust_probe_external_id() -> str:
-    """A fresh, well-formed ``cna-...`` ExternalId that no trust policy should accept.
+def trust_probe_external_id(external_id: str) -> str:
+    """A WRONG ExternalId shaped exactly like ``external_id``.
 
-    Same shape as a generated one (:func:`is_appliance_external_id` is true),
-    so a role that accepts it trusts a pattern, not this credential's value.
+    Keeps the generated value's ``cna-<engagement id>-`` prefix and replaces
+    only its 128-bit random suffix with a fresh one, so the probe matches
+    every pattern the real value matches except the value itself. A role that
+    accepts it trusts a pattern — ``"*"``, ``"cna-*"``, the cuid-wide
+    ``"cna-c*"``, even this engagement's ``"cna-<engagement>-*"`` — not this
+    credential (CORE #193 review: a fixed ``cna-trustprobe-`` prefix let
+    ``StringLike "cna-c*"`` deny the probe yet accept every engagement).
+
+    Raises:
+        CredentialSourceError: ``external_id`` is not an appliance-generated
+            value. Never echoes it.
     """
-    random_hex = secrets.token_hex(APPLIANCE_EXTERNAL_ID_RANDOM_BYTES)
-    return f"cna-{AWS_TRUST_PROBE_EXTERNAL_ID_LABEL}-{random_hex}"
+    match = _APPLIANCE_EXTERNAL_ID_RE.fullmatch(external_id)
+    if match is None:
+        raise CredentialSourceError(
+            "A trust probe needs the external ID this appliance generated.",
+            remediation="Recreate the credential on the form and use the generated "
+            "external ID in the trust policy.",
+        )
+    while True:
+        probe = match["owner"] + secrets.token_hex(APPLIANCE_EXTERNAL_ID_RANDOM_BYTES)
+        if probe != external_id:  # 2**-128; never loop on the real value
+            return probe
 
 
 def validate_aws_credential_source(
@@ -320,8 +343,6 @@ __all__ = [
     "AWS_ROLE_PATH_MAX_LENGTH",
     "AWS_TEST_CONNECTION_SESSION_NAME",
     "AWS_TEST_CONNECTION_SESSION_SECONDS",
-    "AWS_TRUST_PROBE_EXTERNAL_ID_LABEL",
-    "AWS_TRUST_PROBE_SESSION_NAME",
     "AwsCredentialSource",
     "AwsRoleArn",
     "CredentialSourceError",

@@ -80,7 +80,7 @@ type Vectors = {
     ok: boolean;
     partition?: string;
     account_id?: string;
-    path?: string;
+    path?: Encoded;
     name?: Encoded;
     member_account_id?: string;
     member_arn?: string;
@@ -125,7 +125,7 @@ describe("shared credential vectors (same rows as tests/unit/test_auth.py)", () 
       expect(parsed).toEqual({
         partition: row.partition,
         accountId: row.account_id,
-        path: row.path,
+        path: expand(row.path ?? null),
         name: expand(row.name ?? null),
       });
       if (row.member_account_id && parsed) {

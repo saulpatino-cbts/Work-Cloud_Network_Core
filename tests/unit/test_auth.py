@@ -261,12 +261,33 @@ class TestSharedValidators:
 
 
 class TestTrustProbeExternalId:
-    """Review R2: the wrong-ID probe looks exactly like a real generated ID."""
+    """Review R2 / PR #307: the wrong-ID probe is shaped exactly like the real ID."""
+
+    _REAL = "cna-clengagement01-" + "ab" * 16
 
     def test_is_well_formed_and_valid_for_iam(self):
-        value = trust_probe_external_id()
+        value = trust_probe_external_id(self._REAL)
         assert is_appliance_external_id(value)
         assert is_valid_external_id(value)
 
+    def test_keeps_the_real_ids_engagement_prefix_and_changes_only_the_suffix(self):
+        """A StringLike "cna-c*" (or "cna-<engagement>-*") trust must accept it."""
+        value = trust_probe_external_id(self._REAL)
+        assert value.startswith("cna-clengagement01-")
+        assert len(value) == len(self._REAL)
+        assert value != self._REAL
+
     def test_is_fresh_on_every_call(self):
-        assert trust_probe_external_id() != trust_probe_external_id()
+        assert trust_probe_external_id(self._REAL) != trust_probe_external_id(self._REAL)
+
+    def test_never_returns_the_real_id(self, monkeypatch):
+        draws = iter(["ab" * 16, "cd" * 16])
+        monkeypatch.setattr("cna.core.auth.secrets.token_hex", lambda _n: next(draws))
+        assert trust_probe_external_id(self._REAL) == "cna-clengagement01-" + "cd" * 16
+
+    @pytest.mark.parametrize("value", ["", "client-chosen", "cna-x-" + "0" * 31])
+    def test_refuses_a_value_the_appliance_did_not_generate(self, value):
+        with pytest.raises(CredentialSourceError, match="generated") as excinfo:
+            trust_probe_external_id(value)
+        if value:
+            assert value not in str(excinfo.value)

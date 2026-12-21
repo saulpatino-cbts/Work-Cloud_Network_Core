@@ -138,8 +138,13 @@ or leave linked board issues open naming them — never leave one side implied.
    repository guards its own pins — `tests/unit/test_scan_workflow.py` here,
    `scripts/ci/test_workflow_regressions.py` in both appliances — asserting
    that its files agree with one another and that this file still names the
-   right number. Nothing compares the three repositories against each other,
-   so a bump is a human job in all three. Count **files**, not workflows and
+   right number. Nothing in CI compares the three repositories against each
+   other, so a bump is a human job in all three.
+   `scripts/ci/cosign_pin_manifest.py` (board CORE #257) records the agreed
+   release and all eight files: a core bump is red until its `COSIGN_RELEASE`
+   moves too, and `--sibling <appliance checkout>` (twice) compares the
+   appliances' `origin/main` pins locally. That is reviewability plus a
+   one-command local parity check, not CI proof. Count **files**, not workflows and
    not repositories: the count was once documented as four (each appliance
    counted once), and the AWS appliance's `320` pin then sat unnoticed in a
    job's `env` and drifted a release behind while every guard stayed green.

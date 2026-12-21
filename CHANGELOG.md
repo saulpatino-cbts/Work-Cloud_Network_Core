@@ -11,6 +11,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The cosign pin shared by three repositories is recorded once (#257).**
+  `scripts/ci/cosign_pin_manifest.py` names the agreed `COSIGN_VERSION` (v3.1.6)
+  and the eight files that carry it: two here and three in each appliance.
+  `tests/unit/test_cosign_pin_manifest.py` turns a core bump that skips the
+  manifest red. `--sibling <checkout>` reads an appliance's `origin/main` and
+  fails on any pin that differs, including one in a job's `env`. It is a local
+  step, deliberately not a CI fetch. It passed against both appliances on
+  2026-12-21.
+
 - **A release tag must match the tree before anything is built (`310-release-version`).**
   310 used to build and push an image for any `v*.*.*` tag on any commit. A new
   `preflight` job, holding only `contents: read` and no OIDC token, now runs

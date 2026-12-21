@@ -4,6 +4,7 @@ import { notFound } from "next/navigation";
 import Link from "next/link";
 import { EmptyState } from "@/components/ui/empty-state";
 import { summarizeErrorText } from "@/lib/summarize-error";
+import { normalizeApplianceCloud } from "@/lib/ai-engine-rules";
 import { AZURE_DISCOVERY_REQUIRED_ROLE } from "@/lib/azure-discovery-permissions";
 
 interface PageProps {
@@ -305,6 +306,18 @@ export default async function InventoryPage({ params }: PageProps) {
   });
   if (!engagement) notFound();
   await requireEngagement(id, "engagement:readInternal");
+
+  if (normalizeApplianceCloud(process.env.CNA_APPLIANCE_CLOUD) === "aws") {
+    return (
+      <EmptyState title="AWS network inventory is not available here">
+        This inventory view only supports Azure subscription data. To visualize discovered
+        AWS network topology, use the{" "}
+        <Link href={`/engagements/${id}/diagram`} className="text-teal-600 hover:underline dark:text-teal-400">
+          Diagram Workspace
+        </Link>.
+      </EmptyState>
+    );
+  }
 
   let topology: Topology | null = null;
   let jobDate: Date | null = null;

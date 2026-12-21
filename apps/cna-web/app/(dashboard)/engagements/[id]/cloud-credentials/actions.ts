@@ -417,6 +417,7 @@ export async function testAwsConnection(params: {
         error: sanitizeBackendDetail(
           body?.detail,
           "AWS rejected the credentials. Verify the access key, secret, role ARN, and external ID.",
+          "aws",
         ),
       };
     }

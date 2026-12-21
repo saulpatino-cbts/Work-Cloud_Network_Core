@@ -1,5 +1,6 @@
 import { prisma } from "@/lib/prisma";
 import { requireEngagement } from "@/lib/engagement-authz";
+import { normalizeApplianceCloud } from "@/lib/ai-engine-rules";
 import { notFound } from "next/navigation";
 import { CredentialForm } from "../cloud-credentials/credential-form";
 import { ConnectionsPanel } from "./connections-panel";
@@ -17,6 +18,7 @@ export default async function ConnectionsPage({ params }: PageProps) {
   });
   if (!engagement) notFound();
   await requireEngagement(id, "engagement:readInternal");
+  const cloud = normalizeApplianceCloud(process.env.CNA_APPLIANCE_CLOUD);
 
   let credentials: Awaited<ReturnType<typeof prisma.cloudCredential.findMany>> = [];
   let jobs: Awaited<ReturnType<typeof prisma.discoveryJob.findMany>> = [];
@@ -60,7 +62,7 @@ export default async function ConnectionsPage({ params }: PageProps) {
           sync group — or an AWS access key plus the read-only role for cross-account
           discovery. Auth credentials are encrypted at rest.
         </p>
-        <CredentialForm engagementId={id} />
+        <CredentialForm engagementId={id} cloud={cloud} />
       </section>
 
       {/* ── Cloud connections ── */}
@@ -76,6 +78,7 @@ export default async function ConnectionsPage({ params }: PageProps) {
 
         <ConnectionsPanel
           engagementId={id}
+          cloud={cloud}
           credentials={credentials.map((c) => ({
             id: c.id,
             label: c.label,

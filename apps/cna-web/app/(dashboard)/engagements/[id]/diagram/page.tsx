@@ -1,6 +1,7 @@
 import { drawioStandaloneUrl } from "@/lib/drawio-embed";
 import { prisma } from "@/lib/prisma";
 import { requireEngagement } from "@/lib/engagement-authz";
+import { normalizeApplianceCloud } from "@/lib/ai-engine-rules";
 import { notFound } from "next/navigation";
 import Link from "next/link";
 import { DiagramForms } from "./diagram-forms";
@@ -11,6 +12,11 @@ import { isBlobStorageAvailable, STORAGE_UNAVAILABLE_UI_NOTE } from "@/lib/stora
 interface PageProps {
   params: Promise<{ id: string }>;
 }
+
+const GENERATION_GUIDANCE = {
+  azure: "Generate a diagram from this engagement’s discovery data. It can include Azure subscriptions, AWS regions, or both. Adjust it here",
+  aws: "Generate a diagram from this engagement’s discovery data. It can include AWS regions, Azure subscriptions, or both. Adjust it here",
+};
 
 export default async function DiagramPage({ params }: PageProps) {
   const { id } = await params;
@@ -31,6 +37,7 @@ export default async function DiagramPage({ params }: PageProps) {
   if (!engagement) notFound();
 
   await requireEngagement(id, "engagement:readInternal");
+  const cloud = normalizeApplianceCloud(process.env.CNA_APPLIANCE_CLOUD);
 
   // CR-CORE-01 / AWS-F-04: generating, saving and uploading diagrams all write
   // to the configured Azure or S3 backend.
@@ -68,7 +75,7 @@ export default async function DiagramPage({ params }: PageProps) {
           </a>
         </div>
         <p className="mb-4 text-sm text-navy-400">
-          Generate a diagram from the topology discovery already found, then adjust it here —
+          {GENERATION_GUIDANCE[cloud]} —
           the editor&apos;s Save button writes changes straight back into this engagement.
           Exported artifacts (.png/.svg/.pdf) can be uploaded below.
         </p>

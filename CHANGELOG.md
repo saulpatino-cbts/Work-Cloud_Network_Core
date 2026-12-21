@@ -11,6 +11,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A withdrawn release identity can never be tagged (#185).** `CHANGELOG.md` records
+  `## [1.0.0-rc1] - withdrawn`. `310`'s preflight (`scripts/ci/check_release_version.py`)
+  now refuses any tag whose version a `withdrawn` heading names, in either pre-release
+  spelling (`-rc1` or `-rc.1`), even if a dated heading for it is added later. The
+  decision recorded on #185: the first tag is `v1.0.0`, and a further candidate, if
+  one is wanted, is `v1.0.0-rc.2`, never `rc.1`. Both are cut by the version-bump
+  release pull request, opened once the open High items (#164, #165, #179) are closed.
+  The version stays `0.8.0b0` until then.
+
 - **A release tag must match the tree before anything is built (`310-release-version`).**
   310 used to build and push an image for any `v*.*.*` tag on any commit. A new
   `preflight` job, holding only `contents: read` and no OIDC token, now runs

@@ -8,6 +8,7 @@ import {
   testAzureConnection,
 } from "./actions";
 import { SpHelpModal } from "@/components/ui/sp-help-modal";
+import type { ApplianceCloud } from "@/lib/ai-engine-rules";
 
 type Platform = "AZURE" | "AWS";
 
@@ -83,8 +84,8 @@ function downloadTemplate() {
 const INPUT_CLS =
   "mt-1 block w-full rounded-lg border border-navy-600/50 bg-white/60 dark:bg-navy-800/60 px-3 py-2 text-sm text-navy-800 dark:text-navy-100 placeholder-navy-500 focus:border-teal-500 focus:outline-none focus:ring-1 focus:ring-teal-500";
 
-export function CredentialForm({ engagementId }: { engagementId: string }) {
-  const [platform, setPlatform] = useState<Platform>("AZURE");
+export function CredentialForm({ engagementId, cloud }: { engagementId: string; cloud: ApplianceCloud }) {
+  const [platform, setPlatform] = useState<Platform>(cloud === "aws" ? "AWS" : "AZURE");
 
   const [tenantId, setTenantId] = useState("");
   const [spClientId, setSpClientId] = useState("");
@@ -274,7 +275,7 @@ export function CredentialForm({ engagementId }: { engagementId: string }) {
           <div>
             <div className="mb-3 flex items-center justify-between">
               <p className="label-caps text-navy-400">Authentication</p>
-              <SpHelpModal />
+              <SpHelpModal cloud="azure" />
             </div>
             <div className="grid gap-4 sm:grid-cols-3">
               <div>
@@ -467,7 +468,10 @@ export function CredentialForm({ engagementId }: { engagementId: string }) {
         <div className="space-y-6">
           {/* ── Authentication ── */}
           <div>
-            <p className="label-caps mb-3 text-navy-400">Authentication</p>
+            <div className="mb-3 flex items-center justify-between">
+              <p className="label-caps text-navy-400">Authentication</p>
+              <SpHelpModal cloud="aws" />
+            </div>
             <div className="grid gap-4 sm:grid-cols-2">
               <div>
                 <label className="block text-sm font-medium text-navy-400 dark:text-navy-300" htmlFor="cred-aws-access-key-id">Access Key ID</label>

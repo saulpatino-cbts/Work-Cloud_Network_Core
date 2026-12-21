@@ -8,6 +8,7 @@ import { deleteCloudCredential } from "../cloud-credentials/actions";
 import { StatusBadge } from "@/components/ui/status-badge";
 import { SubmitButton } from "@/components/ui/submit-button";
 import { summarizeErrorText } from "@/lib/summarize-error";
+import type { ApplianceCloud } from "@/lib/ai-engine-rules";
 import { useCoarseNow } from "@/lib/use-clock";
 import type { CloudCredential, DiscoveryJob } from "@prisma/client";
 
@@ -66,9 +67,11 @@ const SEVERITY_STYLE: Record<string, string> = {
 
 function JobEntry({
   initial,
+  cloud,
   onUpdate,
 }: {
   initial: JobSummary;
+  cloud: ApplianceCloud;
   onUpdate?: (job: JobSummary) => void;
 }) {
   const [job, setJob] = useState(initial);
@@ -160,7 +163,7 @@ function JobEntry({
       {/* Error */}
       {isFailed && job.errorMessage && (
         <div className="mt-2 rounded border border-red-300/60 dark:border-red-800/40 bg-red-50 dark:bg-red-900/20 px-3 py-2 text-xs text-red-700 dark:text-red-400">
-          {summarizeErrorText(job.errorMessage)}
+          {summarizeErrorText(job.errorMessage, cloud)}
         </div>
       )}
 
@@ -404,6 +407,7 @@ function DeleteCredentialButton({
 }
 
 interface ConnectionsPanelProps {
+  cloud: ApplianceCloud;
   engagementId: string;
   credentials: Pick<
     CloudCredential,
@@ -418,11 +422,15 @@ function CredentialCard({
   cred,
   initialJobs,
   engagementId,
+  cloud,
 }: {
   cred: ConnectionsPanelProps["credentials"][number];
   initialJobs: JobSummary[];
   engagementId: string;
+  cloud: ApplianceCloud;
 }) {
+  // A connection may target the other cloud; use its platform when known.
+  const jobCloud = cred.platform === "AWS" ? "aws" : cred.platform === "AZURE" ? "azure" : cloud;
   const now = useCoarseNow();
   const [runsOpen, setRunsOpen] = useState(false);
   // Live job map: starts from server-rendered data, updated by polling.
@@ -585,7 +593,7 @@ function CredentialCard({
               </summary>
               <div className="mt-2 space-y-2">
                 {liveJobs.map((job) => (
-                  <JobEntry key={job.id} initial={job} onUpdate={handleJobUpdate} />
+                  <JobEntry key={job.id} initial={job} cloud={jobCloud} onUpdate={handleJobUpdate} />
                 ))}
               </div>
             </details>
@@ -686,6 +694,7 @@ function BulkDiscoverButton({
 
 export function ConnectionsPanel({
   engagementId,
+  cloud,
   credentials,
   jobs,
 }: ConnectionsPanelProps) {
@@ -719,6 +728,7 @@ export function ConnectionsPanel({
               cred={cred}
               initialJobs={jobsByCredential.get(cred.id) ?? []}
               engagementId={engagementId}
+              cloud={cloud}
             />
           ))}
           <BulkDiscoverButton

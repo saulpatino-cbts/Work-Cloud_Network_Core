@@ -172,7 +172,11 @@ export async function startDiscovery(
         where: { id: job.id },
         data: {
           status: "FAILED",
-          errorMessage: sanitizeBackendDetail(body, `Discovery failed to start (API error ${res.status}).`),
+          errorMessage: sanitizeBackendDetail(
+            body,
+            `Discovery failed to start (API error ${res.status}).`,
+            cred.platform === "AWS" ? "aws" : "azure",
+          ),
         },
       });
       return { error: "Failed to start discovery. Check API logs." };

@@ -1,12 +1,16 @@
-// Condense raw ARM/SDK/backend error text into one readable sentence for the UI.
+// Condense raw cloud SDK/backend error text into one readable sentence for the UI.
 // The full raw text remains in the database record / server logs; this helper is
 // the single web-side boundary that guarantees client surfaces never render an
 // unbounded, multi-line raw exception dump (Requirement 2.3, app-typescript area).
 import { AZURE_DISCOVERY_REQUIRED_ROLE } from "./azure-discovery-permissions";
+import type { ApplianceCloud } from "./ai-engine-rules";
 
 const MAX_LEN = 220;
+// cna/api_errors.py deliberately omits the SDK cause from this message.
+const AWS_SANITIZED_DOWNSTREAM_ERROR = "A downstream AWS service request failed. See the API logs for details.";
+const AWS_AUTHORIZATION_ERROR = /\b(?:AccessDenied(?:Exception)?|UnauthorizedOperation)\b|not authorized to perform|access denied/i;
 
-export function summarizeErrorText(reason: string): string {
+export function summarizeErrorText(reason: string, cloud: ApplianceCloud = "azure"): string {
   let text = reason;
   try {
     const parsed = JSON.parse(reason) as { error?: { message?: string }; message?: string; detail?: string };
@@ -15,10 +19,16 @@ export function summarizeErrorText(reason: string): string {
   } catch {
     /* not JSON — use as-is */
   }
-  if (/AuthorizationFailed|does not have authorization/i.test(text)) {
+  const firstLine = text.split("\n")[0].trim();
+  if (firstLine === AWS_SANITIZED_DOWNSTREAM_ERROR) {
+    return `${AWS_SANITIZED_DOWNSTREAM_ERROR} Check AWS service health and region settings before retrying.`;
+  }
+  if (cloud === "aws" && AWS_AUTHORIZATION_ERROR.test(text)) {
+    return "Access denied by AWS — check the discovery role’s trust policy and the caller’s permission to assume it. If role assumption succeeds, check the role’s read permissions for the denied operation.";
+  }
+  if (cloud === "azure" && /AuthorizationFailed|does not have authorization/i.test(text)) {
     return `Access denied by Azure — grant the service principal ${AZURE_DISCOVERY_REQUIRED_ROLE} on this subscription, then re-run discovery.`;
   }
-  const firstLine = text.split("\n")[0].trim();
   return firstLine.length > MAX_LEN ? `${firstLine.slice(0, MAX_LEN)}…` : firstLine;
 }
 
@@ -30,7 +40,8 @@ export function summarizeErrorText(reason: string): string {
 export function sanitizeBackendDetail(
   detail: string | null | undefined,
   fallback: string,
+  cloud?: ApplianceCloud,
 ): string {
   if (typeof detail !== "string" || !detail.trim()) return fallback;
-  return summarizeErrorText(detail);
+  return summarizeErrorText(detail, cloud);
 }

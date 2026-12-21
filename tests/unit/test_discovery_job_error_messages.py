@@ -516,7 +516,9 @@ def _expand(value: object) -> str:
 _VALID_ROLE_ARNS = [
     f"arn:{v['partition']}:iam::{v['account_id']}:role{_expand(v['path'])}{_expand(v['name'])}"
     for v in json.loads(
-        (_REPO_ROOT / "tests" / "fixtures" / "aws_credential_vectors.json").read_text(encoding="utf-8")
+        (_REPO_ROOT / "tests" / "fixtures" / "aws_credential_vectors.json").read_text(
+            encoding="utf-8"
+        )
     )["role_arns"]
     if v["ok"]
 ]
@@ -531,6 +533,8 @@ def test_every_valid_role_arn_fills_a_refusal_template(role_arn: str) -> None:
     parse_aws_role_arn(role_arn)
     for category, refusal in _AWS_REFUSALS.items():
         for template in refusal["messages"]:
-            message = f"AWS discovery refused ({category}): {template.replace(_ROLE_FIELD, role_arn)}"
+            message = (
+                f"AWS discovery refused ({category}): {template.replace(_ROLE_FIELD, role_arn)}"
+            )
             assert _allowed(message), message
             assert _allowed(f"{message} Fix: {refusal['remediation']}")

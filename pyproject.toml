@@ -48,13 +48,13 @@ dependencies = [
     # tests/unit/test_sdk_surface_contract.py asserts at runtime that the
     # installed azure-ai-projects really exposes the surface the call site
     # drives, so this bound cannot drift away from the code again.
-    "azure-ai-projects>=2.3.0,<3",        # Foundry Agent Service: recommendation enrichment
+    "azure-ai-projects>=2.12.1,<3",        # Foundry Agent Service: recommendation enrichment
     "azure-mgmt-network>=33.2.0",
     "azure-mgmt-resource>=26.0.0",
     "azure-mgmt-subscription>=3.1.1",
     "azure-storage-blob>=12.31.1",       # Phase F: Azure Blob Storage deployer
-    "openai>=3.66.0",
-    "anthropic>=2.20.0",                  # bring-your-own Claude engine (CNA_AI_MODE=byo-api)
+    "openai>=3.73.0",
+    "anthropic>=2.22.0",                  # bring-your-own Claude engine (CNA_AI_MODE=byo-api)
     # Reads the AES-256-GCM credential blobs the web tier writes (BYO AI keys).
     # Was only ever a transitive dependency of azure-identity; declared so a
     # future azure-identity bump cannot silently drop it.
@@ -76,7 +76,7 @@ dependencies = [
     "pandas>=3.1.2",
     "pydantic>=2.14.4",
     "python-dotenv>=1.2.4",
-    "pyyaml>=6.0.4",
+    "pyyaml>=6.0.5",
     "tenacity>=9.2.1",
     "httpx>=0.29.0",
 ]
@@ -133,12 +133,12 @@ cna = "cna.cli.main:cli"
 enrichment = [
     "azure-mgmt-managementgroups>=2.0.0,<3",  # management-group hierarchy
     "azure-mgmt-monitor>=7.0.0,<8",           # metric + activity-log alert counts
-    "azure-mgmt-costmanagement>=5.0.0,<6",    # FinOps cost queries
+    "azure-mgmt-costmanagement>=5.1.0,<6",    # FinOps cost queries
     "azure-monitor-query>=2.0.0,<3",          # network traffic analytics
     "azure-mgmt-compute>=39.1.0,<40",         # NVA discovery
     "azure-mgmt-security>=7.0.0,<8",          # Defender for Cloud posture
     "azure-mgmt-privatedns>=2.0.0,<3",        # private DNS zone discovery
-    "azure-mgmt-loganalytics>=14.0.0,<15",    # Log Analytics workspace lookup
+    "azure-mgmt-loganalytics>=14.1.0,<15",    # Log Analytics workspace lookup
     "cairosvg>=2.9.0,<3",                     # SVG -> PNG for diagram export
     "mcp>=2.3.0,<3",                          # Azure/AWS MCP recommendation clients
 ]
@@ -151,7 +151,7 @@ enrichment = [
 # exercises at discovery time and must be present in the image; the rest of the
 # enrichment extra remains optional.
 api = [
-    "fastapi>=0.167.0",
+    "fastapi>=0.168.3",
     "uvicorn[standard]>=0.56.0",
     "psycopg2-binary>=2.9",
     # Must agree with the `enrichment` bound above — same package, same reason.
@@ -161,14 +161,14 @@ api = [
     # Tracks the current major since board CORE #229 moved the one operation
     # group that 7.0.0 removed, diagnostic_settings, onto generic ARM.
     "azure-mgmt-monitor>=7.0.0,<8",
-    "azure-mgmt-loganalytics>=14.0.0,<15",
+    "azure-mgmt-loganalytics>=14.1.0,<15",
     "azure-mgmt-compute>=39.1.0,<40",
 ]
 
 dev = [
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",               # coverage plugin (was missing from dev deps)
-    "hypothesis>=6.173.0",             # property-based tests (production-readiness review invariants)
+    "hypothesis>=6.177.1",             # property-based tests (production-readiness review invariants)
     # Exact pin, derived from `.pre-commit-config.yaml`'s ruff `rev:`, which is
     # where the version is declared (board CORE #254). Not a floor: `ruff
     # format` is a gate, so a floor let a contributor's `ruff check .` /
@@ -182,7 +182,7 @@ dev = [
     # unrelated ty release redden every pull request. Bump deliberately, with
     # `ty check` re-run against the locked environment. Same reasoning as the
     # repository's SHA-pinned GitHub Actions.
-    "ty==1.4.0",                       # type checker
+    "ty==1.5.0",                       # type checker
     "pre-commit>=4.7.0",               # pre-commit itself as a dev dep
     "detect-secrets>=1.5",           # used by pre-commit hook
 ]

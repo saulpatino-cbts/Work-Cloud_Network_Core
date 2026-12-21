@@ -93,6 +93,13 @@ export const AUDIT_ACTIONS = [
   /** A BYO AI provider API key was removed. */
   "ai.byo-key.clear",
   /**
+   * An admin recorded that the customer accepts sending assessment data to
+   * the BYO AI provider (CORE #179). BYO completions are refused without it.
+   */
+  "ai.byo-egress-ack.set",
+  /** The BYO data-egress acknowledgement was withdrawn; BYO AI is blocked again. */
+  "ai.byo-egress-ack.clear",
+  /**
    * A client delivery portal link was issued (board CORE #260). The link is a
    * bearer credential that may live 30 days, so who created it and when is
    * part of the trail.

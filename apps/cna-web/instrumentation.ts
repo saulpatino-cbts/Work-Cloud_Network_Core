@@ -23,6 +23,16 @@ export async function register() {
   if (process.env.NEXT_RUNTIME === "nodejs") {
     const { logCredentialKeyringCheck } = await import("./lib/credential-keyring-check");
     logCredentialKeyringCheck();
+    // CORE #179 (PR #305 review): a provider-set change withdraws the BYO
+    // data-egress acknowledgement even if nothing reads it before a revert.
+    // Bounded by BYO_ACK_STARTUP_TIMEOUT_MS and never throws; audited when it
+    // withdraws. Logs the error class only.
+    try {
+      const { withdrawByoAckOnStartup } = await import("./lib/ai-byo-credentials");
+      await withdrawByoAckOnStartup();
+    } catch (error) {
+      console.warn("[byo-ack] startup provider check skipped:", (error as Error)?.constructor?.name ?? "Error");
+    }
   }
 }
 

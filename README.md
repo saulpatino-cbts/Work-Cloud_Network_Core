@@ -195,9 +195,14 @@ Keep the identities separate:
 **Prepared contract, not yet deployed:** the matching Core release for `byo-api` requires
 `CNA_BYO_AI_PROVIDERS`: an explicit nonempty JSON
 array containing only the client-approved `anthropic` and/or `openai` identifiers, with no
-duplicates. Both the web and API service must receive the same list. Missing, malformed,
+duplicates. Both the web and API service must receive the same list, and the same
+`CNA_AI_MODE`: each service withdraws a data-egress acknowledgement recorded for a provider set
+other than its own at startup and on every read, so a mismatch between them withdraws the
+acknowledgement again every time either service restarts or reads it. Missing, malformed,
 placeholder, or incompatible provider/default settings fail closed rather than authorizing all
-providers. Set `CNA_AI_ENGINE_DEFAULT` to one of the selected providers. These are non-secret
+providers. Set `CNA_AI_ENGINE_DEFAULT` to one of the selected providers. Changing the list
+withdraws the recorded data-egress acknowledgement for good: reverting the list does not restore
+it, and an admin must acknowledge again. These are non-secret
 configuration values; provider API keys remain UI-only. Both appliances must adopt this contract
 with the matching Core release before enabling BYO-AI.
 

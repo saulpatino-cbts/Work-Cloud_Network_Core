@@ -1,8 +1,9 @@
 import type { FindingSeverity } from "@prisma/client";
 
-import { generateAiCompletion } from "@/lib/ai-engine";
+import { AiMalformedCompletionError, generateAiCompletion } from "@/lib/ai-engine";
 import { promptSafeFindingDescription } from "@/lib/discovery-block";
 import { blockReasonCategory } from "@/lib/summarize-error";
+import { createUntrustedFraming } from "@/lib/prompt-delimiters";
 
 // Sent instead of a block_reason stored by a run before CORE #312: those hold
 // raw provider text (account/subscription ids, ARNs, request ids) that must not
@@ -21,7 +22,8 @@ export interface RawFinding {
   severity: FindingSeverity;
   category: string;
   description: string;
-  recommendation: string;
+  /** Optional: Finding.recommendation is nullable, so a missing one is stored as null. */
+  recommendation: string | null;
   msLearnLinks?: string[];
   frameworkMapping?: string;
 }
@@ -285,6 +287,7 @@ export async function analyzeEngagement(
 ): Promise<RawFinding[]> {
   const { topologyJson, documents = [], existingFindings = [], focus, extraInstruction } = options;
   const focusInstruction = FOCUS_PROMPTS[focus];
+  const untrusted = createUntrustedFraming();
 
   const systemPrompt = `You are a senior Azure cloud network security architect performing a Cloud Network Assessment (CNA) for a CBTS customer engagement.
 You have access to three data sources: live-discovered topology, uploaded documents, and existing findings from automated rules.
@@ -300,18 +303,23 @@ CRITICAL REQUIREMENTS:
 
 ${MS_LEARN_INSTRUCTION}
 
+${untrusted.instruction}
+
 ${FINDING_SCHEMA}`;
 
   const parts: string[] = [];
 
   if (topologyJson) {
-    parts.push(summarizeTopology(topologyJson));
+    parts.push(untrusted.wrap("discovered-topology", summarizeTopology(topologyJson)));
   }
 
   if (existingFindings.length > 0) {
     parts.push(
       "\n=== EXISTING FINDINGS (do NOT duplicate these) ===\n" +
-      existingFindings.map((f) => `- [${f.severity}] ${f.title}: ${f.category}`).join("\n"),
+      untrusted.wrap(
+        "existing-findings",
+        existingFindings.map((f) => `- [${f.severity}] ${f.title}: ${f.category}`).join("\n"),
+      ),
     );
   }
 
@@ -319,7 +327,12 @@ ${FINDING_SCHEMA}`;
     parts.push(
       "\n=== UPLOADED DOCUMENTS ===\n" +
       documents
-        .map((d, i) => `--- Document ${i + 1}: ${d.fileName} ---\n${d.text.slice(0, 8000)}`)
+        .map((d, i) =>
+          untrusted.wrap(
+            `uploaded-document-${i + 1}`,
+            `--- Document ${i + 1}: ${d.fileName} ---\n${d.text.slice(0, 8000)}`,
+          ),
+        )
         .join("\n\n"),
     );
   }
@@ -339,8 +352,87 @@ ${FINDING_SCHEMA}`;
     maxCompletionTokens: 8000,
   });
 
-  const parsed = JSON.parse(raw || "{}") as { findings?: RawFinding[] };
-  return parsed.findings ?? [];
+  return parseFindingsResponse(raw);
+}
+
+const FINDING_SEVERITIES: ReadonlySet<string> = new Set<FindingSeverity>([
+  "CRITICAL",
+  "HIGH",
+  "MEDIUM",
+  "LOW",
+  "INFORMATIONAL",
+]);
+
+function nonBlankString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+/**
+ * One finding item, or null when it is unusable: title, category and
+ * description must be non-blank strings and severity one of FindingSeverity
+ * (case-insensitive). The recommendation is optional, like the nullable
+ * Finding.recommendation column: a missing, blank or non-string one is stored
+ * as null. Other optional fields of the wrong type are left out rather than
+ * failing the item.
+ */
+function parseFindingItem(item: unknown): RawFinding | null {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+  const f = item as Record<string, unknown>;
+  const severity = typeof f.severity === "string" ? f.severity.trim().toUpperCase() : "";
+  if (!FINDING_SEVERITIES.has(severity)) return null;
+  if (!nonBlankString(f.title) || !nonBlankString(f.category)) return null;
+  if (!nonBlankString(f.description)) return null;
+  const finding: RawFinding = {
+    title: f.title,
+    severity: severity as FindingSeverity,
+    category: f.category,
+    description: f.description,
+    recommendation: nonBlankString(f.recommendation) ? f.recommendation : null,
+  };
+  if (Array.isArray(f.msLearnLinks) && f.msLearnLinks.every((link) => typeof link === "string")) {
+    finding.msLearnLinks = f.msLearnLinks as string[];
+  }
+  if (typeof f.frameworkMapping === "string") finding.frameworkMapping = f.frameworkMapping;
+  return finding;
+}
+
+/**
+ * One Markdown code fence wrapping the whole response (```json ... ``` or a
+ * bare ``` ... ```). Some models fence JSON even in json_object mode.
+ */
+const SURROUNDING_CODE_FENCE = /^```[\w-]*[ \t]*\r?\n([\s\S]*?)\r?\n?```$/;
+
+/** The response with a single surrounding Markdown code fence removed, if any. */
+function stripSurroundingCodeFence(raw: string): string {
+  const trimmed = raw.trim();
+  const match = SURROUNDING_CODE_FENCE.exec(trimmed);
+  return match ? match[1] : trimmed;
+}
+
+/**
+ * The findings in a json_object completion (PR #305 review). A single
+ * surrounding Markdown code fence is removed first. Throws
+ * AiMalformedCompletionError, handled like a refusal, when the response is
+ * not JSON, not an object, or has no `findings` array, so a malformed answer
+ * is a failed focus rather than "no findings". `{"findings": []}` is a valid
+ * empty answer. Any unusable item rejects the whole response: dropping it
+ * would let a partly malformed answer count as a successful focus, and a
+ * replace-style run would then delete the findings it should have kept. A
+ * missing or blank recommendation does not make an item unusable.
+ */
+export function parseFindingsResponse(raw: string): RawFinding[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stripSurroundingCodeFence(raw));
+  } catch {
+    throw new AiMalformedCompletionError();
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new AiMalformedCompletionError();
+  const items = (parsed as { findings?: unknown }).findings;
+  if (!Array.isArray(items)) throw new AiMalformedCompletionError();
+  const findings = items.map(parseFindingItem).filter((f): f is RawFinding => f !== null);
+  if (findings.length !== items.length) throw new AiMalformedCompletionError();
+  return findings;
 }
 
 // ── Deliverable generation ────────────────────────────────────────────────────
@@ -407,13 +499,19 @@ const CATEGORY_QUERIES: Record<string, string> = {
 /**
  * Fetch live Microsoft Learn documentation for the given finding categories.
  * Silent on error — enrichment is best-effort and never blocks generation.
+ *
+ * Only the fixed CATEGORY_QUERIES strings ever leave the appliance (CORE #179):
+ * a category without a mapped query may be customer-derived text, so it is
+ * dropped rather than interpolated into the search URL.
  */
 export async function fetchMsLearnContext(categories: string[]): Promise<string> {
-  const unique = [...new Set(categories)].slice(0, 6);
+  const unique = [...new Set(categories)]
+    .filter((cat) => Object.hasOwn(CATEGORY_QUERIES, cat))
+    .slice(0, 6);
   const lines: string[] = [];
 
   for (const cat of unique) {
-    const query = CATEGORY_QUERIES[cat] ?? `azure ${cat.toLowerCase()} security`;
+    const query = CATEGORY_QUERIES[cat];
     try {
       const res = await fetch(
         `https://learn.microsoft.com/api/search?search=${encodeURIComponent(query)}&locale=en-us&%24top=3`,
@@ -522,10 +620,16 @@ export async function generateDeliverableContent(
   const outputInstruction = `OUTPUT: Return only the Markdown document content. No JSON wrapper. Start directly with the report heading.
 Include a professional header: Client, Engagement, Date, Report Type, Prepared By: CBTS Cloud Security Practice.`;
 
+  // CORE #179 (F-11): every engagement field, finding, topology name, and
+  // document excerpt below is customer-influenceable.
+  const untrusted = createUntrustedFraming();
+
   const systemPrompt = `You are a senior CBTS cloud network security consultant generating a professional client deliverable.
 ${typePrompt}
 
-${outputInstruction}`;
+${outputInstruction}
+
+${untrusted.instruction}`;
 
   // ── Build context parts ───────────────────────────────────────────────────
 
@@ -600,11 +704,12 @@ ${outputInstruction}`;
   // 7. Live MS Learn enrichment — fetch best-effort, silent on failure
   const categories = [...new Set(ctx.findings.map((f) => f.category))];
   const msLearnContext = await fetchMsLearnContext(categories);
+  const dataBlocks = [untrusted.wrap("engagement-data", parts.join("\n"))];
   if (msLearnContext) {
-    parts.push(msLearnContext);
+    dataBlocks.push(untrusted.wrap("ms-learn-reference", msLearnContext));
   }
 
-  const userPrompt = `Generate the ${ctx.type.replace(/_/g, " ")} for this assessment.\n\nIMPORTANT: This report covers ${ctx.credentialsInfo?.length ?? 1} subscription(s). The data below is current as of ${date}. Include ALL ${ctx.findings.length} findings without omission.\n\n${parts.join("\n")}`;
+  const userPrompt = `Generate the ${ctx.type.replace(/_/g, " ")} for this assessment.\n\nIMPORTANT: This report covers ${ctx.credentialsInfo?.length ?? 1} subscription(s). The data below is current as of ${date}. Include ALL ${ctx.findings.length} findings without omission.\n\n${dataBlocks.join("\n\n")}`;
 
   const content = await generateAiCompletion({
     messages: [

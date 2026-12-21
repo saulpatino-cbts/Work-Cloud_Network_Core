@@ -59,6 +59,9 @@ vi.mock("@/lib/storage", () => ({
   PORTAL_UNAVAILABLE_MESSAGE: "portal unavailable", STORAGE_UNAVAILABLE_MESSAGE: "storage unavailable",
 }));
 vi.mock("@/lib/blob", () => ({ uploadDeliverable: mocks.upload, deleteBlob: mocks.deleteBlob }));
+// CORE #179: the throttle and AI engine preflight run before the claim; both pass here.
+vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: vi.fn().mockResolvedValue(true) }));
+vi.mock("@/lib/ai-engine", () => ({ assertAiEngineReady: vi.fn().mockResolvedValue("anthropic") }));
 vi.mock("@/lib/report-orchestrator", () => ({ generateComprehensiveReport: mocks.generate }));
 vi.mock("@/lib/summarize-error", () => ({ sanitizeBackendDetail: (_: unknown, f: string) => f }));
 vi.mock("@/lib/api-client", () => ({ apiHeaders: () => ({}) }));

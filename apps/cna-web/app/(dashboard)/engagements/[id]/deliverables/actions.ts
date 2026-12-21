@@ -42,6 +42,12 @@ const COMPLETION_FAILED_MESSAGE =
 
 // Engagement update applied when a generated assessment completes.
 const ENGAGEMENT_REVIEW_UPDATE = { status: "REVIEW" } as const;
+import { safeErrorFields } from "@/lib/safe-error-log";
+import {
+  AI_GENERATION_FAILED_MESSAGE,
+  aiEngineRefusalMessage,
+  aiGenerationNotReadyMessage,
+} from "@/lib/ai-engine-preflight";
 
 // ─── Multi-subscription topology merge ────────────────────────────────────────
 // Each CloudCredential is one subscription sync group. We take the latest
@@ -166,7 +172,7 @@ async function runComprehensiveInBackground(
         return;
       }
     } catch (err) {
-      console.error("[runComprehensiveInBackground][error]", err);
+      console.error("[runComprehensiveInBackground][error]", safeErrorFields(err));
       await finishDeliverable(deliverableId, "FAILED", {
         progressLog: JSON.stringify([...steps, { stepId: FATAL_STEP_ID, label: "Generation failed — the error has been logged. Retry, or contact your administrator if it persists.", status: "failed" }]),
       }).catch(() => false);
@@ -193,9 +199,9 @@ async function runSingleShotInBackground(
       );
       if (!finished) await discardOrphanBlob(deliverableId, blobPath, engagementId);
     } catch (err) {
-      console.error("[runSingleShotInBackground][error]", err);
+      console.error("[runSingleShotInBackground][error]", safeErrorFields(err));
       await finishDeliverable(deliverableId, "FAILED").catch((statusError) => {
-        console.error("[runSingleShotInBackground][status-update-error]", statusError);
+        console.error("[runSingleShotInBackground][status-update-error]", safeErrorFields(statusError));
         return false;
       });
       if (blobPath) await discardBlobUnlessReferenced(deliverableId, blobPath, engagementId);
@@ -357,6 +363,14 @@ export async function generateDeliverable(
 
   if (!type) return { error: "Missing required fields." };
 
+  // CORE #179 (R-1): AI-generated types create a deliverable row; refuse before
+  // any row exists when the engine cannot run. Encyclopedia editions are built
+  // by cna-api without an AI call and stay available.
+  if (!(type in ENCYCLOPEDIA_EDITIONS)) {
+    const notReady = await aiGenerationNotReadyMessage("generateDeliverable");
+    if (notReady) return { error: notReady };
+  }
+
   const [engagement, findings, documents, existingDeliverables, credentials] = await Promise.all([
     prisma.engagement.findUnique({ where: { id: engagementId } }),
     prisma.finding.findMany({
@@ -408,8 +422,7 @@ export async function generateDeliverable(
           signal: AbortSignal.timeout(90_000),
         });
         if (!res.ok) {
-          const body = await res.text();
-          console.error("[generateDeliverable][encyclopedia]", res.status, body.slice(0, 500));
+          console.error("[generateDeliverable][encyclopedia]", { status: res.status });
           return { error: `Encyclopedia generation failed (API error ${res.status}).` };
         }
         const json = (await res.json().catch(() => null)) as { content?: unknown } | null;
@@ -418,7 +431,7 @@ export async function generateDeliverable(
         }
         return { content: json.content, fileName: `${type.toLowerCase()}-${Date.now()}.html` };
       } catch (err) {
-        console.error("[generateDeliverable][encyclopedia][error]", err);
+        console.error("[generateDeliverable][encyclopedia][error]", safeErrorFields(err));
         return { error: "Could not reach the report service. Please try again, or contact your administrator if it persists." };
       }
     });
@@ -478,11 +491,15 @@ export async function generateDeliverable(
       return { content, fileName: `${type.toLowerCase()}-${Date.now()}.md` };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      console.error("[generateDeliverable][error]", err);
+      console.error("[generateDeliverable][error]", safeErrorFields(err));
+      // Same admin-only rule as the preflight for a refusal raised mid-completion.
+      // Returning an error releases this call's claimed row (generateInlineClaimed).
+      const refusal = await aiEngineRefusalMessage(err);
+      if (refusal) return { error: refusal };
       if (msg.includes("401") || msg.includes("PermissionDenied") || msg.includes("lacks the required")) {
         return { error: "AI generation failed: the web app is missing the required 'Cognitive Services User' access on the active AI resource." };
       }
-      return { error: "AI generation failed. Please check the server logs for details." };
+      return { error: AI_GENERATION_FAILED_MESSAGE };
     }
   });
 
@@ -514,6 +531,11 @@ export async function generateAllAssessments(
   const customerLogoUrl = (formData.get("customerLogoUrl") as string | null) ?? null;
   const validationError = validateLogoUrl(customerLogoUrl);
   if (validationError) return validationError;
+
+  // CORE #179 (R-1): every type here is AI-generated; refuse before any row
+  // exists when the engine cannot run.
+  const notReady = await aiGenerationNotReadyMessage("generateAllAssessments");
+  if (notReady) return { error: notReady };
 
   const [engagement, findings, documents, existingDeliverables, credentials] = await Promise.all([
     prisma.engagement.findUnique({ where: { id: engagementId } }),

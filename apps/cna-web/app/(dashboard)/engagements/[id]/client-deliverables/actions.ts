@@ -19,6 +19,9 @@ import {
 } from "@/lib/job-lease";
 import { FATAL_STEP_ID } from "@/lib/deliverable-failure";
 import { recordAuditEvent } from "@/lib/audit";
+import { checkRateLimit } from "@/lib/rate-limit";
+import { safeErrorFields } from "@/lib/safe-error-log";
+import { aiGenerationNotReadyMessage } from "@/lib/ai-engine-preflight";
 import {
   boundPortalTtlHours,
   portalLinkBase,
@@ -116,7 +119,7 @@ async function runInteractiveAssessmentInBackground(
         if (blobPath) await deleteBlob(blobPath, engagementId).catch(() => {});
       }
     } catch (err) {
-      console.error("[runInteractiveAssessmentInBackground][error]", err);
+      console.error("[runInteractiveAssessmentInBackground][error]", safeErrorFields(err));
       const msg = err instanceof Error ? err.message : String(err);
       const label =
         msg.includes("401") || msg.includes("PermissionDenied") || msg.includes("lacks the required")
@@ -130,6 +133,9 @@ async function runInteractiveAssessmentInBackground(
   });
 }
 
+const INTERACTIVE_ASSESSMENT_RATE_LIMITED_MESSAGE =
+  "Too many assessment requests. Please wait a minute and try again.";
+
 // Create a single INTERACTIVE_ASSESSMENT deliverable record (replaces existing).
 // Returns as soon as the row exists; generation continues in the background.
 export async function createInteractiveAssessment(
@@ -142,6 +148,19 @@ export async function createInteractiveAssessment(
   // makes client-visible content in one step — it is a publish, not a draft.
   const gate = await authorizeEngagement(engagementId, "deliverable:publish");
   if (!gate.ok) return { error: denialMessage(gate) };
+
+  // CORE #179 (F-05): a sectioned report is a dozen paid AI calls carrying
+  // assessment data, and it replaces the published one — throttle before any
+  // read or delete. Same 5-per-60s default as deliverable generation.
+  if (!(await checkRateLimit(gate.userId, "createInteractiveAssessment"))) {
+    return { error: INTERACTIVE_ASSESSMENT_RATE_LIMITED_MESSAGE };
+  }
+
+  // CORE #179 (R-1): the published assessment is replaced below and failed
+  // sections become placeholders, so refuse before any read or delete when the
+  // engine cannot run (e.g. BYO without its data-egress acknowledgement).
+  const notReady = await aiGenerationNotReadyMessage("createInteractiveAssessment");
+  if (notReady) return { error: notReady };
 
   const [engagement, findings, documents, existingDeliverables, credentials] = await Promise.all([
     prisma.engagement.findUnique({ where: { id: engagementId } }),

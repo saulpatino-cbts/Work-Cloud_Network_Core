@@ -1,0 +1,281 @@
+import type { PrismaClient } from "@prisma/client";
+
+/**
+ * Credential re-encryption job (CORE #165, DATA-006).
+ *
+ * Rewrites every stored encrypted value the current CREDENTIAL_ENCRYPTION_KEY
+ * does not already hold, so a retired key can be removed from
+ * CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS. Which values count is decided by
+ * lib/crypto.ts needsReencryption(): in Phase 1 of the two-phase rollout
+ * (CIPHERTEXT_WRITE_FORMAT = "legacy") it moves values from a previous key to
+ * the current key and leaves current-key values untouched, so it never writes
+ * a format a rollback image cannot read. Runner: scripts/reencrypt-credentials.mjs,
+ * shipped in the web image (see the Dockerfile runner stage and .env.example).
+ *
+ * - Dry run by default: counts what would change and proves every nonempty
+ *   value decrypts with the configured keyring, current-key values included
+ *   (a corrupted value is counted as failed, never as current). `apply: true`
+ *   writes.
+ * - Idempotent: a value already under the current key is left alone.
+ * - Keyset pagination (`> last key seen`, ascending): a row deleted between
+ *   batches cannot end the scan early, as a cursor on that row would.
+ * - Optimistic: each write is `updateMany` guarded by the value AND the
+ *   `updatedAt` that were read, so any concurrent save to the row (including
+ *   one that changed only the other secret or a non-secret field) wins and is
+ *   counted as a conflict, never clobbered. `updatedAt` is kept, because the
+ *   secret itself did not change; the timestamp guard is what stops that from
+ *   restoring an older `updatedAt` over a newer save.
+ * - Reports counts only. Plaintext and ciphertext are never returned or
+ *   logged; failures are aggregated by error message, which the crypto module
+ *   guarantees contains neither (at most a non-secret key id).
+ *
+ * Runs under Node's type stripping as well as under tsc/vitest: erasable
+ * syntax only, and only type imports.
+ */
+
+/** The cipher operations the job needs; lib/crypto.ts provides them. */
+export type CredentialCipher = {
+  currentKeyId(): string;
+  decrypt(ciphertext: string): string;
+  encrypt(plaintext: string): string;
+  needsReencryption(ciphertext: string): boolean;
+};
+
+export type ReencryptDb = Pick<PrismaClient, "cloudCredential" | "appSetting">;
+
+type StoredValue = { ref: string; value: string | null; updatedAt: Date };
+
+type EncryptedField = {
+  label: string;
+  list(db: ReencryptDb, after: string | undefined, take: number): Promise<StoredValue[]>;
+  /** Write `next` only if the row still holds `row.value` AND `row.updatedAt`;
+   *  true if it did. */
+  write(db: ReencryptDb, row: StoredValue, next: string): Promise<boolean>;
+};
+
+/** Rows read per query; small enough to bound memory, large enough to be quick. */
+export const REENCRYPT_BATCH_SIZE = 100;
+
+/** AppSetting keys holding encrypted BYO AI keys: `ai.byo.<provider>.apiKey`
+ *  (lib/ai-byo-credentials.ts byoSettingKey). Matched by pattern, not by the
+ *  configured provider list, so a key left over from a provider that is no
+ *  longer allowed is still re-encrypted. */
+export const BYO_CREDENTIAL_SETTING_PREFIX = "ai.byo.";
+export const BYO_CREDENTIAL_SETTING_SUFFIX = ".apiKey";
+
+/** Keyset condition: strictly after the last key seen (none on the first page). */
+function keysetAfter(after: string | undefined): { gt: string } | undefined {
+  return after === undefined ? undefined : { gt: after };
+}
+
+/**
+ * EVERY column or row that holds a lib/crypto.ts ciphertext. Found from
+ * prisma/schema.prisma and every encrypt() caller:
+ *   app/(dashboard)/engagements/[id]/cloud-credentials/actions.ts → spSecretEnc, awsSecretEnc
+ *   lib/ai-byo-credentials.ts setByoApiKey()                       → AppSetting ai.byo.<p>.apiKey
+ * A new encrypted field must be added here, or rotation will strand it.
+ * lib/credential-reencrypt.test.ts pins this list against the schema.
+ */
+export const ENCRYPTED_FIELDS: readonly EncryptedField[] = [
+  {
+    label: "CloudCredential.spSecretEnc",
+    async list(db, after, take) {
+      const rows = await db.cloudCredential.findMany({
+        where: { spSecretEnc: { not: null }, id: keysetAfter(after) },
+        select: { id: true, spSecretEnc: true, updatedAt: true },
+        orderBy: { id: "asc" },
+        take,
+      });
+      return rows.map((r) => ({ ref: r.id, value: r.spSecretEnc, updatedAt: r.updatedAt }));
+    },
+    async write(db, row, next) {
+      const { count } = await db.cloudCredential.updateMany({
+        where: { id: row.ref, spSecretEnc: row.value, updatedAt: row.updatedAt },
+        data: { spSecretEnc: next, updatedAt: row.updatedAt },
+      });
+      return count === 1;
+    },
+  },
+  {
+    label: "CloudCredential.awsSecretEnc",
+    async list(db, after, take) {
+      const rows = await db.cloudCredential.findMany({
+        where: { awsSecretEnc: { not: null }, id: keysetAfter(after) },
+        select: { id: true, awsSecretEnc: true, updatedAt: true },
+        orderBy: { id: "asc" },
+        take,
+      });
+      return rows.map((r) => ({ ref: r.id, value: r.awsSecretEnc, updatedAt: r.updatedAt }));
+    },
+    async write(db, row, next) {
+      const { count } = await db.cloudCredential.updateMany({
+        where: { id: row.ref, awsSecretEnc: row.value, updatedAt: row.updatedAt },
+        data: { awsSecretEnc: next, updatedAt: row.updatedAt },
+      });
+      return count === 1;
+    },
+  },
+  {
+    label: `AppSetting ${BYO_CREDENTIAL_SETTING_PREFIX}<provider>${BYO_CREDENTIAL_SETTING_SUFFIX}`,
+    async list(db, after, take) {
+      const rows = await db.appSetting.findMany({
+        where: {
+          key: {
+            startsWith: BYO_CREDENTIAL_SETTING_PREFIX,
+            endsWith: BYO_CREDENTIAL_SETTING_SUFFIX,
+            ...keysetAfter(after),
+          },
+        },
+        select: { key: true, value: true, updatedAt: true },
+        orderBy: { key: "asc" },
+        take,
+      });
+      return rows.map((r) => ({ ref: r.key, value: r.value, updatedAt: r.updatedAt }));
+    },
+    async write(db, row, next) {
+      if (row.value === null) return false;
+      const { count } = await db.appSetting.updateMany({
+        where: { key: row.ref, value: row.value, updatedAt: row.updatedAt },
+        data: { value: next, updatedAt: row.updatedAt },
+      });
+      return count === 1;
+    },
+  },
+];
+
+export type FieldReport = {
+  label: string;
+  scanned: number;
+  empty: number;
+  current: number;
+  stale: number; // decryptable, but not held by the current key (see needsReencryption)
+  rewritten: number;
+  conflicts: number;
+  failed: number;
+};
+
+export type ReencryptReport = {
+  mode: "dry-run" | "apply";
+  currentKeyId: string;
+  fields: FieldReport[];
+  /** Failure count by error message (no plaintext, no ciphertext). */
+  failures: Record<string, number>;
+};
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : "Unknown error";
+}
+
+export async function reencryptStoredCredentials(
+  db: ReencryptDb,
+  cipher: CredentialCipher,
+  options: { apply: boolean; batchSize?: number; fields?: readonly EncryptedField[] },
+): Promise<ReencryptReport> {
+  // Fails closed on a malformed keyring before any row is touched.
+  const currentKeyId = cipher.currentKeyId();
+  const batchSize = options.batchSize ?? REENCRYPT_BATCH_SIZE;
+  const failures: Record<string, number> = {};
+  const fail = (report: FieldReport, error: unknown) => {
+    report.failed += 1;
+    const message = messageOf(error);
+    failures[message] = (failures[message] ?? 0) + 1;
+  };
+
+  const fields: FieldReport[] = [];
+  for (const field of options.fields ?? ENCRYPTED_FIELDS) {
+    const report: FieldReport = {
+      label: field.label,
+      scanned: 0,
+      empty: 0,
+      current: 0,
+      stale: 0,
+      rewritten: 0,
+      conflicts: 0,
+      failed: 0,
+    };
+    let after: string | undefined;
+    for (;;) {
+      const rows = await field.list(db, after, batchSize);
+      for (const row of rows) {
+        report.scanned += 1;
+        const value = row.value?.trim();
+        if (!value) {
+          report.empty += 1;
+          continue;
+        }
+        let plaintext: string;
+        try {
+          // Decrypt first: needsReencryption() classifies a v2 value by its key
+          // id alone, so a corrupted current-key value would otherwise count as
+          // current and the completion check would read clean.
+          plaintext = cipher.decrypt(value);
+          if (!cipher.needsReencryption(value)) {
+            report.current += 1;
+            continue;
+          }
+        } catch (error) {
+          fail(report, error);
+          continue;
+        }
+        report.stale += 1;
+        if (!options.apply) continue;
+
+        let next: string;
+        try {
+          next = cipher.encrypt(plaintext);
+          if (cipher.decrypt(next) !== plaintext) throw new Error("Re-encrypted value did not round-trip");
+        } catch (error) {
+          fail(report, error);
+          continue;
+        }
+        // A database error aborts the run: it is idempotent, so re-run it.
+        if (await field.write(db, row, next)) report.rewritten += 1;
+        else report.conflicts += 1;
+      }
+      if (rows.length < batchSize) break;
+      after = rows[rows.length - 1].ref;
+    }
+    fields.push(report);
+  }
+  return { mode: options.apply ? "apply" : "dry-run", currentKeyId, fields, failures };
+}
+
+/** Non-zero when anything needs attention: a failure, or a conflict to re-run. */
+export function reportExitCode(report: ReencryptReport): number {
+  return report.fields.some((f) => f.failed > 0 || f.conflicts > 0) ? 1 : 0;
+}
+
+export function formatReport(report: ReencryptReport): string {
+  const lines = [
+    `[reencrypt-credentials] mode=${report.mode} current-key-id=${report.currentKeyId}`,
+    ...report.fields.map(
+      (f) =>
+        `[reencrypt-credentials] ${f.label}: scanned=${f.scanned} empty=${f.empty} ` +
+        `current=${f.current} stale=${f.stale} rewritten=${f.rewritten} ` +
+        `conflicts=${f.conflicts} failed=${f.failed}`,
+    ),
+    ...Object.entries(report.failures).map(
+      ([message, count]) => `[reencrypt-credentials] failure x${count}: ${message}`,
+    ),
+  ];
+  if (report.mode === "dry-run")
+    lines.push("[reencrypt-credentials] dry run: nothing written; re-run with --apply to rewrite stale values.");
+  return lines.join("\n");
+}
+
+export const USAGE = "Usage: reencrypt-credentials.mjs [--apply]  (dry run unless --apply)";
+
+/** Parses argv after the script path. Unknown arguments are refused. */
+export function parseArgs(
+  args: readonly string[],
+): { apply: boolean } | { help: true } | { error: string } {
+  let apply = false;
+  for (const arg of args) {
+    if (arg === "--apply") apply = true;
+    else if (arg === "--help" || arg === "-h") return { help: true };
+    // The argument is not echoed: a mistyped invocation must not copy a pasted
+    // secret into the container log.
+    else return { error: "Unknown argument; only --apply and --help are accepted" };
+  }
+  return { apply };
+}

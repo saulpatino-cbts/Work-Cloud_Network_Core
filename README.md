@@ -160,9 +160,9 @@ Use this sequence before a client deployment:
    authorized AI Engine administration UI; do not inject provider keys through environment
    variables, Terraform, or workflow inputs. **BYO-AI remains subject to the open security and
    product-owner decisions in board issue [CORE R-011](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/179).**
-   The current single-key encryption configuration cannot be rotated without coordinated
-   keyring/re-encryption work (board issue [CORE T-707](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/165));
-   preserve the configured key and an approved recovery procedure.
+   Rotating the encryption key uses a decrypt-only keyring (`CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS`)
+   and a re-encrypt job ([CORE T-707](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/165));
+   follow the runbook in `.env.example`, and preserve every key until re-encryption is confirmed.
 5. Run the appliance's documented bootstrap and deployment workflow for its non-production
    environment first. Review its health checks and deployment evidence, then use its production
    approval gate and change/rollback procedure. The appliance is the authority for exact commands,
@@ -218,9 +218,25 @@ and backup retention remain client-owned operations.
 Replacing a provider API key and rotating `CREDENTIAL_ENCRYPTION_KEY` are different operations.
 For a provider-key replacement, use the authorized admin UI and the client's approved provider
 revocation procedure; never paste credentials into deployment inputs. **Do not replace the
-encryption key in place:** existing ciphertext has no key ID and will become unreadable.
-T-707's coordinated keyring/re-encryption migration is still outstanding. Preserve the existing
-key in the client's recovery vault and restore a matching database/key pair when recovering.
+encryption key in place:** values written under the old key become unreadable. Rotate with the
+rolling sequence in the `.env.example` runbook, web and api together: first deploy the new key as
+decrypt-only in `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` and wait until every web and api replica runs it; then make it
+`CREDENTIAL_ENCRYPTION_KEY` with the old key added to previous (keep any earlier decrypt-only key still protecting rows); stop and drain every old-key replica and
+one-off container; run `node credential-tools/scripts/reencrypt-credentials.mjs` (dry run, counts
+only) and then with `--apply` as a one-off container on the web image; and remove the old key only
+once a later re-run exits 0 with `stale=0` and `failed=0` on every field. Rolling the image back
+during a rotation is unsupported: an older image reads only `CREDENTIAL_ENCRYPTION_KEY`, so finish
+or revert the rotation first. Before reverting, withdraw every unexpired portal link issued before
+the switch (restoring the old key would make them valid again); if the old key may be compromised,
+never revert — finish re-encryption under the new key. To revert, swap the keys (old key back as
+`CREDENTIAL_ENCRYPTION_KEY`, new key into `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS`, web and api
+together), deploy, wait until no replica still has the new key current, re-run `--apply` until the dry run exits 0 with `stale=0` and `failed=0`, and
+only then roll the image back; links issued under the new key are then invalid and must be
+reissued. Outside a rotation,
+rollback stays safe because this release still writes the legacy ciphertext form older images read;
+a later release (core #304) switches writes to the key-id-tagged `v2` form. Rotation also invalidates
+outstanding client-portal links, which must be reissued. Keep every key in the client's recovery vault while any backup may
+still hold values encrypted under it, and restore a matching database/keyring pair when recovering.
 Verify recovery in an isolated client-owned non-production environment without exposing secrets.
 
 For installation verification, confirm health/readiness, authentication and authorization,

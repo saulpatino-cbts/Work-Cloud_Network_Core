@@ -76,6 +76,9 @@ INVENTORY_ENTRY_RE = re.compile(r"^#?([A-Z][A-Z0-9_]*)=")
 NOT_IN_INVENTORY = {
     # Set by Node.js / Next.js itself (`next dev` vs `next start`); never injected.
     "NODE_ENV",
+    # Set by Next.js itself ("nodejs" | "edge") when it calls instrumentation.ts register();
+    # never injected.
+    "NEXT_RUNTIME",
     # Baked into every image by 200-build-images.yml (CLAUDE.md contract item 4); the inventory
     # says so in a comment rather than as an entry, because setting it by hand would lie about
     # which build is running.

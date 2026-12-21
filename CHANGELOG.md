@@ -11,6 +11,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Pages, reports and exports redact provider text stored before CORE #312
+  (CORE #319).** Rows a discovery run wrote before CORE #312 can still hold raw
+  AWS / Azure error text (account and subscription ids, ARNs, request ids,
+  resource paths) in a topology `block_reason` or a blocked-subscription
+  finding's description. Those rows are now redacted when rendered, not
+  migrated. A legacy blocked finding is shown as fixed text naming at most its
+  category ("see the discovery logs" otherwise). That applies on the findings
+  page, which sanitizes on the server so the raw text never reaches the client;
+  on the report, executive and technical presentation, traffic, finops and
+  resilience pages; and in the encyclopedia report, the technical report and
+  the Obsidian vault export. The inventory shows a legacy free-text
+  `block_reason` as fixed authorization advice where one applies and as
+  "Discovery was blocked; see the discovery logs." otherwise, instead of its
+  first line. Category-format reasons, blocked findings written since CORE
+  #316 and all other findings render unchanged. Backfilling the stored rows is a
+  separate follow-up.
 - **Raw provider error text no longer reaches stored or displayed discovery
   data (CORE #312).** AWS `Error.Message` and Azure `HttpResponseError` text can
   carry account and subscription ids, ARNs, policy fragments and request ids, and

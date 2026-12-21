@@ -22,10 +22,18 @@ from pathlib import Path
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from cna.core.findings_schema import FindingSeverity, FindingsReport
+from cna.modules.network.discovery.provider_errors import display_safe_finding_description
 
 logger = logging.getLogger("cna.report.technical")
 
 _TEMPLATES_DIR = Path(__file__).parent / "templates"
+#: Jinja filter: a finding's text with any provider text a run before CORE #312
+#: stored in a blocked-subscription finding redacted (CORE #319).
+FINDING_DISPLAY_FILTER = "finding_display"
+
+
+def _finding_display(text: object, title: object) -> str:
+    return display_safe_finding_description(title, text)
 
 
 class TechnicalReportRenderer:
@@ -36,6 +44,7 @@ class TechnicalReportRenderer:
             loader=FileSystemLoader(str(templates_dir)),
             autoescape=select_autoescape(["html", "j2"]),
         )
+        self._env.filters[FINDING_DISPLAY_FILTER] = _finding_display
 
     def render(self, report: FindingsReport, output_path: Path) -> Path:
         context = self._build_context(report)

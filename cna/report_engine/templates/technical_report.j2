@@ -73,8 +73,8 @@
 {% for f in group %}
 <div class="finding-block {{ severity }}">
   <h3><span class="badge badge-{{ severity }}">{{ severity }}</span> [{{ f.rule_id }}] {{ f.title }}</h3>
-  {% if f.description %}<p>{{ f.description }}</p>{% endif %}
-  <div class="fact">{{ f.observed_state.fact }}
+  {% if f.description %}<p>{{ f.description | finding_display(f.title) }}</p>{% endif %}
+  <div class="fact">{{ f.observed_state.fact | finding_display(f.title) }}
     {% if f.observed_state.evidence_ref %}<br><small>Evidence: {{ f.observed_state.evidence_ref }}</small>{% endif %}
   </div>
   <strong>Resource:</strong> {{ f.resource_id }} ({{ f.resource_type }})<br>

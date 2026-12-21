@@ -50,15 +50,44 @@ function boundedFirstLine(text: string, maxLen: number = MAX_LEN): string {
 }
 
 export function summarizeErrorText(reason: string, cloud: ApplianceCloud = "azure"): string {
-  let text = reason;
+  return fixedErrorSummary(reason, cloud) ?? boundedFirstLine(firstLineOf(reason));
+}
+
+// Shown for a blocked subscription's stored reason that is free provider text
+// (stored by a run before CORE #312) and maps to no fixed advice (CORE #319).
+export const BLOCK_REASON_SEE_LOGS = "Discovery was blocked; see the discovery logs.";
+
+// A topology block_reason for display. Unlike summarizeErrorText (backend error
+// details, whose first line is meant to be read), a free-text reason is never
+// echoed: it is raw provider text that can carry account ids, ARNs, request ids
+// and resource paths. It becomes fixed advice where one applies, else
+// BLOCK_REASON_SEE_LOGS. A categorised reason shows its fixed remediation.
+export function summarizeBlockReason(reason: string | null | undefined, cloud: ApplianceCloud = "azure"): string {
+  if (typeof reason !== "string" || !reason.trim()) return BLOCK_REASON_SEE_LOGS;
+  return fixedErrorSummary(reason, cloud) ?? BLOCK_REASON_SEE_LOGS;
+}
+
+function firstLineOf(reason: string): string {
+  return messageText(reason).split("\n")[0].trim();
+}
+
+// A JSON error body's message, else the text as-is.
+function messageText(reason: string): string {
   try {
     const parsed = JSON.parse(reason) as { error?: { message?: string }; message?: string; detail?: string };
     const m = parsed?.error?.message ?? parsed?.message ?? parsed?.detail;
-    if (typeof m === "string" && m.trim()) text = m;
+    if (typeof m === "string" && m.trim()) return m;
   } catch {
     /* not JSON — use as-is */
   }
-  const firstLine = text.split("\n")[0].trim();
+  return reason;
+}
+
+// The fixed text for a reason that maps to one (a categorised reason, the
+// sanitized AWS downstream error, or legacy authorization text), else null.
+function fixedErrorSummary(reason: string, cloud: ApplianceCloud): string | null {
+  const text = messageText(reason);
+  const firstLine = firstLineOf(reason);
   if (firstLine === AWS_SANITIZED_DOWNSTREAM_ERROR) {
     return `${AWS_SANITIZED_DOWNSTREAM_ERROR} Check AWS service health and region settings before retrying.`;
   }
@@ -76,7 +105,7 @@ export function summarizeErrorText(reason: string, cloud: ApplianceCloud = "azur
   if (cloud === "azure" && AZURE_AUTHORIZATION_ERROR.test(text)) {
     return AZURE_ACCESS_DENIED_ADVICE;
   }
-  return boundedFirstLine(firstLine);
+  return null;
 }
 
 // Sanitize a backend-supplied `detail` string before it reaches a client surface.

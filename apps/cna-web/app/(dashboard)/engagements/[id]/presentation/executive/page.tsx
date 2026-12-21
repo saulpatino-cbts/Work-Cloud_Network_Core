@@ -2,6 +2,7 @@ import type { CSSProperties } from "react";
 import { prisma } from "@/lib/prisma";
 import { requireEngagement } from "@/lib/engagement-authz";
 import { notFound } from "next/navigation";
+import { displaySafeFindingDescription } from "@/lib/discovery-block";
 import {
   computeRiskScore,
   getRiskLabel,
@@ -171,7 +172,7 @@ export default async function ExecutivePage({ params }: PageProps) {
                       {f.severity[0] + f.severity.slice(1).toLowerCase()}
                     </span>
                   </div>
-                  <p className="mt-1.5 text-xs leading-relaxed text-navy-400 dark:text-navy-300">{f.description}</p>
+                  <p className="mt-1.5 text-xs leading-relaxed text-navy-400 dark:text-navy-300">{displaySafeFindingDescription(f.title, f.description)}</p>
                   {f.recommendation && (
                     <p className="mt-2 text-xs text-navy-400">
                       <span className="font-semibold text-navy-500 dark:text-navy-200">Recommendation: </span>

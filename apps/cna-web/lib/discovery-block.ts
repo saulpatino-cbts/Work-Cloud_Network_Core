@@ -29,6 +29,26 @@ export function promptSafeFindingDescription(title: string | null | undefined, d
   return blockedFindingPromptDescription(category ?? BLOCKED_FINDING_UNKNOWN_REASON);
 }
 
+// The whole description apps/cna-api writes for a blocked subscription since
+// CORE #316 (BLOCKED_FINDING_DESCRIPTION there; _CURRENT_BLOCKED_DESCRIPTION_RE
+// in provider_errors.py): fixed text keyed by the category, shown as is. A run
+// before CORE #312 wrote raw provider text after "Reason:", which never matches.
+const CURRENT_BLOCKED_DESCRIPTION = new RegExp(
+  `^Discovery could not read subscription [\\w.-]+\\. Reason category: (?:${CATEGORY_ALTERNATION})\\. ` +
+    `[^\\r\\n]*Network topology is unknown for this subscription\\.$`,
+);
+
+// A finding description fit for a page or export (CORE #319). A blocked-
+// subscription finding stored by an earlier run can carry raw provider text, so
+// it is rebuilt from fixed text and at most its category; a current one and
+// every other finding are shown unchanged.
+export function displaySafeFindingDescription(title: string | null | undefined, description: string | null | undefined): string {
+  const text = description ?? "";
+  if (!(title ?? "").startsWith(DISCOVERY_BLOCKED_TITLE_PREFIX)) return text;
+  if (CURRENT_BLOCKED_DESCRIPTION.test(text)) return text;
+  return promptSafeFindingDescription(title, text);
+}
+
 // Most actionable first; mirrors CATEGORY_PRECEDENCE in provider_errors.py.
 const BANNER_PRECEDENCE: readonly DiscoveryReasonCategory[] = DISCOVERY_REASON_CATEGORIES;
 

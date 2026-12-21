@@ -61,6 +61,14 @@ BLOCKED_FINDING_PROMPT_DESCRIPTION = (
     "Network topology is unknown for this subscription."
 )
 BLOCKED_FINDING_UNKNOWN_REASON = "see the discovery logs"
+#: The whole description ``apps/cna-api`` writes for a blocked subscription
+#: since CORE #316 (``BLOCKED_FINDING_DESCRIPTION`` there): fixed text keyed by
+#: the category, so it is shown as is. A run before CORE #312 wrote a different
+#: template with raw provider text after ``Reason:``, which never matches this.
+_CURRENT_BLOCKED_DESCRIPTION_RE = re.compile(
+    rf"Discovery could not read subscription [\w.-]+\. Reason category: (?:{_CATEGORY_ALTERNATION})\. "
+    r"[^\r\n]*Network topology is unknown for this subscription\."
+)
 
 
 def primary_category(categories: list[str]) -> str:
@@ -107,3 +115,20 @@ def prompt_safe_finding_description(title: object, description: object) -> str:
     return BLOCKED_FINDING_PROMPT_DESCRIPTION.format(
         reason=category or BLOCKED_FINDING_UNKNOWN_REASON
     )
+
+
+def display_safe_finding_description(title: object, description: object) -> str:
+    """``description`` fit for a report, export or page (CORE #319).
+
+    A blocked-subscription finding written since CORE #316 is fixed text and is
+    shown unchanged. One stored by an earlier run can carry raw provider text
+    (account and subscription ids, ARNs, request ids, resource paths), so it is
+    rebuilt from fixed text and at most its category, as for a prompt. Every
+    other finding's text is returned unchanged.
+    """
+    text = "" if description is None else str(description)
+    if not str(title or "").startswith(BLOCKED_FINDING_TITLE_PREFIX):
+        return text
+    if _CURRENT_BLOCKED_DESCRIPTION_RE.fullmatch(text):
+        return text
+    return prompt_safe_finding_description(title, text)

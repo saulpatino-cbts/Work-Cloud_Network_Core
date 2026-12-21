@@ -822,12 +822,85 @@ def _abandon_claim(job_id: str, lease: job_lease.JobLease | None) -> None:
         logger.exception("[job:%s] releasing an unscheduled discovery job failed", job_id)
 
 
+def _release_cancelled_jobs(job_ids: list[str]) -> int:
+    """End jobs whose queued worker was cancelled, in ONE owner-guarded UPDATE (CORE #164).
+
+    FAILED with the "API is restarting" message, or CANCELLED if a cancel was
+    requested (chosen in the UPDATE, like :func:`_fail_job`). Only rows this
+    process still owns and that are still RUNNING are touched. Returns the
+    number of rows released. Local dev: no-op.
+    """
+    if not job_ids or not DATABASE_URL:
+        return 0
+    with _get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                'UPDATE "DiscoveryJob" '  # noqa: S608 — fragments are module constants; values are bound
+                f"SET status = {_FAILED_OR_CANCELLED_STATUS}, "
+                f'"errorMessage" = {_FAILED_OR_CANCELLED_MESSAGE}, '
+                '"progressLog" = %s, "completedAt" = NOW(), "updatedAt" = NOW() '
+                "WHERE id = ANY(%s) AND status = 'RUNNING' AND \"leaseOwner\" = %s",
+                (
+                    _RESTARTING_JOB_ERROR,
+                    _CANCELLED_JOB_MESSAGE,
+                    json.dumps([_RESTARTING_JOB_ERROR]),
+                    list(job_ids),
+                    job_lease.LEASE_OWNER,
+                ),
+            )
+            released = cur.rowcount
+        conn.commit()
+    return released
+
+
+def _release_cancelled_jobs_quietly(job_ids: list[str]) -> None:
+    try:
+        released = _release_cancelled_jobs(job_ids)
+        logger.warning("shutdown: released %d cancelled queued discovery job(s)", released)
+    except Exception:
+        logger.exception("releasing %d cancelled queued discovery job(s) failed", len(job_ids))
+
+
+def _release_cancelled_jobs_bounded(job_ids: list[str]) -> None:
+    """Run the batched release on its own daemon thread; wait at most the signal bound.
+
+    Called from :meth:`_DiscoveryPool.shutdown`, which runs on the lifespan's
+    event-loop thread: a stalled database must not hold shutdown for longer
+    than ``JOB_SIGNAL_RELEASE_TIMEOUT_SECONDS``. If the release does not finish
+    in time it carries on in the background, and the heartbeat-free rows are
+    still ended by the lifespan sweep or, failing that, by lease expiry.
+    """
+    releaser = threading.Thread(
+        target=_release_cancelled_jobs_quietly,
+        args=(job_ids,),
+        name="job-release-cancelled",
+        daemon=True,
+    )
+    releaser.start()
+    releaser.join(job_lease.JOB_SIGNAL_RELEASE_TIMEOUT_SECONDS)
+    if releaser.is_alive():
+        logger.warning(
+            "shutdown: releasing %d cancelled queued job(s) is still running after %ss",
+            len(job_ids),
+            job_lease.JOB_SIGNAL_RELEASE_TIMEOUT_SECONDS,
+        )
+
+
 def _on_worker_done(job_id: str, lease: job_lease.JobLease | None, future: Future[None]) -> None:
-    """Executor callback: free the job's slot; a job cancelled before it ran is released."""
+    """Executor callback: free the job's slot; note a job cancelled before it ran.
+
+    Never does database I/O: ``executor.shutdown(cancel_futures=True)`` runs
+    this synchronously, once per queued job, on the thread that shuts down (the
+    event loop). A cancelled job's heartbeat is stopped here (in memory) and its
+    id recorded; :meth:`_DiscoveryPool.shutdown` releases them all in one
+    bounded, owner-guarded UPDATE.
+    """
     try:
         if future.cancelled():
             logger.warning("[job:%s] queued discovery cancelled by shutdown — releasing", job_id)
-            _abandon_claim(job_id, lease)
+            if lease is not None:
+                lease.stop()
+            _discovery_pool.note_cancelled(job_id)
             return
         exc = future.exception()
         if exc is not None:  # the runners catch their own errors; this is a backstop
@@ -851,6 +924,8 @@ class _DiscoveryPool:
         self._lock = threading.Lock()
         self._executor: ThreadPoolExecutor | None = None
         self._pending = 0
+        # Jobs whose future was cancelled before running; released by ``shutdown``.
+        self._cancelled: list[str] = []
 
     def reserve_slot(self) -> bool:
         """Take an admission slot; ``False`` when the process is at capacity."""
@@ -868,6 +943,10 @@ class _DiscoveryPool:
     def pending(self) -> int:
         return self._pending
 
+    def note_cancelled(self, job_id: str) -> None:
+        with self._lock:
+            self._cancelled.append(job_id)
+
     def submit(self, fn: Callable[..., None], *args: Any) -> Future[None]:
         with self._lock:
             if job_lease.is_shutting_down():
@@ -880,15 +959,22 @@ class _DiscoveryPool:
             return self._executor.submit(fn, *args)
 
     def shutdown(self) -> None:
-        """Cancel queued jobs (their callbacks release them) and stop accepting work.
+        """Cancel queued jobs, release them in one bounded UPDATE, stop accepting work.
 
-        Does not wait: running workers were already interrupted and stop at
-        their next checkpoint.
+        Does not wait for workers: running ones were already interrupted and
+        stop at their next checkpoint. The cancelled futures' callbacks run
+        inline here and only record their job ids; the database release is one
+        owner-guarded UPDATE on a daemon thread, waited for at most
+        ``JOB_SIGNAL_RELEASE_TIMEOUT_SECONDS``.
         """
         with self._lock:
             executor, self._executor = self._executor, None
         if executor is not None:
             executor.shutdown(wait=False, cancel_futures=True)
+        with self._lock:
+            cancelled, self._cancelled = self._cancelled, []
+        if cancelled:
+            _release_cancelled_jobs_bounded(cancelled)
 
 
 _discovery_pool = _DiscoveryPool()

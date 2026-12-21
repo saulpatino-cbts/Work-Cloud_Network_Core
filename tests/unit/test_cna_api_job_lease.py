@@ -1317,10 +1317,9 @@ def test_discovery_executor_is_bounded(api_main):
 
 def test_shutdown_cancels_queued_jobs_and_releases_them(api_main, job_lease, monkeypatch):
     monkeypatch.setattr(api_main, "DISCOVERY_MAX_WORKERS", 1)
-    released: list[tuple[str, str]] = []
-    monkeypatch.setattr(
-        api_main, "_fail_job", lambda job_id, message, _p: released.append((job_id, message))
-    )
+    released: list[list[str]] = []
+    monkeypatch.setattr(api_main, "_release_cancelled_jobs", lambda ids: released.append(ids) or 1)
+    monkeypatch.setattr(api_main, "_fail_job", lambda *_a: pytest.fail("no per-job release"))
     busy = threading.Event()
     unblock = threading.Event()
     ran: list[str] = []
@@ -1341,7 +1340,7 @@ def test_shutdown_cancels_queued_jobs_and_releases_them(api_main, job_lease, mon
 
     api_main._discovery_pool.shutdown()
 
-    assert released == [("job-queued", api_main._RESTARTING_JOB_ERROR)]
+    assert released == [["job-queued"]]
     assert "job-queued" not in job_lease._active
     unblock.set()
     executor.shutdown(wait=True)
@@ -1526,3 +1525,89 @@ def test_aws_refusal_is_written_by_the_owner_guarded_failure(
     assert message.startswith("AWS discovery refused (assume_role_denied):")
     assert "Fix: Check the role's trust policy names this identity." in message
     assert params[-1] == job_lease.LEASE_OWNER
+
+
+# ── PR #301 re-review 3: no blocking DB work in executor callbacks ───────────
+
+
+class _BlockingConn(_Conn):
+    """A connection whose every statement stalls until released (a hung database)."""
+
+    def __init__(self, stall: float) -> None:
+        super().__init__()
+        self.release = threading.Event()
+        self.stall = stall
+
+    def cursor(self) -> _Cursor:
+        conn = self
+
+        class _Stalling(_Cursor):
+            def execute(self, sql: str, params: Any = None) -> None:
+                conn.release.wait(conn.stall)
+                super().execute(sql, params)
+
+        return _Stalling(self)
+
+
+def test_shutdown_with_a_stalled_db_is_bounded_and_releases_in_one_update(
+    api_main, job_lease, monkeypatch
+):
+    """Cancelled queued futures' callbacks run on the shutdown (event-loop) thread.
+
+    They must not each do database I/O: with a hung database, shutdown waits at
+    most ``JOB_SIGNAL_RELEASE_TIMEOUT_SECONDS`` once, and the queued jobs are
+    released by a single owner-guarded UPDATE.
+    """
+    bound = 0.2
+    monkeypatch.setattr(job_lease, "JOB_SIGNAL_RELEASE_TIMEOUT_SECONDS", bound)
+    monkeypatch.setattr(api_main, "DISCOVERY_MAX_WORKERS", 1)
+    conn = _BlockingConn(stall=3.0)
+    monkeypatch.setattr(api_main, "DATABASE_URL", _DSN, raising=False)
+    monkeypatch.setattr(api_main, "_get_db", lambda: conn)
+    busy = threading.Event()
+    unblock = threading.Event()
+
+    def blocking(_request, _lease=None):
+        busy.set()
+        unblock.wait(10)
+
+    api_main._submit_worker(blocking, _request(api_main, "job-busy"), None)
+    assert busy.wait(5)
+    queued = ["job-q1", "job-q2", "job-q3"]
+    for job_id in queued:
+        api_main._submit_worker(blocking, _request(api_main, job_id), None)
+    executor = api_main._discovery_pool._executor
+
+    started = time.monotonic()
+    api_main._discovery_pool.shutdown()
+    elapsed = time.monotonic() - started
+
+    try:
+        assert elapsed < bound + 1.0, f"shutdown blocked {elapsed:.2f}s on the database"
+        conn.release.set()
+        assert _wait_for(lambda: len(conn.executed) >= 1)
+        assert len(conn.executed) == 1, "one batched UPDATE, not one per queued job"
+        sql, params = conn.executed[0]
+        update = _norm(sql)
+        assert "WHERE id = ANY(%s) AND status = 'RUNNING' AND \"leaseOwner\" = %s" in update
+        assert 'CASE WHEN "cancelRequestedAt" IS NULL' in update
+        assert params[3] == queued and params[-1] == job_lease.LEASE_OWNER
+        assert _wait_for(lambda: conn.commits == 1)
+    finally:
+        conn.release.set()
+        unblock.set()
+        executor.shutdown(wait=True)
+
+
+def test_batched_release_sql_and_its_no_op_cases(api_main, fake_db, monkeypatch):
+    fake_db.script = [(None, 2)]
+    assert api_main._release_cancelled_jobs(["a", "b"]) == 2
+    sql, params = fake_db.executed[0]
+    assert "id = ANY(%s)" in _norm(sql)
+    assert params[0] == api_main._RESTARTING_JOB_ERROR and params[3] == ["a", "b"]
+    assert fake_db.commits == 1
+
+    assert api_main._release_cancelled_jobs([]) == 0
+    monkeypatch.setattr(api_main, "DATABASE_URL", "", raising=False)
+    assert api_main._release_cancelled_jobs(["c"]) == 0
+    assert len(fake_db.executed) == 1

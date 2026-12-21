@@ -10,9 +10,10 @@ with an offline manifest; this is the core's equivalent for the cosign pin.
 WHAT THIS CATCHES, AND WHAT IT CANNOT
 -------------------------------------
 `verify_local()` (run by `tests/unit/test_cosign_pin_manifest.py`, which
-`300-test-codebase` gates) checks that every core file in `PIN_SITES` carries
-`COSIGN_VERSION` equal to `COSIGN_RELEASE`, and that no other core workflow
-carries a pin. So a bump here is a red build until `COSIGN_RELEASE` moves too:
+`300-test-codebase` gates) reads every core workflow as YAML and checks that
+each file in `PIN_SITES` carries `COSIGN_VERSION` equal to `COSIGN_RELEASE`,
+at any depth, and that no other workflow carries a pin or a literal
+`cosign-release:`. So a bump here is a red build until `COSIGN_RELEASE` moves too:
 a one-line, reviewable diff that names the six appliance files the same bump
 must reach.
 
@@ -26,10 +27,12 @@ the checkouts:
         --sibling ../Work-Cloud_Network_AWS_Appliance \\
         --sibling ../Work-Cloud_Network_Azure_Appliance
 
-It reads each sibling's `origin/main` (`--sibling-ref` overrides), not its
-working tree, refuses a path that is not a git repository or whose remotes do
-not name the appliance its files belong to, and exits non-zero unless every pin
-in every listed file equals `COSIGN_RELEASE`.
+It reads each sibling's last-fetched `origin/main` (`--sibling-ref` overrides),
+not its working tree, and prints the commit it read: it does not fetch, so fetch
+first. It refuses a path that is not a git repository or whose `origin` is not
+exactly `saulpatino-cbts/<appliance>`, and exits non-zero unless every listed
+file pins `COSIGN_RELEASE`, no other workflow pins at all, and no
+`cosign-release:` input bypasses the pin with a literal.
 
 CHANGING THE PIN
 ----------------
@@ -42,10 +45,14 @@ CHANGING THE PIN
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
+
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = REPO_ROOT / ".github" / "workflows"
@@ -54,6 +61,7 @@ WORKFLOWS = REPO_ROOT / ".github" / "workflows"
 # appliance's `main`: every pin was v3.1.6.
 COSIGN_RELEASE = "v3.1.6"
 
+OWNER = "saulpatino-cbts"
 CORE = "Work-Cloud_Network_Core"
 AWS = "Work-Cloud_Network_AWS_Appliance"
 AZURE = "Work-Cloud_Network_Azure_Appliance"
@@ -72,72 +80,138 @@ PIN_SITES: tuple[tuple[str, str], ...] = (
     *((AZURE, path) for path in _APPLIANCE_PINS),
 )
 
-# Every `COSIGN_VERSION:` key, at any indentation: the AWS 320 pin that drifted
-# sat in a job's `env`, not the workflow's.
-_PIN = re.compile(r"^\s*COSIGN_VERSION:\s*[\"']?([^\s\"'#]+)", re.MULTILINE)
+# The only acceptable `cosign-release:` input: anything else installs a cosign
+# that no COSIGN_VERSION pin records.
+_INSTALLER_INPUT = "${{ env.COSIGN_VERSION }}"
+_WORKFLOW_SUFFIXES = (".yml", ".yaml")
 
 
-def pins_in(text: str) -> list[str]:
-    return _PIN.findall(text)
+def _walk(node: Any, key: str) -> list[Any]:
+    found: list[Any] = []
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k == key:
+                found.append(v)
+            found.extend(_walk(v, key))
+    elif isinstance(node, list):
+        for item in node:
+            found.extend(_walk(item, key))
+    return found
 
 
-def check_file(label: str, text: str) -> list[str]:
-    """Problems with one file's pins; empty when every pin equals COSIGN_RELEASE."""
-    found = pins_in(text)
-    if not found:
-        return [f"{label}: carries no COSIGN_VERSION pin, but PIN_SITES lists it"]
-    return [
-        f"{label}: COSIGN_VERSION is {value}, manifest records {COSIGN_RELEASE}"
-        for value in found
-        if value != COSIGN_RELEASE
+def scan(label: str, text: str) -> tuple[list[str], list[str]]:
+    """(COSIGN_VERSION values, problems) for one workflow, read as YAML.
+
+    Every `COSIGN_VERSION` key at any depth counts: the AWS 320 pin that drifted
+    sat in a job's `env`, not the workflow's. A literal `cosign-release:` input is
+    a problem wherever it appears, because it bypasses the pin altogether.
+    """
+    try:
+        document = yaml.safe_load(text)
+    except yaml.YAMLError as error:
+        return [], [f"{label}: not valid YAML ({error.__class__.__name__}); cannot read its pins"]
+    pins = [str(value) for value in _walk(document, "COSIGN_VERSION")]
+    problems = [
+        f"{label}: cosign-release is {value!r}, not {_INSTALLER_INPUT}"
+        for value in _walk(document, "cosign-release")
+        if value != _INSTALLER_INPUT
     ]
+    return pins, problems
+
+
+def check_file(label: str, text: str, *, listed: bool) -> list[str]:
+    """Problems with one file; a listed file must pin COSIGN_RELEASE, an unlisted one must not pin."""
+    pins, problems = scan(label, text)
+    if not listed:
+        if pins:
+            problems.append(f"{label}: carries a COSIGN_VERSION pin that PIN_SITES does not list")
+        return problems
+    if not pins:
+        problems.append(f"{label}: carries no COSIGN_VERSION pin, but PIN_SITES lists it")
+    problems.extend(
+        f"{label}: COSIGN_VERSION is {value}, manifest records {COSIGN_RELEASE}"
+        for value in pins
+        if value != COSIGN_RELEASE
+    )
+    return problems
+
+
+def _listed(repo: str) -> set[str]:
+    return {path for site_repo, path in PIN_SITES if site_repo == repo}
 
 
 def verify_local(workflows: Path = WORKFLOWS) -> list[str]:
-    """Problems with this repository's own pins against the manifest."""
-    problems: list[str] = []
-    listed = {Path(path).name for repo, path in PIN_SITES if repo == CORE}
-    pinned = {p.name for p in workflows.glob("*.yml") if pins_in(p.read_text(encoding="utf-8"))}
-    for name in sorted(pinned - listed):
-        problems.append(f"{name}: carries a COSIGN_VERSION pin that PIN_SITES does not list")
-    for name in sorted(listed):
-        path = workflows / name
-        if not path.is_file():
-            problems.append(f"{name}: listed in PIN_SITES but missing")
-            continue
-        problems.extend(check_file(name, path.read_text(encoding="utf-8")))
+    """Problems with this repository's own workflows against the manifest."""
+    listed = {Path(path).name for path in _listed(CORE)}
+    present = {p.name: p for p in workflows.iterdir() if p.suffix in _WORKFLOW_SUFFIXES}
+    problems = [
+        f"{name}: listed in PIN_SITES but missing" for name in sorted(listed - set(present))
+    ]
+    for name in sorted(present):
+        text = present[name].read_text(encoding="utf-8")
+        problems.extend(check_file(name, text, listed=name in listed))
     return problems
 
 
-def _git(sibling: Path, *args: str) -> str:
+def _git(checkout: Path, *args: str) -> str:
+    # An inherited GIT_DIR (inside a hook, say) would point `-C` at another repository.
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"}
+    }
     return subprocess.run(
-        ["git", "-C", str(sibling), *args], check=True, capture_output=True, text=True
+        ["git", "-C", str(checkout), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
     ).stdout
 
 
-def verify_sibling(sibling: Path, ref: str = "origin/main") -> list[str]:
-    """Problems with one appliance checkout's pins, read from `ref`, not the tree."""
+def sibling_repository(origin_url: str) -> str | None:
+    """The appliance an `origin` URL names, exact owner and name, https or ssh."""
+    for repo in (AWS, AZURE):
+        if re.fullmatch(
+            rf"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/){OWNER}/{repo}(?:\.git)?/?",
+            origin_url,
+        ):
+            return repo
+    return None
+
+
+def verify_sibling(sibling: Path, ref: str = "origin/main") -> tuple[list[str], str]:
+    """(problems, the revision read) for one appliance checkout.
+
+    Reads `ref` (by default the last-fetched `origin/main`), never the working
+    tree, and checks every workflow at that ref: the listed files must pin
+    COSIGN_RELEASE and no other file may pin at all. Identity comes from the
+    `origin` remote only, exact owner and name. It does not fetch: fetch first.
+    """
     if not sibling.is_dir():
-        return [f"{sibling}: no such directory"]
+        return [f"{sibling}: no such directory"], ""
     try:
-        remotes = _git(sibling, "remote", "-v")
+        origin = _git(sibling, "remote", "get-url", "origin").strip()
     except (subprocess.CalledProcessError, OSError):
-        return [f"{sibling}: not a git repository"]
-    repos = [repo for repo in (AWS, AZURE) if re.search(rf"/{re.escape(repo)}(\.git)?\s", remotes)]
-    if len(repos) != 1:
-        return [f"{sibling}: its remotes name neither appliance (or both); refusing to guess"]
-    repo = repos[0]
-    problems: list[str] = []
-    for site_repo, path in PIN_SITES:
-        if site_repo != repo:
-            continue
-        try:
-            text = _git(sibling, "show", f"{ref}:{path}")
-        except subprocess.CalledProcessError:
-            problems.append(f"{repo}:{path}: not found at {ref}")
-            continue
-        problems.extend(check_file(f"{repo}:{path}@{ref}", text))
-    return problems
+        return [f"{sibling}: not a git repository with an `origin` remote"], ""
+    repo = sibling_repository(origin)
+    if repo is None:
+        return [
+            f"{sibling}: origin {origin!r} is not {OWNER}/{AWS} or {OWNER}/{AZURE}; refusing"
+        ], ""
+    try:
+        revision = _git(sibling, "log", "-1", "--format=%H %cI", f"{ref}^{{commit}}", "--").strip()
+    except subprocess.CalledProcessError:
+        return [f"{sibling}: ref {ref!r} does not resolve to a commit"], ""
+    names = _git(sibling, "ls-tree", "--name-only", f"{ref}:.github/workflows").split()
+    present = {f".github/workflows/{name}" for name in names if name.endswith(_WORKFLOW_SUFFIXES)}
+    listed = _listed(repo)
+    problems = [f"{repo}:{path}: not found at {ref}" for path in sorted(listed - present)]
+    for path in sorted(present):
+        text = _git(sibling, "show", f"{ref}:{path}")
+        problems.extend(check_file(f"{repo}:{path}@{ref}", text, listed=path in listed))
+    return problems, f"{repo} {ref} = {revision}"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -148,13 +222,18 @@ def main(argv: list[str] | None = None) -> int:
 
     problems = verify_local()
     for sibling in args.sibling:
-        problems.extend(verify_sibling(sibling, args.sibling_ref))
+        found, revision = verify_sibling(sibling, args.sibling_ref)
+        if revision:
+            print(f"read {revision}")
+        problems.extend(found)
     for problem in problems:
         print(f"::error::{problem}")
     if problems:
         return 1
     checked = "this repository" + (f" and {len(args.sibling)} sibling(s)" if args.sibling else "")
-    print(f"COSIGN_VERSION is {COSIGN_RELEASE} in every PIN_SITES file of {checked}.")
+    print(
+        f"COSIGN_VERSION is {COSIGN_RELEASE} in every PIN_SITES file of {checked}, and pinned nowhere else."
+    )
     return 0
 
 

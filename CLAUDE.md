@@ -142,9 +142,9 @@ or leave linked board issues open naming them — never leave one side implied.
    other, so a bump is a human job in all three.
    `scripts/ci/cosign_pin_manifest.py` (board CORE #257) records the agreed
    release and all eight files: a core bump is red until its `COSIGN_RELEASE`
-   moves too, and `--sibling <appliance checkout>` (twice) compares the
-   appliances' `origin/main` pins locally. That is reviewability plus a
-   one-command local parity check, not CI proof. Count **files**, not workflows and
+   moves too, and `--sibling <appliance checkout>` (twice) checks every
+   workflow at each appliance's last-fetched `origin/main` locally. That is
+   reviewability plus a one-command local parity check, not CI proof. Count **files**, not workflows and
    not repositories: the count was once documented as four (each appliance
    counted once), and the AWS appliance's `320` pin then sat unnoticed in a
    job's `env` and drifted a release behind while every guard stayed green.

@@ -115,7 +115,8 @@ class TestTheWorkflowDeclaresTheOrphanPass:
         # is that a cosign tag does not look like a SHA tag.
         script = cleanup_step_script()
         patterns = re.findall(r'\["[a-z]+"\]="(\^[^"]+)"', script)
-        assert len(patterns) == 5, f"expected five component patterns, found {patterns}"
+        # One per published role (cli, api, web, migrator); the retired worker left in CORE #177.
+        assert len(patterns) == 4, f"expected four component patterns, found {patterns}"
         for suffix in ("sig", "att", "sbom"):
             name = derived(SUBJECT_HEX, suffix)
             for pattern in patterns:

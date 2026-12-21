@@ -1,13 +1,14 @@
 name: "370 · Docker Hub Registry Cleanup"
 # Prunes stale SHA-tagged images pushed by 200-build-images.yml. That workflow
 # fires on almost every commit to main (including dependency-bump PRs), so
-# SHA tags (sha-*, api-sha-*, worker-sha-*, web-sha-*, migrator-sha-*)
-# accumulate unbounded with nothing ever deleting them.
+# SHA tags (sha-*, api-sha-*, web-sha-*, migrator-sha-*) accumulate unbounded
+# with nothing ever deleting them.
 #
-# The worker image is retired (REVIEW.md R-016): 200 no longer builds it, but its
-# tags remain on Docker Hub. The worker entries below are kept on purpose, so
-# `worker-sha-*` tags beyond KEEP_COUNT still age out; the newest KEEP_COUNT and
-# `worker-latest` stay until a human deletes them (TODO.md T-725).
+# The worker image is retired (REVIEW.md R-016) and is no longer a target here
+# (board CORE #177, the former TODO.md T-725): its `worker-*` tags are deleted by
+# a human on Docker Hub, not by this workflow. A `worker-*` tag still present
+# matches no pattern below, so this workflow never deletes it, and as a live
+# image tag it also keeps its cosign signature out of the orphan pass.
 #
 # Retention: for each component, keep the newest KEEP_COUNT SHA tags, plus
 # the *-latest tag (never touched) and whatever SHA is currently recorded in
@@ -332,7 +333,7 @@ jobs:
           }
 
           # Tags that must never be deleted regardless of age.
-          PROTECTED_RAW="latest api-latest worker-latest web-latest migrator-latest"
+          PROTECTED_RAW="latest api-latest web-latest migrator-latest"
 
           # The SHA currently recorded as deployed — extra safety net beyond
           # KEEP_COUNT so a slow rollout never loses its source image mid-flight.
@@ -412,7 +413,6 @@ jobs:
           declare -A COMPONENT_PATTERNS=(
             ["cli"]="^sha-[0-9a-f]+$"
             ["api"]="^api-sha-[0-9a-f]+$"
-            ["worker"]="^worker-sha-[0-9a-f]+$"
             ["web"]="^web-sha-[0-9a-f]+$"
             ["migrator"]="^migrator-sha-[0-9a-f]+$"
           )

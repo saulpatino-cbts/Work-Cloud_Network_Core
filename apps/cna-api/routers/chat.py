@@ -16,6 +16,9 @@ leave this process and are never logged.
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import json
 import logging
 import os
 import sys
@@ -50,6 +53,28 @@ DATABASE_URL = os.environ.get("DATABASE_URL", "")
 # lib/ai-byo-credentials.ts byoSettingKey()
 AI_ENGINE_SETTING_KEY = "ai.activeEngine"
 
+# Keep in sync with apps/cna-web/lib/ai-byo-credentials.ts
+# BYO_DATA_EGRESS_ACK_KEY (CORE #179, F-01). In byo-api mode no completion runs
+# until an admin has recorded that the customer accepts sending assessment data
+# to the third-party provider.
+BYO_DATA_EGRESS_ACK_KEY = "ai.byo.dataEgressAck"
+BYO_DATA_EGRESS_ACK_REQUIRED_MESSAGE = (
+    "Bring-your-own AI is blocked until an admin acknowledges on the AI Engine page that "
+    "assessment data (customer organisation and engagement names, tenant and subscription ids, "
+    "network ranges, public IPs, firewall rules, findings, and document excerpts) will be sent "
+    "to the selected third-party provider. "
+    "Saving or clearing a key, or changing the enabled providers, requires a new acknowledgement."
+)
+
+# Log line for configuration refusals: the exception class name only (CORE #179, F-13).
+CHAT_NOT_CONFIGURED_LOG = "chat refused: AI engine not configured (%s)"
+# Marks a 503 as an engine configuration refusal (CORE #179, PR #305 review),
+# so the web tier can tell it apart from a retryable 503 such as a busy
+# database pool (which carries Retry-After). Must match CHAT_REFUSAL_HEADER /
+# CHAT_CONFIG_REFUSAL in apps/cna-web/app/api/engagements/[id]/chat/route.ts.
+CHAT_REFUSAL_HEADER = "X-CNA-Refusal"
+CHAT_CONFIG_REFUSAL = "engine-configuration"
+
 
 def _byo_setting_key(provider: str, field: str) -> str:
     return f"ai.byo.{provider}.{field}"
@@ -59,6 +84,15 @@ MAX_MESSAGES = 30
 MAX_MESSAGE_CHARS = 4000
 
 router = APIRouter(prefix="/chat", tags=["chat"])
+
+
+def _config_refusal(reason: Exception | str) -> HTTPException:
+    """503 for an operator configuration problem, explicitly marked as one."""
+    return HTTPException(
+        status_code=status_for(Outcome.NOT_CONFIGURED),
+        detail=str(reason),
+        headers={CHAT_REFUSAL_HEADER: CHAT_CONFIG_REFUSAL},
+    )
 
 
 def _get_db():
@@ -165,6 +199,8 @@ def _load_ai_settings(byo_providers: tuple[str, ...] = ()) -> dict[str, str]:
         setting_keys.extend(
             (_byo_setting_key(provider, "apiKey"), _byo_setting_key(provider, "model"))
         )
+    if allowed_providers:
+        setting_keys.append(BYO_DATA_EGRESS_ACK_KEY)
     try:
         with _get_db() as conn:
             with conn.cursor() as cur:
@@ -179,18 +215,190 @@ def _load_ai_settings(byo_providers: tuple[str, ...] = ()) -> dict[str, str]:
         return {}
 
 
+def _byo_credential_version_input(settings: dict[str, str], providers: tuple[str, ...]) -> str:
+    """Canonical input of the credential version: ``<provider>:<encrypted blob>``
+    lines, joined by newlines, for the unique sorted providers (blob stripped,
+    missing key = empty blob). Must produce the same string as
+    apps/cna-web/lib/ai-byo-credentials.ts byoCredentialVersionInput(); both
+    test suites pin the same canonical strings."""
+    return "\n".join(
+        f"{provider}:{(settings.get(_byo_setting_key(provider, 'apiKey')) or '').strip()}"
+        for provider in sorted(set(providers))
+    )
+
+
+def _byo_credential_version(settings: dict[str, str], providers: tuple[str, ...]) -> str:
+    """Fingerprint of the stored key blobs an ack covers: SHA-256 hex of
+    _byo_credential_version_input()."""
+    return hashlib.sha256(
+        _byo_credential_version_input(settings, providers).encode("utf-8")
+    ).hexdigest()
+
+
+def _byo_ack_provider_set_changed(raw: str | None, providers: tuple[str, ...]) -> bool:
+    """True when ``raw`` is an ack with a well-formed provider list that is not
+    the current set (compared as _byo_data_egress_acknowledged() does). An
+    unparsable ack is not "changed": it never validates anyway. Must agree with
+    apps/cna-web/lib/ai-byo-credentials.ts byoAckProviderSetChanged(); both test
+    suites pin the same vectors."""
+    if not raw or not raw.strip():
+        return False
+    try:
+        ack = json.loads(raw)
+    except ValueError:
+        return False
+    if not isinstance(ack, dict):
+        return False
+    acked = ack.get("providers")
+    if not isinstance(acked, list) or not all(isinstance(item, str) for item in acked):
+        return False
+    return sorted(acked) != sorted(set(providers))
+
+
+# Bounds on the ack withdrawal (PR #305 review): a held row lock or a slow
+# statement fails the withdrawal instead of blocking a chat request or startup.
+# Same values as BYO_ACK_LOCK_TIMEOUT_MS / BYO_ACK_STATEMENT_TIMEOUT_MS in
+# apps/cna-web/lib/ai-byo-credentials.ts.
+BYO_ACK_LOCK_TIMEOUT_MS = 5_000
+BYO_ACK_STATEMENT_TIMEOUT_MS = 5_000
+# Guarded-delete attempts while the ack keeps changing under the withdrawal
+# (for example a re-encrypt rebind) but still names another provider set.
+# Same as BYO_ACK_WITHDRAW_ATTEMPTS on the web tier.
+BYO_ACK_WITHDRAW_ATTEMPTS = 3
+# Overall bound on the startup check, so startup always proceeds.
+BYO_ACK_STARTUP_TIMEOUT_SECONDS = 10.0
+
+
+def withdraw_byo_ack_for_changed_providers(providers: tuple[str, ...]) -> bool:
+    """Delete the ack row when its provider list is not ``providers`` (CORE #179,
+    PR #305 review), so a provider change is a durable withdrawal: A -> A+B -> A
+    does not bring the A ack back. Guarded by the value and updatedAt just read,
+    so an ack recorded or rebound in between is never deleted blindly. A guarded
+    delete that matched nothing re-reads the ack and retries, up to
+    BYO_ACK_WITHDRAW_ATTEMPTS, while it still names another provider set (a
+    re-encrypt rebind changes the value but not the providers). The transaction
+    is bounded by local lock and statement timeouts. Returns whether a row was
+    deleted. Mirrors the web tier's withdrawAckRowIfProvidersChanged()."""
+    if not DATABASE_URL:
+        return False
+    deleted = False
+    with _get_db() as conn:
+        with conn.cursor() as cur:
+            # set_config(..., true) is SET LOCAL: it ends with this transaction.
+            cur.execute(
+                "SELECT set_config('lock_timeout', %s, true),"
+                " set_config('statement_timeout', %s, true)",
+                (f"{BYO_ACK_LOCK_TIMEOUT_MS}ms", f"{BYO_ACK_STATEMENT_TIMEOUT_MS}ms"),
+            )
+            for _attempt in range(BYO_ACK_WITHDRAW_ATTEMPTS):
+                cur.execute(
+                    'SELECT value, "updatedAt" FROM "AppSetting" WHERE key = %s',
+                    (BYO_DATA_EGRESS_ACK_KEY,),
+                )
+                row = cur.fetchone()
+                if not row or not _byo_ack_provider_set_changed(row["value"], providers):
+                    return False
+                cur.execute(
+                    'DELETE FROM "AppSetting" WHERE key = %s AND value = %s AND "updatedAt" = %s',
+                    (BYO_DATA_EGRESS_ACK_KEY, row["value"], row["updatedAt"]),
+                )
+                if cur.rowcount > 0:
+                    deleted = True
+                    break
+            else:
+                logger.warning(
+                    "BYO ack withdrawal gave up after %d attempts: the ack kept changing",
+                    BYO_ACK_WITHDRAW_ATTEMPTS,
+                )
+    if deleted:
+        # Log-only: the api tier has no audit-trail writer; the web tier records
+        # the same withdrawal as an ai.byo-egress-ack.clear audit row.
+        logger.warning(
+            "BYO data-egress acknowledgement withdrawn (%s)",
+            "provider-change" if providers else "byo-disabled",
+        )
+    return deleted
+
+
+def withdraw_byo_ack_on_startup() -> bool:
+    """Startup check (main.py lifespan): withdraw an ack recorded for another
+    provider set, so a provider change withdraws it even if no chat reads it
+    before a revert. saas mode has no BYO providers. Best effort: an invalid
+    CNA_BYO_AI_PROVIDERS or a database error withdraws nothing and is logged
+    by class name only."""
+    try:
+        providers = configured_byo_ai_providers() if resolve_ai_mode() == MODE_BYO_API else ()
+        return withdraw_byo_ack_for_changed_providers(providers)
+    except Exception as exc:  # noqa: BLE001 — never blocks startup
+        logger.warning("BYO ack startup provider check skipped (%s)", type(exc).__name__)
+        return False
+
+
+async def withdraw_byo_ack_on_startup_bounded(timeout: float | None = None) -> bool:
+    """withdraw_byo_ack_on_startup() off the event loop and bounded by
+    ``timeout`` (PR #305 review), so startup always proceeds. A timed-out check
+    is abandoned, not cancelled: its own lock and statement timeouts end it, and
+    the next ack read withdraws a stale ack anyway."""
+    if timeout is None:
+        timeout = BYO_ACK_STARTUP_TIMEOUT_SECONDS
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(withdraw_byo_ack_on_startup), timeout)
+    except TimeoutError:
+        logger.warning("BYO ack startup provider check timed out after %gs", timeout)
+        return False
+
+
+def _byo_data_egress_acknowledged(settings: dict[str, str], providers: tuple[str, ...]) -> bool:
+    """True when the ack row holds what the web tier writes: a JSON object
+    with a non-empty actorId and acknowledgedAt, a provider list equal to
+    the configured CNA_BYO_AI_PROVIDERS (CORE #179, M-2) — an ack recorded for
+    another provider set does not cover this one — and a credentialVersion
+    equal to the key blobs read in the same query, so an ack never covers a
+    key saved after it. Anything else fails closed."""
+    raw = settings.get(BYO_DATA_EGRESS_ACK_KEY)
+    if not raw:
+        return False
+    try:
+        ack = json.loads(raw)
+    except ValueError:
+        return False
+    if not isinstance(ack, dict):
+        return False
+    if not all(
+        isinstance(ack.get(field), str) and ack[field] for field in ("actorId", "acknowledgedAt")
+    ):
+        return False
+    acked = ack.get("providers")
+    if not isinstance(acked, list) or not all(isinstance(item, str) for item in acked):
+        return False
+    if sorted(acked) != sorted(set(providers)):
+        return False
+    return ack.get("credentialVersion") == _byo_credential_version(settings, providers)
+
+
 def _load_byo_credentials(
     settings: dict[str, str],
     byo_providers: tuple[str, ...],
 ) -> tuple[dict[str, str | None], dict[str, str | None]]:
     """Decrypt the admin-entered BYO keys — only in byo-api mode, so a saas
-    appliance never needs CREDENTIAL_ENCRYPTION_KEY in the API container."""
+    appliance never needs CREDENTIAL_ENCRYPTION_KEY in the API container.
+    Refuses before any decrypt until the data-egress acknowledgement exists."""
     if resolve_ai_mode() != MODE_BYO_API:
         return {}, {}
     configured_providers = configured_byo_ai_providers()
     requested_providers = validate_byo_ai_providers(byo_providers)
     if requested_providers != configured_providers:
         raise ChatConfigError("BYO provider configuration must match CNA_BYO_AI_PROVIDERS.")
+    if not _byo_data_egress_acknowledged(settings, configured_providers):
+        # Observed a provider change: withdraw durably, not just for this request.
+        if _byo_ack_provider_set_changed(
+            settings.get(BYO_DATA_EGRESS_ACK_KEY), configured_providers
+        ):
+            try:
+                withdraw_byo_ack_for_changed_providers(configured_providers)
+            except Exception as exc:  # noqa: BLE001 — the refusal below stands either way
+                logger.warning("BYO ack withdrawal failed (%s)", type(exc).__name__)
+        raise ChatConfigError(BYO_DATA_EGRESS_ACK_REQUIRED_MESSAGE)
     keys = {
         provider: (
             decrypt(blob) if (blob := settings.get(_byo_setting_key(provider, "apiKey"))) else None
@@ -208,10 +416,7 @@ def _load_byo_credentials(
 def chat(engagement_id: str, request: ChatRequest) -> dict:
     """Grounded Q&A over the engagement's findings + metrics + topology."""
     if not DATABASE_URL:
-        raise HTTPException(
-            status_code=status_for(Outcome.NOT_CONFIGURED),
-            detail="DATABASE_URL not configured",
-        )
+        raise _config_refusal("DATABASE_URL not configured")
     if not request.messages:
         raise HTTPException(
             status_code=status_for(Outcome.INVALID_REQUEST),
@@ -226,9 +431,7 @@ def chat(engagement_id: str, request: ChatRequest) -> dict:
     try:
         byo_providers = configured_byo_ai_providers() if resolve_ai_mode() == MODE_BYO_API else ()
     except ChatConfigError as exc:
-        raise HTTPException(
-            status_code=status_for(Outcome.NOT_CONFIGURED), detail=str(exc)
-        ) from exc
+        raise _config_refusal(exc) from exc
 
     findings = _load_findings(engagement_id)
     stat_summary = _load_stat_summary(engagement_id)
@@ -254,10 +457,11 @@ def chat(engagement_id: str, request: ChatRequest) -> dict:
         result = agent.answer(messages, context)
     except (ChatConfigError, CredentialCryptoError) as exc:
         # Both are operator configuration problems (no engine / no key / bad
-        # encryption key), not caller errors and not upstream failures.
-        raise HTTPException(
-            status_code=status_for(Outcome.NOT_CONFIGURED), detail=str(exc)
-        ) from exc
+        # encryption key), not caller errors and not upstream failures. Only
+        # the class name is logged; the web tier shows the detail to admins
+        # and a generic message to everyone else (CORE #179, F-13).
+        logger.warning(CHAT_NOT_CONFIGURED_LOG, type(exc).__name__)
+        raise _config_refusal(exc) from exc
     except Exception as exc:  # noqa: BLE001 — surface upstream failures as 502
         # Raw AI-engine/SDK detail is logged server-side; the caller gets a
         # sanitized, category-level message with no raw text (Requirement 2.3).

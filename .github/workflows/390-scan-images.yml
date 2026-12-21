@@ -21,11 +21,13 @@ name: "390 · Scan Published Images"
 # in 200 (before tagging) or in the appliances' 210/220.
 #
 # Triggers:
-#   workflow_run   a 200 run finished. Scan only when it SUCCEEDED ON MAIN: 200 can
-#                  be dispatched from a branch and still end `success` while it
-#                  publishes nothing (no tag, no manifest), and scanning then would
-#                  scan the previous release under a misleading trigger. Scan what
-#                  the manifest on main says, whichever run that was.
+#   workflow_run   a 200 run finished. Scan only when it SUCCEEDED ON MAIN: since
+#                  CORE #175 a branch-dispatched 200 fails before it logs in, but
+#                  an edited branch copy of 200 could drop that guard and still
+#                  end `success` while it publishes nothing (no tag, no manifest),
+#                  and scanning then would scan the previous release under a
+#                  misleading trigger. Scan what the manifest on main says,
+#                  whichever run that was.
 #   schedule       Mondays 07:00 UTC: a freshness backstop, because new advisories
 #                  land against images that have not changed.
 #   workflow_dispatch  on demand, from main.
@@ -298,7 +300,7 @@ jobs:
       - name: Upload SARIF to code scanning
         id: upload
         if: ${{ !cancelled() && steps.grype_sarif.outcome == 'success' }}
-        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3  # v4.39.6
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4.39.7
         with:
           sarif_file: ${{ runner.temp }}/grype-${{ matrix.key }}.sarif
           category: grype-${{ matrix.key }}

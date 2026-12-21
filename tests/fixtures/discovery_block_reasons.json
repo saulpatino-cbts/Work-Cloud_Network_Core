@@ -1,0 +1,16 @@
+{
+  "_comment": "Board CORE #312 shared vectors: every discovery block_reason the backend can store, built with format_block_reason from AWS_REGION_BLOCK_REMEDIATION and AZURE_BLOCK_REMEDIATION, plus the longest Azure reason (every Phase 1 collector failing with auth_failed). tests/unit/test_discovery_provider_error_text.py asserts the per-category rows equal what the backend builds; apps/cna-web/lib/summarize-error.test.ts asserts the web tier shows every row without truncation.",
+  "aws": {
+    "access_denied": "access_denied: The discovery role may not read this region's network resources. Grant it read access to EC2, Direct Connect, Network Firewall and WAF, then re-run discovery. Otherwise an SCP or region restriction denies it; remove the region from the discovery regions if so.",
+    "opt_in_required": "opt_in_required: The region is not enabled for this account. Enable it, or remove it from the discovery regions, then re-run discovery.",
+    "throttled": "throttled: AWS throttled discovery in this region. Re-run discovery later.",
+    "other": "other: An unexpected AWS API error blocked this region. See the API logs for details, then re-run discovery."
+  },
+  "azure": {
+    "auth_failed": "auth_failed: Azure rejected the discovery credential. For a service principal, check its client secret or certificate is current and belongs to this tenant. For DefaultAzureCredential (managed identity, workload identity or environment credentials), check the identity is enabled for this appliance and can sign in to this tenant. Then re-run discovery.",
+    "access_denied": "access_denied: Grant the service principal the Reader role on this subscription, then re-run discovery.",
+    "throttled": "throttled: Azure Resource Manager throttled discovery. Re-run discovery later.",
+    "other": "other: An unexpected Azure API error occurred. See the API logs for details, then re-run discovery."
+  },
+  "azure_all_collectors_failed": "auth_failed: Azure rejected the discovery credential. For a service principal, check its client secret or certificate is current and belongs to this tenant. For DefaultAzureCredential (managed identity, workload identity or environment credentials), check the identity is enabled for this appliance and can sign in to this tenant. Then re-run discovery. Affected collectors: public_ips: auth_failed; nsgs: auth_failed; route_tables: auth_failed; nat_gateways: auth_failed; vnets: auth_failed; virtual_wans: auth_failed; route_servers: auth_failed; firewalls: auth_failed; application_gateways: auth_failed; load_balancers: auth_failed; virtual_network_gateways: auth_failed; private_endpoints: auth_failed; bastion_hosts: auth_failed; private_dns_zones: auth_failed; express_route_circuits: auth_failed."
+}

@@ -1,5 +1,12 @@
 """Topology data contracts — bridge between discovery (Phase C) and diagram engine (Phase B).
 
+Version 1.5.0 — AWS accounts that discovery could not enter are reported.
+  Added AWS: AWSSkippedAccount; AWSTopology.skipped_accounts (account ID and
+  a fixed reason category, never AWS's error text). An account refused as the
+  appliance's own, or whose role could not be assumed, used to be logged and
+  dropped from the result (board CORE #193 review R1).
+  The new field defaults to empty so v1.4.x data remains valid.
+
 Version 1.4.0 — "not checked" separated from "absent" in diagnostic coverage.
   Expanded: ObservabilityData (gateways_not_checked, bastion_not_checked,
             firewalls_not_checked, appgw_not_checked, lb_not_checked)
@@ -38,7 +45,7 @@ from enum import StrEnum
 
 from pydantic import BaseModel, Field
 
-TOPOLOGY_SCHEMA_VERSION = "1.4.0"
+TOPOLOGY_SCHEMA_VERSION = "1.5.0"
 
 
 # ── Enums ──────────────────────────────────────────────────────────────────
@@ -383,6 +390,14 @@ class AWSRegionTopology(BaseModel):
     block_reason: str | None = None
 
 
+class AWSSkippedAccount(BaseModel):
+    """An account discovery did not enter, and why (a fixed category)."""
+
+    account_id: str
+    # An `aws_discovery` category, e.g. own_account_refused, assume_role_denied.
+    reason: str
+
+
 class AWSTopology(BaseModel):
     schema_version: str = TOPOLOGY_SCHEMA_VERSION
     engagement_id: str
@@ -392,6 +407,8 @@ class AWSTopology(BaseModel):
     network_costs: list[AWSNetworkCost] = Field(default_factory=list)
     management_account_id: str | None = None
     organization_id: str | None = None
+    # Accounts listed for discovery but not entered (review R1).
+    skipped_accounts: list[AWSSkippedAccount] = Field(default_factory=list)
 
 
 # ── Azure primitives ───────────────────────────────────────────────────────

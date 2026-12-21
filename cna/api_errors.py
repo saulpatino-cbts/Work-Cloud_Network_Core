@@ -29,6 +29,8 @@ importing the SDKs, so the sanitizer stays importable in an Azure-only (no
 from __future__ import annotations
 
 import logging
+import re
+import traceback
 from dataclasses import dataclass
 from enum import Enum
 
@@ -38,6 +40,7 @@ __all__ = [
     "DownstreamCategory",
     "SanitizedError",
     "sanitize_downstream_error",
+    "scrub_provider_keys",
 ]
 
 
@@ -85,6 +88,43 @@ _MODULE_PREFIXES: tuple[tuple[str, DownstreamCategory], ...] = (
 )
 
 
+# Provider API-key shapes masked out of server-side logs (CORE #179, L-2). An
+# Anthropic or OpenAI SDK error can echo request headers or a key-bearing
+# message; the raw traceback is logged server-side, so it must not carry a key.
+# Anthropic keys start ``sk-ant-``; OpenAI keys start ``sk-`` (including
+# ``sk-proj-``). Real keys are far longer than ``_LONG_KEY_MIN_BODY``, so a
+# key-length run is masked whatever precedes it: a word character
+# (``KEY_sk-…``, ``xsk-…``), an escaped ``\\n``/``\\t`` in repr text, or a
+# URL-encoded separator (``Bearer%20sk-…``, ``api_key%3Dsk-…``). Shorter runs
+# are masked only after a non-word boundary, which keeps ordinary words such
+# as "sk-test" and an ``sk-`` inside a resource name
+# (``disk-encryption-set-prod-01``) intact.
+_LONG_KEY_MIN_BODY = 32
+_SHORT_ANTHROPIC_KEY_MIN_BODY = 8
+_SHORT_OPENAI_KEY_MIN_BODY = 16
+_KEY_LEFT_BOUNDARY = r"(?<![A-Za-z0-9_\-])"
+_KEY_BODY = r"[A-Za-z0-9_\-]"
+
+
+def _at_least(count: int) -> str:
+    return _KEY_BODY + "{" + str(count) + ",}"
+
+
+_PROVIDER_KEY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"sk-(?:ant-)?" + _at_least(_LONG_KEY_MIN_BODY)),
+    re.compile(_KEY_LEFT_BOUNDARY + r"sk-ant-" + _at_least(_SHORT_ANTHROPIC_KEY_MIN_BODY)),
+    re.compile(_KEY_LEFT_BOUNDARY + r"sk-" + _at_least(_SHORT_OPENAI_KEY_MIN_BODY)),
+)
+_PROVIDER_KEY_MASK = "sk-***REDACTED***"
+
+
+def scrub_provider_keys(text: str) -> str:
+    """Mask anything shaped like an Anthropic or OpenAI API key in ``text``."""
+    for pattern in _PROVIDER_KEY_PATTERNS:
+        text = pattern.sub(_PROVIDER_KEY_MASK, text)
+    return text
+
+
 @dataclass(frozen=True)
 class SanitizedError:
     """The sanitized, client-safe view of a caught downstream exception.
@@ -129,7 +169,9 @@ def sanitize_downstream_error(
     """Sanitize a caught downstream SDK ``exc`` for a client-facing response.
 
     The full raw detail (including traceback) is logged server-side via
-    ``logger.exception`` under ``context``, so operators lose nothing. The
+    ``logger.exception`` under ``context``, so operators lose nothing; when
+    that detail contains a provider API key it is logged as scrubbed text
+    instead (see :func:`scrub_provider_keys`). The
     returned :class:`SanitizedError` carries only a generic, category-level
     message — never the raw exception text — which the caller maps into an
     :class:`~fastapi.HTTPException` using
@@ -147,8 +189,21 @@ def sanitize_downstream_error(
         map to (always :attr:`~cna.api_status.Outcome.DOWNSTREAM_ERROR`).
     """
     category = classify_downstream_error(exc)
-    # Full raw detail (message + traceback) stays server-side only.
-    logger.exception("downstream %s error during %s", category.value, context)
+    # Full raw detail (message + traceback) stays server-side only. If the
+    # detail carries anything shaped like a provider API key, log a scrubbed
+    # rendering instead of the raw ``exc_info`` (CORE #179, L-2).
+    detail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    scrubbed_detail = scrub_provider_keys(detail)
+    scrubbed_context = scrub_provider_keys(context)
+    if scrubbed_detail != detail or scrubbed_context != context:
+        logger.error(
+            "downstream %s error during %s\n%s",
+            category.value,
+            scrubbed_context,
+            scrubbed_detail,
+        )
+    else:
+        logger.exception("downstream %s error during %s", category.value, context)
     return SanitizedError(
         category=category,
         client_message=_CLIENT_MESSAGE[category],

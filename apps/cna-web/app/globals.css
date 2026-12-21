@@ -5,6 +5,9 @@
    CBTS Design System · Official brand palette (Marketing Guidelines)
    Navy #012638 · Dark Teal #004E3D · Bright Teal #00E9BB · Warm Gray #F2F1ED
    Accent Orange #FFAC00 · Logo Teal #00FFD2 · Typeface: Aeonik
+   Aeonik is named, never bundled (board CORE #184): it renders only where the
+   device already has it installed; elsewhere the stack falls back to Inter or the
+   system sans-serif.
 ───────────────────────────────────────────────────────────────────────────── */
 
 @theme {

@@ -5,10 +5,21 @@ import { prisma } from "@/lib/prisma";
 import { uploadEngagementFile } from "@/lib/blob";
 import { isBlobStorageAvailable, STORAGE_UNAVAILABLE_MESSAGE } from "@/lib/storage";
 import { analyzeEngagement, type AnalysisFocus } from "@/lib/openai";
+import { checkRateLimit } from "@/lib/rate-limit";
+import { safeErrorFields } from "@/lib/safe-error-log";
+import {
+  aiEngineRefusalMessage,
+  aiGenerationNotReadyMessage,
+  isAiEngineRefusal,
+} from "@/lib/ai-engine-preflight";
 import { revalidatePath } from "next/cache";
 import type { DocumentType } from "@prisma/client";
 
 // ─── Compliance check ─────────────────────────────────────────────────────────
+
+// CORE #179 (F-05): each check is a paid AI call carrying assessment data;
+// same 5-per-60s default as analysis and deliverable generation.
+const COMPLIANCE_RATE_LIMITED_MESSAGE = "Too many compliance checks. Please wait a minute and try again.";
 
 const ALL_FRAMEWORKS = ["nist", "cis", "soc2", "hipaa", "pci", "waf"] as const;
 
@@ -42,6 +53,16 @@ export async function runComplianceCheck(
 
   const gate = await authorizeEngagement(engagementId, "analysis:run");
   if (!gate.ok) return { error: denialMessage(gate) };
+
+  if (!(await checkRateLimit(gate.userId, "runComplianceCheck"))) {
+    return { error: COMPLIANCE_RATE_LIMITED_MESSAGE };
+  }
+
+  // CORE #179: refuse before any read or provider call when the engine cannot
+  // run (e.g. BYO without its data-egress acknowledgement) — admins get the
+  // configuration detail, everyone else the generic refusal.
+  const notReady = await aiGenerationNotReadyMessage("runComplianceCheck");
+  if (notReady) return { error: notReady };
 
   const [documents, existingFindings, latestJob] = await Promise.all([
     prisma.ingestedDocument.findMany({
@@ -79,11 +100,15 @@ export async function runComplianceCheck(
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    console.error("[runComplianceCheck][error]", err);
+    console.error("[runComplianceCheck][error]", safeErrorFields(err));
+    // A refusal raised mid-completion (e.g. an unreadable stored key) follows
+    // the preflight's admin-only disclosure rule (PR #305 review).
+    const refusal = await aiEngineRefusalMessage(err);
+    if (refusal) return { error: refusal };
     if (msg.includes("401") || msg.includes("PermissionDenied") || msg.includes("lacks the required")) {
       return { error: "AI analysis failed: the web app is missing the required 'Cognitive Services User' access on the active AI resource." };
     }
-    return { error: "Compliance check failed. Check that the active AI engine is reachable, then try again — the full error has been logged." };
+    return { error: "Compliance check failed. Check that the active AI engine is reachable, then try again — the error class and status have been logged." };
   }
 
   if (rawFindings.length > 0) {
@@ -113,6 +138,14 @@ export async function runAllComplianceChecks(
 
   const gate = await authorizeEngagement(engagementId, "analysis:run");
   if (!gate.ok) return { error: denialMessage(gate) };
+
+  if (!(await checkRateLimit(gate.userId, "runAllComplianceChecks"))) {
+    return { error: COMPLIANCE_RATE_LIMITED_MESSAGE };
+  }
+
+  // CORE #179: same preflight as runComplianceCheck.
+  const notReady = await aiGenerationNotReadyMessage("runAllComplianceChecks");
+  if (notReady) return { error: notReady };
 
   const [documents, existingFindings, latestJob] = await Promise.all([
     prisma.ingestedDocument.findMany({
@@ -155,6 +188,15 @@ export async function runAllComplianceChecks(
   );
 
   const allRaw = settled.flatMap((r) => (r.status === "fulfilled" ? r.value : []));
+
+  // An engine refusal in any check (for example the acknowledgement withdrawn
+  // while the calls ran) ends the run before any write, even when other checks
+  // succeeded, and is reported instead of a success (PR #305 review).
+  const refused = settled.find(
+    (r): r is PromiseRejectedResult => r.status === "rejected" && isAiEngineRefusal(r.reason),
+  );
+  const refusal = refused ? await aiEngineRefusalMessage(refused.reason) : null;
+  if (refusal) return { error: refusal };
 
   const seen = new Set(existingFindings.map((f) => f.title.toLowerCase()));
   const unique = allRaw.filter((f) => {

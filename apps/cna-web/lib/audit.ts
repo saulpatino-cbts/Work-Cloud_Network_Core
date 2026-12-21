@@ -79,12 +79,26 @@ export const AUDIT_ACTIONS = [
   "credential.save",
   /** A cloud credential row, and the findings tied to it, were removed. */
   "credential.delete",
+  /**
+   * A cloud connection test reached the cloud under the appliance's identity
+   * or a submitted key (board CORE #193). `outcome` is `failure` when the test
+   * failed, and `metadata.errorCategory` says how — a category, never the
+   * cloud's own error text, and never the external ID or any key.
+   */
+  "credential.test",
   /** The platform-wide active AI engine was switched. */
   "ai.engine.change",
   /** A BYO AI provider API key was saved or replaced. */
   "ai.byo-key.save",
   /** A BYO AI provider API key was removed. */
   "ai.byo-key.clear",
+  /**
+   * An admin recorded that the customer accepts sending assessment data to
+   * the BYO AI provider (CORE #179). BYO completions are refused without it.
+   */
+  "ai.byo-egress-ack.set",
+  /** The BYO data-egress acknowledgement was withdrawn; BYO AI is blocked again. */
+  "ai.byo-egress-ack.clear",
   /**
    * A client delivery portal link was issued (board CORE #260). The link is a
    * bearer credential that may live 30 days, so who created it and when is

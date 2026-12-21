@@ -170,6 +170,14 @@ describe("verification", () => {
     expect(parsePortalToken(token)).toEqual({ ok: false, reason: "bad-signature" });
   });
 
+  it("signs with the CURRENT key only: rotation invalidates outstanding links (CORE #165)", () => {
+    const token = signPortalToken({ jti: "tok1", engagementId: "eng1", expiresAt: inHours(1) });
+    // Rotate: new current key, the old one moved to the decrypt-only list.
+    vi.stubEnv("CREDENTIAL_ENCRYPTION_KEY", OTHER_KEY);
+    vi.stubEnv("CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS", TEST_KEY);
+    expect(parsePortalToken(token)).toEqual({ ok: false, reason: "bad-signature" });
+  });
+
   it("refuses a signature made over the payload with the ROOT key", () => {
     // What an attacker who learned CREDENTIAL_ENCRYPTION_KEY's use elsewhere
     // might try without knowing the derivation.

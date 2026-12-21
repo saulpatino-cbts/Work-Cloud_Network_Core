@@ -45,6 +45,7 @@ from cna.core.topology_schema import (
 from cna.modules.network.discovery.aws_discovery import (
     ASSUME_ROLE_DENIED,
     EXTERNAL_ID_NOT_ENFORCED,
+    EXTERNAL_ID_TRUST_REMEDIATION,
     LIST_ACCOUNTS_DENIED,
     OWN_ACCOUNT_REFUSED,
     TRUST_PROBE_FAILED,
@@ -689,6 +690,10 @@ class TestAssumeRole:
         assert [c.kwargs["RoleArn"] for c in sts.assume_role.call_args_list] == [
             "arn:aws-us-gov:iam::222222222222:role/CNA-ReadOnly"
         ]
+        # Review F4: the ARN used is recorded for the job's progress log.
+        assert d.assumed_member_roles == {
+            "222222222222": "arn:aws-us-gov:iam::222222222222:role/CNA-ReadOnly"
+        }
 
     def test_a_denied_root_path_member_falls_back_to_the_org_roles_path(self, store):
         d, sts = self._pathed(store)
@@ -704,6 +709,9 @@ class TestAssumeRole:
             "arn:aws-us-gov:iam::222222222222:role/scanners/cna/CNA-ReadOnly",
         ]
         assert _frozen_access_key(session) == "ASIAPATHED"
+        assert d.assumed_member_roles == {
+            "222222222222": "arn:aws-us-gov:iam::222222222222:role/scanners/cna/CNA-ReadOnly"
+        }
 
     def test_both_member_paths_denied_is_a_categorised_refusal(self, store):
         d, sts = self._pathed(store)
@@ -713,6 +721,7 @@ class TestAssumeRole:
             d._assume_role("222222222222")
         assert excinfo.value.category == ASSUME_ROLE_DENIED
         assert sts.assume_role.call_count == 2
+        assert d.assumed_member_roles == {}, "nothing was assumed"
 
     def test_a_non_denial_does_not_fall_back(self, store):
         d, sts = self._pathed(store)
@@ -1816,6 +1825,90 @@ class TestApplianceIdentity:
         assert len(refresh_calls) == 2, "refused at the probes; never re-assumed"
         assert all(c.kwargs.get("ExternalId") != _EXTERNAL_ID for c in refresh_calls)
 
+    def test_a_refusal_in_the_old_advisory_window_does_not_probe_on_every_call(
+        self, store, monkeypatch
+    ):
+        """Review F1: botocore swallows advisory-window refresh errors and retries
+        on every credential use, so a loosened policy was probed (and, with no
+        condition at all, assumed without an ExternalId) on every SDK call.
+
+        Trust-checked sessions refresh only in the mandatory window, where the
+        refusal is raised, and a refusal is sticky: it is never probed again.
+        """
+        ambient = self._ambient()
+        discovery = self._ready(store, monkeypatch, ambient)
+        session = discovery._assume_role("222222222222")
+        credentials = session.get_credentials()
+        expiry = credentials._expiry_time
+        clock = [expiry - timedelta(minutes=12)]  # botocore's advisory window (15-10 min)
+        credentials._time_fetcher = lambda: clock[0]
+        sts = ambient.client.return_value
+        assert sts.assume_role.call_count == 3
+        ambient.trust[0] = _TRUST_NONE
+
+        for _ in range(3):
+            assert credentials.get_frozen_credentials().access_key == "ASIATEMP"
+        assert sts.assume_role.call_count == 3, "no refresh (so no probe) before 10 minutes"
+
+        clock[0] = expiry - timedelta(minutes=5)  # the mandatory window
+        with pytest.raises(AwsAssumeRoleError, match="without an sts:ExternalId") as first:
+            credentials.get_frozen_credentials()
+        assert first.value.category == EXTERNAL_ID_NOT_ENFORCED
+        assert sts.assume_role.call_count == 4, "one probe; it succeeded, so it refused"
+
+        for _ in range(3):
+            with pytest.raises(AwsAssumeRoleError) as again:
+                credentials.get_frozen_credentials()
+            assert again.value is first.value
+        assert sts.assume_role.call_count == 4, "sticky: never probed again"
+
+    def test_a_refusal_is_sticky_and_never_probes_again(self, store, monkeypatch):
+        """Review F1: after one refusal, later refreshes re-raise it without STS."""
+        ambient = self._ambient(expires_in=timedelta(minutes=1))
+        discovery = self._ready(store, monkeypatch, ambient)
+        credentials = discovery._assume_role("222222222222").get_credentials()
+        sts = ambient.client.return_value
+        ambient.trust[0] = _TRUST_WILDCARD
+
+        with pytest.raises(AwsAssumeRoleError) as first:
+            credentials.get_frozen_credentials()
+        # Review F2: the fix is stated exactly, with the probe heuristic's limit.
+        assert first.value.remediation == EXTERNAL_ID_TRUST_REMEDIATION
+        assert "StringEquals on sts:ExternalId with exactly the one" in first.value.remediation
+        assert "heuristic" in first.value.remediation
+        assert "cna-*-0*" in first.value.remediation
+        calls = sts.assume_role.call_count
+        ambient.trust[0] = _TRUST_STRICT  # even if the policy is put right again
+        for _ in range(3):
+            with pytest.raises(AwsAssumeRoleError) as again:
+                credentials.get_frozen_credentials()
+            assert again.value is first.value
+        assert sts.assume_role.call_count == calls
+
+    def test_a_refusal_on_refresh_fails_the_discovery_run(self, store, monkeypatch):
+        """Review F1: the refusal reaches run(), so the job fails instead of
+        completing with the rest of the account silently missing."""
+        ambient = self._ambient(expires_in=timedelta(minutes=5))
+        discovery = self._ready(store, monkeypatch, ambient)
+        discovery._mgmt_session.client.return_value.get_caller_identity.return_value = {
+            "Account": "123456789012"
+        }
+        accounts = [AWSAccount(account_id="111111111111")]  # the configured account
+
+        def regions(session):
+            ambient.trust[0] = _TRUST_WILDCARD  # loosened after the account was entered
+            return ["us-east-1"]
+
+        with (
+            patch.object(discovery, "_establish_sessions"),
+            patch.object(discovery, "_list_org_accounts", return_value=accounts),
+            patch.object(discovery, "_get_enabled_regions", side_effect=regions),
+        ):
+            with pytest.raises(AwsAssumeRoleError) as excinfo:
+                discovery.run()
+        assert excinfo.value.category == EXTERNAL_ID_NOT_ENFORCED
+        store.write_discovery_checkpoint.assert_not_called()
+
     def test_a_still_enforcing_role_refreshes_after_the_probes(self, store, monkeypatch):
         ambient = self._ambient(expires_in=timedelta(minutes=1))
         discovery = self._ready(store, monkeypatch, ambient)
@@ -2028,6 +2121,99 @@ class TestSurpassDepthOrchestration:
             with patch.object(d, "_collect_surpass_depth") as depth:
                 d._discover_region(d._mgmt_session, "123456789012", "us-east-1")
         depth.assert_called_once()
+
+    @staticmethod
+    def _refused():
+        return AwsAssumeRoleError(
+            "arn:aws:iam::222222222222:role/CNA-ReadOnly accepts an external ID other "
+            "than this credential's; refusing to use it.",
+            category=EXTERNAL_ID_NOT_ENFORCED,
+        )
+
+    @pytest.mark.parametrize(
+        "collector",
+        [
+            "aws_metrics.AWSMetricsCollector",
+            "aws_network_depth.FlowLogAnalyzer",
+            "aws_network_depth.TransitGatewayRouteAnalyzer",
+        ],
+    )
+    def test_a_trust_refusal_in_a_depth_collector_fails_the_region(self, store, collector):
+        """Review F1: the degrade-on-anything handlers re-raise a refusal, which
+        botocore raises from the first API call after a refused refresh."""
+        from cna.core.topology_schema import VPC, TransitGateway
+
+        opts = DiscoveryOptions(
+            org_role_arn="arn:aws:iam::123456789012:role/CNA-ReadOnly",
+            credential_source=AwsCredentialSource.AMBIENT,
+            regions=["us-east-1"],
+            collect_surpass_depth=True,
+        )
+        d = AWSDiscovery(store=store, options=opts)
+        session = MagicMock()
+        refused = self._refused()
+        tgw = TransitGateway(
+            id="tgw-1", name="t", owner_account_id="222222222222", route_table_ids=["tgw-rtb-1"]
+        )
+        with (
+            patch(f"cna.modules.network.discovery.{collector}", side_effect=refused),
+            patch.multiple(
+                d,
+                _collect_vpcs=lambda *a, **k: [VPC(id="vpc-1", name="v", cidr="10.0.0.0/16")],
+                _collect_tgws=lambda *a, **k: [tgw],
+                _collect_dx=lambda *a, **k: [],
+                _collect_vpn_gateways=lambda *a, **k: [],
+                _collect_network_firewalls=lambda *a, **k: [],
+                _collect_waf_web_acls=lambda *a, **k: [],
+            ),
+        ):
+            with pytest.raises(AwsAssumeRoleError) as excinfo:
+                d._discover_region(session, "222222222222", "us-east-1")
+        assert excinfo.value is refused
+
+    @pytest.mark.parametrize(
+        ("collector", "service", "failing_call"),
+        [
+            ("_collect_network_firewalls", "network-firewall", "get_paginator"),
+            ("_collect_network_firewalls", "network-firewall", "describe_firewall"),
+            ("_collect_network_firewalls", "network-firewall", "describe_logging_configuration"),
+            ("_collect_waf_web_acls", "wafv2", "get_paginator"),
+            ("_collect_waf_web_acls", "wafv2", "get_web_acl"),
+        ],
+    )
+    def test_a_trust_refusal_in_a_firewall_or_waf_collector_propagates(
+        self, discovery, collector, service, failing_call
+    ):
+        session = MagicMock()
+        client = session.client.return_value
+        client.get_paginator.return_value.paginate.return_value = [
+            {
+                "Firewalls": [{"FirewallArn": "arn:fw"}],
+                "WebACLs": [{"Name": "acl", "Id": "acl-1"}],
+            }
+        ]
+        refused = self._refused()
+        getattr(client, failing_call).side_effect = refused
+
+        with pytest.raises(AwsAssumeRoleError) as excinfo:
+            getattr(discovery, collector)(session, "222222222222", "us-east-1")
+        assert excinfo.value is refused
+        session.client.assert_called_with(service, region_name="us-east-1")
+
+    def test_a_trust_refusal_in_cost_collection_fails_the_account(self, store):
+        opts = DiscoveryOptions(
+            org_role_arn="arn:aws:iam::123456789012:role/CNA-ReadOnly",
+            credential_source=AwsCredentialSource.AMBIENT,
+            collect_cost=True,
+        )
+        d = AWSDiscovery(store=store, options=opts)
+        session = MagicMock()
+        refused = self._refused()
+        session.client.return_value.get_cost_and_usage.side_effect = refused
+
+        with pytest.raises(AwsAssumeRoleError) as excinfo:
+            d._collect_account_cost(session, "222222222222")
+        assert excinfo.value is refused
 
     def test_depth_collector_fault_does_not_lose_topology(self, store):
         """A depth-collector exception degrades (warns) but keeps the region's topology."""

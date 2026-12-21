@@ -699,10 +699,13 @@ export function CredentialForm({ engagementId, cloud }: { engagementId: string; 
                 </pre>
                 <p>
                   The external ID is unique to this connection and cannot be changed; do not reuse it
-                  elsewhere. Use StringEquals with exactly this value, not a wildcard. The
+                  elsewhere. The condition must be StringEquals on sts:ExternalId with
+                  exactly this one value: no StringLike, no wildcard, no list of values. The
                   management-account role also needs organizations:ListAccounts. Test and save
                   refuses a role that can be assumed without this external ID or with a different
-                  one, and a role in this appliance&apos;s own AWS account.
+                  one, and a role in this appliance&apos;s own AWS account. That check is a
+                  heuristic: it cannot detect every partial wildcard (such as cna-*-0*) or a
+                  multi-value list, so set the condition exactly as shown.
                 </p>
                 <p>
                   The AWS account hosting this appliance is not assessed in this mode: discovery

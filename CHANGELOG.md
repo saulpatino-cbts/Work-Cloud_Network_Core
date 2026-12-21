@@ -1123,7 +1123,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     the connections panel lists them.
   - **The trust probes are visible to the client (R5).** Before each `AssumeRole` the
     appliance makes in appliance-identity mode (the management-account role and each member-account role, once per
-    discovery run or connection test) the client's CloudTrail shows **two expected `AccessDenied`
+    discovery run or connection test, and again at each credential refresh in a long run) the client's CloudTrail shows **two expected `AccessDenied`
     `AssumeRole` events under the same session name as the real assumption
     (`CNA-TestConnection` or `CNA-Discovery`)**: one without an external ID and
     one with a wrong one. They are the check working, not an attack; the form says so.
@@ -1136,13 +1136,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **The probes use the real request's session name and duration**, so a trust policy
     that restricts `sts:RoleSessionName` is not mistaken for external-ID enforcement.
   - **The trust policy is re-checked before every credential refresh** during a long
-    discovery, so loosening it mid-run stops the run instead of being used.
+    discovery, so loosening it mid-run stops the run instead of being used. After the
+    independent security review:
+    - Refresh happens only in the last 10 minutes before the credentials expire. Botocore's
+      earlier advisory window (15 to 10 minutes) is disabled for these sessions: in that
+      window botocore logs and swallows a refresh error and retries on every SDK call, so a
+      refusal re-ran both probes on every call for up to about 5 minutes.
+    - A refusal is sticky. The probes run once; every later refresh of that session
+      re-raises the same refusal without calling STS again.
+    - A refusal raised inside the metrics, flow-log, Transit Gateway route, Network
+      Firewall, WAF or cost collectors is no longer swallowed by their degrade-on-error
+      handling; it fails the discovery job instead of completing it with gaps.
+  - **The external-ID condition must be exact.** The form and the refusal's remediation say
+    the trust condition must be `StringEquals` on `sts:ExternalId` with exactly the one
+    generated external ID: no `StringLike`, no wildcard, no list of values. The probes are
+    a heuristic: they cannot detect every partial wildcard (such as `cna-*-0*`) or a
+    multi-value list.
   - **IAM role paths follow IAM's rule** (printable ASCII, `/`-delimited, at most 512
     characters; `*` and `?` still refused) in both tiers, pinned by new shared vectors.
   - **Access-key and CLI configurations keep their member-role behaviour.** With a pathed
     management role ARN, discovery still assumes the member role at the root path first
     and falls back to the management role's path only if that is denied; appliance
-    identity uses the management role's path.
+    identity uses the management role's path. The discovery job's progress log names the
+    member role ARN actually assumed in each account.
   - **A refusal keeps its category and remediation** in the discovery job's error and
     progress log, including a management role that may not call
     `organizations:ListAccounts` (new category `list_accounts_denied`); other errors are

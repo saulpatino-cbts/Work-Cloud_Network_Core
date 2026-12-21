@@ -94,6 +94,21 @@ AUTH_ERROR_CATEGORY = "auth_error"
 _ASSUMED_ROLE_CREDENTIAL_METHOD = "cna-assume-role"
 
 
+#: What the client's trust condition must be (CORE #193 review F2). The
+#: probes are a heuristic: they catch a missing condition and a pattern
+#: that accepts another ID shaped like this one, not every loose condition.
+EXTERNAL_ID_TRUST_REMEDIATION = (
+    "Use StringEquals on sts:ExternalId with exactly the one external ID shown on "
+    "the credential form: no StringLike, no wildcard, no list of values. The "
+    "appliance's check is a heuristic; it cannot detect every partial wildcard "
+    "(such as cna-*-0*) or a multi-value list, so set the condition exactly."
+)
+
+#: Trust-checked sessions refresh only inside botocore's mandatory window
+#: (see :func:`assume_role_session`); 10 minutes is botocore's own default.
+_TRUST_CHECKED_REFRESH_SECONDS = 10 * 60
+
+
 class AwsAssumeRoleError(CNAAuthError):
     """``sts:AssumeRole`` failed or was refused; ``category`` says which way.
 
@@ -203,8 +218,7 @@ def refuse_unsafe_appliance_trust(  # noqa: PLR0913 - each argument is one STS p
         raise AwsAssumeRoleError(
             f"{accepted}; refusing to use it.",
             category=EXTERNAL_ID_NOT_ENFORCED,
-            remediation="Use StringEquals on sts:ExternalId with exactly the external ID "
-            "shown on the credential form.",
+            remediation=EXTERNAL_ID_TRUST_REMEDIATION,
         )
 
 
@@ -234,6 +248,15 @@ def assume_role_session(
     and each refresh — and refuses by raising. APPLIANCE_IDENTITY passes its
     trust checks here, so a trust policy loosened during a long discovery
     stops the next refresh instead of being trusted until the job ends.
+    With ``before_assume`` (CORE #193 review F1):
+
+    * a refusal is sticky: it is kept and raised again on every later
+      refresh without probing again, so a loosened policy is probed once,
+      not on every SDK call;
+    * the session refreshes only in botocore's mandatory window. In the
+      advisory window (before it) botocore logs and swallows a refresh
+      error and retries on the next credential use; here a refusal must
+      reach the caller and fail the job.
 
     Raises:
         AwsAssumeRoleError: category :data:`ASSUME_ROLE_DENIED` when STS
@@ -249,9 +272,17 @@ def assume_role_session(
     if external_id:
         params["ExternalId"] = external_id
 
+    refusal: list[AwsAssumeRoleError] = []
+
     def fetch() -> dict[str, str]:
+        if refusal:
+            raise refusal[0]
         if before_assume is not None:
-            before_assume()
+            try:
+                before_assume()
+            except AwsAssumeRoleError as e:
+                refusal.append(e)
+                raise
         try:
             creds = sts.assume_role(**params)["Credentials"]
         except botocore.exceptions.ClientError as e:
@@ -272,8 +303,17 @@ def assume_role_session(
             "expiry_time": _expiry_text(creds["Expiration"]),
         }
 
+    windows: dict[str, int] = {}
+    if before_assume is not None:
+        windows = {
+            "advisory_timeout": _TRUST_CHECKED_REFRESH_SECONDS,
+            "mandatory_timeout": _TRUST_CHECKED_REFRESH_SECONDS,
+        }
     credentials = RefreshableCredentials.create_from_metadata(
-        metadata=fetch(), refresh_using=fetch, method=_ASSUMED_ROLE_CREDENTIAL_METHOD
+        metadata=fetch(),
+        refresh_using=fetch,
+        method=_ASSUMED_ROLE_CREDENTIAL_METHOD,
+        **windows,
     )
     core = botocore.session.get_session()
     core.register_component(
@@ -405,6 +445,10 @@ class AWSDiscovery:
         # APPLIANCE_IDENTITY only: the task role's own account, which no
         # assumed role may belong to. Set by `run()`.
         self._appliance_account_id: str | None = None
+        #: Member account id -> role ARN actually assumed there (review F4):
+        #: root path or the org role's path. Built from the operator's own
+        #: ARN, never from AWS text, so the API may log it.
+        self.assumed_member_roles: dict[str, str] = {}
 
     @cached_property
     def _org_role(self) -> AwsRoleArn:
@@ -499,17 +543,22 @@ class AWSDiscovery:
         """
         member = self._org_role.in_account(account_id)
         if (
-            self.opts.credential_source is AwsCredentialSource.APPLIANCE_IDENTITY
-            or member.path == "/"
+            self.opts.credential_source is not AwsCredentialSource.APPLIANCE_IDENTITY
+            and member.path != "/"
         ):
-            return self._assume_role_arn(self._assumer, member)
-        try:
-            return self._assume_role_arn(self._assumer, replace(member, path="/"))
-        except AwsAssumeRoleError as e:
-            if e.category != ASSUME_ROLE_DENIED:
-                raise
-            logger.info("[%s] root-path role denied; trying the org role's path", account_id)
-        return self._assume_role_arn(self._assumer, member)
+            root_path_member = replace(member, path="/")
+            try:
+                session = self._assume_role_arn(self._assumer, root_path_member)
+            except AwsAssumeRoleError as e:
+                if e.category != ASSUME_ROLE_DENIED:
+                    raise
+                logger.info("[%s] root-path role denied; trying the org role's path", account_id)
+            else:
+                self.assumed_member_roles[account_id] = str(root_path_member)
+                return session
+        session = self._assume_role_arn(self._assumer, member)
+        self.assumed_member_roles[account_id] = str(member)
+        return session
 
     def _establish_sessions(self) -> None:
         """Build the management and assumer sessions for the configured source.
@@ -689,6 +738,8 @@ class AWSDiscovery:
                     cw, account_id, region, metric_specs=self.opts.metric_specs
                 )
                 topo.network_metrics = collector.collect(targets)
+        except AwsAssumeRoleError:
+            raise  # a trust refusal on refresh fails the job (review F1)
         except Exception as e:  # depth collector must not lose the region
             logger.warning("[%s/%s] metrics collection degraded: %s", account_id, region, e)
 
@@ -700,6 +751,8 @@ class AWSDiscovery:
                 topo.flow_log_summaries = FlowLogAnalyzer(ec2, logs, account_id, region).analyze(
                     vpc_ids
                 )
+        except AwsAssumeRoleError:
+            raise
         except Exception as e:
             logger.warning("[%s/%s] flow-log analysis degraded: %s", account_id, region, e)
 
@@ -713,6 +766,8 @@ class AWSDiscovery:
                 topo.tgw_route_analyses = TransitGatewayRouteAnalyzer(
                     ec2, account_id, region
                 ).analyze(rt_map)
+        except AwsAssumeRoleError:
+            raise
         except Exception as e:
             logger.warning("[%s/%s] TGW route analysis degraded: %s", account_id, region, e)
 
@@ -1111,6 +1166,8 @@ class AWSDiscovery:
                                     log_cw = True
                                 elif dest == "KinesisDataFirehose":
                                     log_kinesis = True
+                        except AwsAssumeRoleError:
+                            raise
                         except Exception as _e:
                             logger.debug(
                                 "[%s/%s] Firewall logging config unavailable: %s",
@@ -1139,8 +1196,12 @@ class AWSDiscovery:
                                 tags={t["Key"]: t["Value"] for t in fw.get("Tags", [])},
                             )
                         )
+                    except AwsAssumeRoleError:
+                        raise
                     except Exception as e:
                         logger.debug("[%s/%s] NFW detail failed: %s", account_id, region, e)
+        except AwsAssumeRoleError:
+            raise
         except Exception as e:
             logger.debug("[%s/%s] Network Firewall list failed: %s", account_id, region, e)
         return firewalls
@@ -1193,8 +1254,12 @@ class AWSDiscovery:
                                 ),
                             )
                         )
+                    except AwsAssumeRoleError:
+                        raise
                     except Exception as e:
                         logger.debug("[%s/%s] WAF ACL detail failed: %s", account_id, region, e)
+        except AwsAssumeRoleError:
+            raise
         except Exception as e:
             logger.debug("[%s/%s] WAF v2 list failed: %s", account_id, region, e)
         return web_acls
@@ -1246,6 +1311,8 @@ class AWSDiscovery:
             return AWSCostCollector(
                 ce, account_id, window_days=self.opts.cost_window_days
             ).collect()
+        except AwsAssumeRoleError:
+            raise  # a trust refusal on refresh fails the job (review F1)
         except Exception as e:  # a cost fault must not lose the account
             logger.warning("[%s] cost collection degraded: %s", account_id, e)
             return []

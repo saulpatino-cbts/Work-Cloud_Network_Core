@@ -648,6 +648,11 @@ def test_run_aws_discovery_reports_skipped_accounts_in_the_progress_log(api_main
     )
 
     class _Discovery:
+        assumed_member_roles = {
+            "333333333333": "arn:aws:iam::333333333333:role/CNA-ReadOnly",
+            "444444444444": "arn:aws:iam::444444444444:role/scanners/CNA-ReadOnly",
+        }
+
         def __init__(self, _store, _options):
             pass
 
@@ -676,6 +681,12 @@ def test_run_aws_discovery_reports_skipped_accounts_in_the_progress_log(api_main
     assert f"Skipped AWS account {_APPLIANCE_ACCOUNT} (own_account_refused)." in log
     assert "Skipped AWS account 222222222222 (assume_role_denied)." in log
     assert api_main.AWS_OWN_ACCOUNT_NOT_ASSESSED_NOTE in log
+    # Review F4: the member role ARN actually assumed, root path or fallback path.
+    assert "AWS account 333333333333: assumed arn:aws:iam::333333333333:role/CNA-ReadOnly." in log
+    assert (
+        "AWS account 444444444444: assumed arn:aws:iam::444444444444:role/scanners/CNA-ReadOnly."
+        in log
+    )
 
 
 @pytest.mark.parametrize(

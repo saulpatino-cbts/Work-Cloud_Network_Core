@@ -2306,6 +2306,10 @@ def _run_aws_discovery(request: DiscoveryStartRequest) -> None:
             _log(f"Skipped AWS account {skipped.account_id} ({skipped.reason}).")
         if any(s.reason == OWN_ACCOUNT_REFUSED for s in topology.skipped_accounts):
             _log(AWS_OWN_ACCOUNT_NOT_ASSESSED_NOTE)
+        # Review F4: the member role actually assumed in each account (root path
+        # or the org role's path). Derived from the operator's own role ARN.
+        for account_id, role_arn in discovery.assumed_member_roles.items():
+            _log(f"AWS account {account_id}: assumed {role_arn}.")
 
         _log("Running analysis rules…")
         engine = AnalysisEngine(

@@ -12,6 +12,18 @@ import { prisma } from "@/lib/prisma";
 import { encrypt } from "@/lib/crypto";
 import { sanitizeBackendDetail } from "@/lib/summarize-error";
 import { apiHeaders } from "@/lib/api-client";
+import {
+  AWS_EXTERNAL_ID_FORMAT_ERROR,
+  AWS_ROLE_ARN_FORMAT_ERROR,
+  generateApplianceExternalId,
+  isApplianceExternalId,
+  isValidExternalId,
+  parseAwsRoleArn,
+  resolveAwsAuthMode,
+  serverApplianceCloud,
+  APPLIANCE_IDENTITY_CLOUD,
+  type AwsAuthModeValue,
+} from "@/lib/aws-auth-mode";
 import { revalidatePath } from "next/cache";
 
 // ─── Add credential ───────────────────────────────────────────────────────────
@@ -297,7 +309,112 @@ export async function testAzureConnection(params: {
   }
 }
 
-// ─── Add AWS credential ──────────────────────────────────────────────────────
+// ─── AWS: shared helpers ─────────────────────────────────────────────────────
+
+// Same rate-limit bucket as every other connection probe.
+const TEST_CONNECTION_RATE_LIMIT_KEY = "testConnection";
+const RATE_LIMITED_ERROR = "Too many requests. Please wait before testing another connection.";
+// An AWS region code (e.g. us-east-1, us-gov-west-1). Bounded and ASCII only.
+const AWS_REGION_RE = /^[a-z]{2}(-[a-z]+)+-[0-9]{1,2}$/;
+const APPLIANCE_IDENTITY_ONLY_ON_AWS_ERROR =
+  "Appliance identity is only available on an AWS-hosted appliance. Use an access key instead.";
+
+/**
+ * Why an AWS connection test failed, as a fixed category. Stored in the audit
+ * trail instead of AWS's or the API's own text, which can carry account ids,
+ * ARNs or request details (security review F8).
+ */
+export type AwsTestErrorCategory =
+  | "invalid_request"
+  | "trust_refused"
+  | "refused"
+  | "aws_or_api_error"
+  | "unreachable"
+  | "not_configured";
+
+function categoryForStatus(status: number): AwsTestErrorCategory {
+  if (status === 422) return "invalid_request";
+  if (status === 409) return "trust_refused";
+  if (status >= 400 && status < 500) return "refused";
+  return "aws_or_api_error";
+}
+
+function parseRegions(raw: string[]): { ok: true; regions: string[] } | { ok: false; error: string } {
+  const regions = raw.map((r) => r.trim()).filter(Boolean);
+  if (regions.some((r) => !AWS_REGION_RE.test(r))) {
+    return { ok: false, error: "Regions must be AWS region codes such as us-east-1, separated by commas." };
+  }
+  return { ok: true, regions };
+}
+
+type AwsProbeResult =
+  | { ok: true; callerAccount?: string; assumedRoleArn?: string }
+  | { ok: false; error: string; category: AwsTestErrorCategory };
+
+// One call to the API's test endpoint. The external ID and any key travel to
+// the internal API only; nothing here logs or returns them.
+async function probeAwsRole(body: {
+  roleArn: string;
+  externalId: string | null;
+  mode: AwsAuthModeValue;
+  accessKeyId: string | null;
+  secretAccessKey: string | null;
+}): Promise<AwsProbeResult> {
+  const apiUrl = process.env.CNA_API_INTERNAL_URL;
+  if (!apiUrl) return { ok: false, error: "Discovery API is not configured.", category: "not_configured" };
+  const usesKey = body.mode === "ACCESS_KEY";
+  try {
+    const res = await fetch(`${apiUrl}/discovery/test-connection-aws`, {
+      method: "POST",
+      headers: apiHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        role_arn: body.roleArn,
+        external_id: body.externalId,
+        auth_mode: body.mode,
+        access_key_id: usesKey ? body.accessKeyId : null,
+        secret_access_key: usesKey ? body.secretAccessKey : null,
+      }),
+    });
+    if (!res.ok) {
+      const detail = (await res.json().catch(() => null)) as { detail?: string } | null;
+      return {
+        ok: false,
+        category: categoryForStatus(res.status),
+        error: sanitizeBackendDetail(
+          detail?.detail,
+          usesKey
+            ? "AWS rejected the credentials. Verify the access key, secret, role ARN, and external ID."
+            : "AWS refused the appliance identity. Verify the role ARN, and that the role's trust policy names this appliance's task role and requires the generated external ID.",
+          "aws",
+        ),
+      };
+    }
+    const data = (await res.json()) as { caller_account?: string; assumed_role_arn?: string };
+    return { ok: true, callerAccount: data.caller_account, assumedRoleArn: data.assumed_role_arn };
+  } catch (err: unknown) {
+    // The error object, not the request: the request carries the secret.
+    console.error("[testAwsConnection] discovery API unreachable:", err instanceof Error ? err.name : "error");
+    return {
+      ok: false,
+      category: "unreachable",
+      error: "Could not reach the discovery service to validate the AWS credentials. Please try again.",
+    };
+  }
+}
+
+// The appliance-identity row for a label, or null. Scoped by engagement.
+async function findApplianceCredential(engagementId: string, label: string) {
+  return prisma.cloudCredential.findFirst({
+    where: { engagementId, label, platform: "AWS", awsAuthMode: "APPLIANCE_IDENTITY" },
+    select: { id: true, awsApplianceExternalId: true },
+  });
+}
+
+// ─── Add AWS credential (access key) ─────────────────────────────────────────
+// Board CORE #193: this action saves ACCESS_KEY credentials only. An
+// appliance-identity credential is created by prepareAwsApplianceCredential
+// (which generates its external ID) and saved by verifyAwsApplianceCredential
+// (which saves only after a successful test).
 
 export async function addAwsCredential(
   _prev: { error?: string; success?: boolean } | null,
@@ -310,6 +427,7 @@ export async function addAwsCredential(
   const awsRegionsRaw = (formData.get("awsRegions") as string | null)?.trim() ?? "";
   const awsAccessKeyId = (formData.get("awsAccessKeyId") as string | null)?.trim() ?? "";
   const awsSecretAccessKey = (formData.get("awsSecretAccessKey") as string | null)?.trim() ?? "";
+  const awsAuthModeRaw = (formData.get("awsAuthMode") as string | null)?.trim() ?? "";
 
   if (!engagementId) return { error: "Label and read-only Role ARN are required." };
 
@@ -326,16 +444,37 @@ export async function addAwsCredential(
   if (!label || !awsRoleArn) {
     return { error: "Label and read-only Role ARN are required." };
   }
-  if (!/^arn:aws[a-z-]*:iam::\d{12}:role\/.+$/.test(awsRoleArn)) {
-    return { error: "Role ARN must look like arn:aws:iam::123456789012:role/CNA-ReadOnly." };
+  if (!parseAwsRoleArn(awsRoleArn)) return { error: AWS_ROLE_ARN_FORMAT_ERROR };
+  // Board CORE #193: the server decides the mode from this appliance's cloud;
+  // a key sent with the keyless mode is refused, never silently dropped.
+  const decision = resolveAwsAuthMode({
+    requested: awsAuthModeRaw,
+    applianceCloud: serverApplianceCloud(),
+    accessKeyId: awsAccessKeyId,
+    secretAccessKey: awsSecretAccessKey,
+    externalId: awsExternalId,
+  });
+  if (!decision.ok) return { error: decision.error };
+  if (decision.mode !== "ACCESS_KEY") {
+    return {
+      error:
+        "Appliance identity is saved with Generate external ID, then Test and save — never directly.",
+    };
   }
-  if (!awsAccessKeyId || !awsSecretAccessKey) {
-    return { error: "Access Key ID and Secret Access Key are required." };
-  }
+  if (awsExternalId && !isValidExternalId(awsExternalId)) return { error: AWS_EXTERNAL_ID_FORMAT_ERROR };
 
-  const awsRegions = awsRegionsRaw
-    ? awsRegionsRaw.split(",").map((s) => s.trim()).filter(Boolean)
-    : [];
+  const parsedRegions = parseRegions(awsRegionsRaw ? awsRegionsRaw.split(",") : []);
+  if (!parsedRegions.ok) return { error: parsedRegions.error };
+  const awsRegions = parsedRegions.regions;
+
+  // An appliance-identity row is never turned into a key row in place: its
+  // generated external ID is bound to it for life.
+  if (await findApplianceCredential(engagementId, label)) {
+    return {
+      error:
+        "A credential with this label uses appliance identity. Delete it first, or choose another label.",
+    };
+  }
 
   const awsSecretEnc = encrypt(awsSecretAccessKey);
 
@@ -348,6 +487,7 @@ export async function addAwsCredential(
       awsRoleArn,
       awsExternalId: awsExternalId || null,
       awsRegions,
+      awsAuthMode: "ACCESS_KEY",
       awsAccessKeyId,
       awsSecretEnc,
     },
@@ -355,6 +495,7 @@ export async function addAwsCredential(
       awsRoleArn,
       awsExternalId: awsExternalId || null,
       awsRegions,
+      awsAuthMode: "ACCESS_KEY",
       awsAccessKeyId,
       awsSecretEnc,
     },
@@ -368,67 +509,286 @@ export async function addAwsCredential(
     engagementId,
     targetType: "CloudCredential",
     targetLabel: label,
-    metadata: { platform: "AWS", awsRoleArn, regionCount: awsRegions.length },
+    metadata: { platform: "AWS", awsRoleArn, awsAuthMode: "ACCESS_KEY", regionCount: awsRegions.length },
   });
 
   revalidatePath(`/engagements/${engagementId}`);
   return { success: true };
 }
 
-// ─── Test AWS connection ─────────────────────────────────────────────────────
-// Validated by the CNA API (which has boto3) rather than in the web layer.
+// ─── Appliance identity: generate the external ID ────────────────────────────
+// Security review F1: in this mode the external ID is generated here, once,
+// and never typed or edited by a user. Calling again for the same label
+// returns the same value, so the client's trust policy stays valid.
 
-export async function testAwsConnection(params: {
-  roleArn: string;
-  externalId?: string;
-  accessKeyId: string;
-  secretAccessKey: string;
-}): Promise<{ ok: boolean; callerAccount?: string; assumedRoleArn?: string; error?: string }> {
-  const gate = await authorizeAnyEngagement("credential:manage");
-  if (!gate.ok) return { ok: false, error: denialMessage(gate) };
-  if (!(await checkRateLimit(gate.userId, "testConnection"))) {
-    return { ok: false, error: "Too many requests. Please wait before testing another connection." };
-  }
+export async function prepareAwsApplianceCredential(params: {
+  engagementId: string;
+  label: string;
+}): Promise<{ ok: boolean; externalId?: string; error?: string }> {
+  const engagementId = params.engagementId;
+  const label = params.label?.trim() ?? "";
+  if (!engagementId) return { ok: false, error: "Missing parameters." };
 
-  const { roleArn, externalId, accessKeyId, secretAccessKey } = params;
-  if (!roleArn || !accessKeyId || !secretAccessKey) {
-    return { ok: false, error: "Role ARN, Access Key ID, and Secret Access Key are all required." };
-  }
-
-  const apiUrl = process.env.CNA_API_INTERNAL_URL;
-  if (!apiUrl) return { ok: false, error: "Discovery API is not configured." };
-
-  try {
-    const res = await fetch(`${apiUrl}/discovery/test-connection-aws`, {
-      method: "POST",
-      headers: apiHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify({
-        role_arn: roleArn,
-        external_id: externalId || null,
-        access_key_id: accessKeyId,
-        secret_access_key: secretAccessKey,
-      }),
+  const gate = await authorizeEngagement(engagementId, "credential:manage");
+  if (!gate.ok) {
+    await recordRefusedGate(gate, {
+      action: "credential.save",
+      engagementId,
+      targetType: "CloudCredential",
     });
+    return { ok: false, error: denialMessage(gate) };
+  }
+  if (serverApplianceCloud() !== APPLIANCE_IDENTITY_CLOUD) {
+    return { ok: false, error: APPLIANCE_IDENTITY_ONLY_ON_AWS_ERROR };
+  }
+  if (!label) return { ok: false, error: "Label is required." };
 
-    if (!res.ok) {
-      const body = (await res.json().catch(() => null)) as { detail?: string } | null;
-      return {
-        ok: false,
-        error: sanitizeBackendDetail(
-          body?.detail,
-          "AWS rejected the credentials. Verify the access key, secret, role ARN, and external ID.",
-          "aws",
-        ),
-      };
+  const existing = await prisma.cloudCredential.findFirst({
+    where: { engagementId, label },
+    select: { id: true, platform: true, awsAuthMode: true, awsApplianceExternalId: true },
+  });
+  if (existing) {
+    if (
+      existing.platform === "AWS" &&
+      existing.awsAuthMode === "APPLIANCE_IDENTITY" &&
+      existing.awsApplianceExternalId
+    ) {
+      return { ok: true, externalId: existing.awsApplianceExternalId };
     }
-
-    const data = (await res.json()) as { caller_account?: string; assumed_role_arn?: string };
-    return { ok: true, callerAccount: data.caller_account, assumedRoleArn: data.assumed_role_arn };
-  } catch (err: unknown) {
-    console.error("[testAwsConnection] error:", err);
     return {
       ok: false,
-      error: "Could not reach the discovery service to validate the AWS credentials. Please try again.",
+      error: "A credential with this label already exists in another mode. Delete it first, or choose another label.",
     };
   }
+
+  const externalId = generateApplianceExternalId(engagementId);
+  try {
+    await prisma.cloudCredential.create({
+      data: {
+        engagementId,
+        platform: "AWS",
+        label,
+        awsAuthMode: "APPLIANCE_IDENTITY",
+        awsApplianceExternalId: externalId,
+        awsRegions: [],
+      },
+    });
+  } catch {
+    // A concurrent create of the same label, or (vanishingly unlikely) the
+    // same random value: the unique indexes refused it. Nothing was saved.
+    return { ok: false, error: "Could not generate the external ID. Please try again." };
+  }
+
+  await recordAuditEvent({
+    action: "credential.save",
+    actorId: gate.userId,
+    actorEmail: gate.email,
+    actorRole: gate.role,
+    engagementId,
+    targetType: "CloudCredential",
+    targetLabel: label,
+    // Never the external ID itself.
+    metadata: { platform: "AWS", awsAuthMode: "APPLIANCE_IDENTITY", stage: "external-id-generated" },
+  });
+
+  revalidatePath(`/engagements/${engagementId}`);
+  return { ok: true, externalId };
+}
+
+// ─── Appliance identity: test, then save ─────────────────────────────────────
+// Security review F2: the role is saved only after the API has confirmed it
+// can be assumed WITH the generated external ID, refuses WITHOUT it, and is
+// not in the appliance's own account. A failed test changes nothing.
+
+export async function verifyAwsApplianceCredential(params: {
+  engagementId: string;
+  label: string;
+  roleArn: string;
+  regions: string[];
+}): Promise<{ ok: boolean; callerAccount?: string; error?: string }> {
+  const engagementId = params.engagementId;
+  const label = params.label?.trim() ?? "";
+  const roleArn = params.roleArn?.trim() ?? "";
+  if (!engagementId) return { ok: false, error: "Missing parameters." };
+
+  const gate = await authorizeEngagement(engagementId, "credential:manage");
+  if (!gate.ok) {
+    await recordRefusedGate(gate, {
+      action: "credential.save",
+      engagementId,
+      targetType: "CloudCredential",
+    });
+    return { ok: false, error: denialMessage(gate) };
+  }
+  if (!(await checkRateLimit(gate.userId, TEST_CONNECTION_RATE_LIMIT_KEY))) {
+    return { ok: false, error: RATE_LIMITED_ERROR };
+  }
+  if (serverApplianceCloud() !== APPLIANCE_IDENTITY_CLOUD) {
+    return { ok: false, error: APPLIANCE_IDENTITY_ONLY_ON_AWS_ERROR };
+  }
+  if (!label) return { ok: false, error: "Label is required." };
+  if (!parseAwsRoleArn(roleArn)) return { ok: false, error: AWS_ROLE_ARN_FORMAT_ERROR };
+  const parsedRegions = parseRegions(params.regions ?? []);
+  if (!parsedRegions.ok) return { ok: false, error: parsedRegions.error };
+
+  const cred = await findApplianceCredential(engagementId, label);
+  if (!cred?.awsApplianceExternalId || !isApplianceExternalId(cred.awsApplianceExternalId)) {
+    return { ok: false, error: "Generate the external ID for this label first." };
+  }
+
+  const result = await probeAwsRole({
+    roleArn,
+    externalId: cred.awsApplianceExternalId,
+    mode: "APPLIANCE_IDENTITY",
+    accessKeyId: null,
+    secretAccessKey: null,
+  });
+
+  await recordAuditEvent({
+    action: "credential.test",
+    actorId: gate.userId,
+    actorEmail: gate.email,
+    actorRole: gate.role,
+    engagementId,
+    targetType: "CloudCredential",
+    targetId: cred.id,
+    targetLabel: label,
+    outcome: result.ok ? "success" : "failure",
+    metadata: {
+      platform: "AWS",
+      awsAuthMode: "APPLIANCE_IDENTITY",
+      awsRoleArn: roleArn,
+      errorCategory: result.ok ? null : result.category,
+    },
+  });
+  if (!result.ok) return { ok: false, error: result.error };
+
+  await prisma.cloudCredential.update({
+    where: { id: cred.id },
+    data: { awsRoleArn: roleArn, awsRegions: parsedRegions.regions, awsVerifiedAt: new Date() },
+  });
+  await recordAuditEvent({
+    action: "credential.save",
+    actorId: gate.userId,
+    actorEmail: gate.email,
+    actorRole: gate.role,
+    engagementId,
+    targetType: "CloudCredential",
+    targetId: cred.id,
+    targetLabel: label,
+    metadata: {
+      platform: "AWS",
+      awsRoleArn: roleArn,
+      awsAuthMode: "APPLIANCE_IDENTITY",
+      regionCount: parsedRegions.regions.length,
+    },
+  });
+
+  revalidatePath(`/engagements/${engagementId}`);
+  // Security review F3: the appliance's own account is shown to admins only.
+  return { ok: true, callerAccount: gate.role === "ADMIN" ? result.callerAccount : undefined };
+}
+
+// ─── Test AWS connection ─────────────────────────────────────────────────────
+// Validated by the CNA API (which has boto3) rather than in the web layer.
+// Security review F3: engagement-scoped and audited. In appliance mode the
+// external ID is never taken from the caller; it is the one stored for the
+// label in this engagement.
+
+export async function testAwsConnection(params: {
+  engagementId: string;
+  roleArn: string;
+  // ACCESS_KEY only: the user-chosen external ID, if any.
+  externalId?: string;
+  // APPLIANCE_IDENTITY only: whose generated external ID to use.
+  label?: string;
+  // Absent means ACCESS_KEY (a caller that predates CORE #193).
+  authMode?: string;
+  accessKeyId?: string;
+  secretAccessKey?: string;
+}): Promise<{ ok: boolean; callerAccount?: string; assumedRoleArn?: string; error?: string }> {
+  const engagementId = params.engagementId;
+  if (!engagementId) return { ok: false, error: "Missing parameters." };
+  const gate = await authorizeEngagement(engagementId, "credential:manage");
+  if (!gate.ok) {
+    await recordRefusedGate(gate, {
+      action: "credential.test",
+      engagementId,
+      targetType: "CloudCredential",
+    });
+    return { ok: false, error: denialMessage(gate) };
+  }
+  if (!(await checkRateLimit(gate.userId, TEST_CONNECTION_RATE_LIMIT_KEY))) {
+    return { ok: false, error: RATE_LIMITED_ERROR };
+  }
+
+  const roleArn = params.roleArn?.trim() ?? "";
+  const externalIdInput = params.externalId?.trim() ?? "";
+  const accessKeyId = params.accessKeyId ?? "";
+  const secretAccessKey = params.secretAccessKey ?? "";
+  if (!roleArn) return { ok: false, error: "Role ARN is required." };
+  if (!parseAwsRoleArn(roleArn)) return { ok: false, error: AWS_ROLE_ARN_FORMAT_ERROR };
+  const decision = resolveAwsAuthMode({
+    requested: params.authMode,
+    applianceCloud: serverApplianceCloud(),
+    accessKeyId,
+    secretAccessKey,
+    externalId: externalIdInput,
+  });
+  if (!decision.ok) return { ok: false, error: decision.error };
+  const usesKey = decision.mode === "ACCESS_KEY";
+
+  let externalId: string | null;
+  let targetId: string | undefined;
+  if (usesKey) {
+    if (externalIdInput && !isValidExternalId(externalIdInput)) {
+      return { ok: false, error: AWS_EXTERNAL_ID_FORMAT_ERROR };
+    }
+    externalId = externalIdInput || null;
+  } else {
+    const label = params.label?.trim() ?? "";
+    const cred = label ? await findApplianceCredential(engagementId, label) : null;
+    if (!cred?.awsApplianceExternalId || !isApplianceExternalId(cred.awsApplianceExternalId)) {
+      return { ok: false, error: "Generate the external ID for this label first." };
+    }
+    externalId = cred.awsApplianceExternalId;
+    targetId = cred.id;
+  }
+
+  const result = await probeAwsRole({
+    roleArn,
+    externalId,
+    mode: decision.mode,
+    accessKeyId: usesKey ? accessKeyId : null,
+    secretAccessKey: usesKey ? secretAccessKey : null,
+  });
+
+  // Never the external ID, the key, or AWS's own error text.
+  await recordAuditEvent({
+    action: "credential.test",
+    actorId: gate.userId,
+    actorEmail: gate.email,
+    actorRole: gate.role,
+    engagementId,
+    targetType: "CloudCredential",
+    targetId,
+    outcome: result.ok ? "success" : "failure",
+    metadata: {
+      platform: "AWS",
+      awsAuthMode: decision.mode,
+      awsRoleArn: roleArn,
+      errorCategory: result.ok ? null : result.category,
+    },
+  });
+
+  if (!result.ok) return { ok: false, error: result.error };
+  // Security review F3: in appliance mode the caller account is the
+  // appliance's own AWS account — shown to admins only. With a key it is the
+  // key owner's account, which the user supplied.
+  const showCaller = usesKey || gate.role === "ADMIN";
+  return {
+    ok: true,
+    callerAccount: showCaller ? result.callerAccount : undefined,
+    assumedRoleArn: result.assumedRoleArn,
+  };
 }

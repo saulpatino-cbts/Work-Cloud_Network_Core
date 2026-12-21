@@ -40,6 +40,15 @@ from request_body_limit import RequestBodyLimitMiddleware
 
 from cna.api_errors import sanitize_downstream_error
 from cna.api_status import Outcome, status_for
+from cna.core.auth import (
+    API_AWS_CREDENTIAL_SOURCES,
+    AWS_TEST_CONNECTION_SESSION_NAME,
+    AWS_TEST_CONNECTION_SESSION_SECONDS,
+    AwsCredentialSource,
+    CredentialSourceError,
+    parse_aws_role_arn,
+    validate_aws_credential_source,
+)
 from cna.core.finding_taxonomy import classify_traffic_direction
 from cna.core.logging_config import JSONFormatter
 from cna.core.persistence import EngagementStore
@@ -1842,32 +1851,122 @@ def test_connection(request: TestConnectionRequest) -> dict:
         ) from None
 
 
+# Prefix on a /discovery/start 422 for a stored AWS credential (review R3): the
+# strict validator now also applies to rows saved before it existed, so the
+# message tells the operator the row itself needs re-saving, not the request.
+STORED_AWS_CREDENTIAL_REFUSED_PREFIX = "Re-save this AWS credential on Cloud Credentials:"
+# Progress-log note when the hosting account was skipped (review R1).
+AWS_OWN_ACCOUNT_NOT_ASSESSED_NOTE = (
+    "The appliance's own hosting account is not assessed in appliance-identity "
+    "mode; add an access-key credential for it if it is in scope."
+)
+
+
 class AwsTestConnectionRequest(BaseModel):
     role_arn: str
     external_id: str | None = None
-    access_key_id: str
-    secret_access_key: str  # plaintext — decrypted by web layer
+    # Board CORE #193. Defaults to ACCESS_KEY so a web tier that predates the
+    # field keeps its behaviour; the value is validated, never inferred.
+    auth_mode: AwsCredentialSource = AwsCredentialSource.ACCESS_KEY
+    access_key_id: str | None = None
+    secret_access_key: str | None = None  # plaintext — decrypted by web layer
+
+
+def _refuse_aws_credential_source(
+    source: AwsCredentialSource,
+    *,
+    role_arn: str,
+    access_key_id: str | None,
+    secret_access_key: str | None,
+    external_id: str | None,
+    detail_prefix: str | None,
+) -> None:
+    """422 unless ``source`` is an API mode and its inputs match it exactly.
+
+    The 422 detail is the refusal plus its remediation, so it says what to
+    fix; ``detail_prefix`` (when given) says where.
+
+    The server enforces the mode — never the client: ``APPLIANCE_IDENTITY``
+    is refused unless this container's ``CNA_APPLIANCE_CLOUD`` is ``aws`` and
+    the ExternalId is one this appliance generated, ``AMBIENT`` (the CLI's) is
+    never accepted here, a key sent with a keyless mode is refused rather than
+    ignored, and ``role_arn`` must be a strict IAM role ARN (cna.core.auth).
+    """
+
+    def refuse(message: str) -> HTTPException:
+        detail = f"{detail_prefix} {message}" if detail_prefix else message
+        return HTTPException(status_code=status_for(Outcome.INVALID_REQUEST), detail=detail)
+
+    if source not in API_AWS_CREDENTIAL_SOURCES:
+        raise refuse(f"AWS credential mode {source.value} is not accepted by the API.")
+    try:
+        parse_aws_role_arn(role_arn)
+        validate_aws_credential_source(
+            source,
+            access_key_id=access_key_id,
+            secret_access_key=secret_access_key,
+            external_id=external_id,
+        )
+    except CredentialSourceError as exc:
+        # The message names the mode and the missing input, never a value.
+        raise refuse(f"{exc} {exc.remediation}".strip()) from None
 
 
 @app.post("/discovery/test-connection-aws")
 def test_connection_aws(request: AwsTestConnectionRequest) -> dict:
-    """Validate AWS keys and prove the CNA read-only role can be assumed.
+    """Prove the CNA read-only role can be assumed with the chosen credential source.
 
+    ACCESS_KEY: the submitted key pair calls STS. APPLIANCE_IDENTITY: this
+    container's own chain (the ECS task role) calls STS with no static key,
+    and the role is refused first (409) when it is in the appliance's own
+    account or can be assumed WITHOUT the ExternalId (review F2).
     Plain ``def`` on purpose (T-705): boto3 blocks; see ``test_connection``.
     """
+    _refuse_aws_credential_source(
+        request.auth_mode,
+        role_arn=request.role_arn,
+        access_key_id=request.access_key_id,
+        secret_access_key=request.secret_access_key,
+        external_id=request.external_id,
+        detail_prefix=None,
+    )
     try:
         import boto3  # lazy: keeps Azure-only deployments importable without boto3
 
-        session = boto3.Session(
-            aws_access_key_id=request.access_key_id,
-            aws_secret_access_key=request.secret_access_key,
+        # Lazy for the same reason: the module imports boto3.
+        from cna.modules.network.discovery.aws_discovery import (
+            TRUST_REFUSAL_CATEGORIES,
+            AwsAssumeRoleError,
+            refuse_unsafe_appliance_trust,
         )
+
+        if request.auth_mode is AwsCredentialSource.ACCESS_KEY:
+            session = boto3.Session(
+                aws_access_key_id=request.access_key_id,
+                aws_secret_access_key=request.secret_access_key,
+            )
+        else:
+            session = boto3.Session()
         sts = session.client("sts")
         identity = sts.get_caller_identity()
+        if request.auth_mode is AwsCredentialSource.APPLIANCE_IDENTITY:
+            try:
+                refuse_unsafe_appliance_trust(
+                    session,
+                    parse_aws_role_arn(request.role_arn),
+                    own_account_id=identity["Account"],
+                )
+            except AwsAssumeRoleError as refusal:
+                if refusal.category not in TRUST_REFUSAL_CATEGORIES:
+                    raise
+                # The message names the operator's role ARN and the fix only.
+                raise HTTPException(
+                    status_code=status_for(Outcome.CONFLICT), detail=str(refusal)
+                ) from None
         kwargs: dict[str, Any] = {
             "RoleArn": request.role_arn,
-            "RoleSessionName": "CNA-TestConnection",
-            "DurationSeconds": 900,
+            "RoleSessionName": AWS_TEST_CONNECTION_SESSION_NAME,
+            "DurationSeconds": AWS_TEST_CONNECTION_SESSION_SECONDS,
         }
         if request.external_id:
             kwargs["ExternalId"] = request.external_id
@@ -1877,6 +1976,8 @@ def test_connection_aws(request: AwsTestConnectionRequest) -> dict:
             "caller_account": identity["Account"],
             "assumed_role_arn": assumed["AssumedRoleUser"]["Arn"],
         }
+    except HTTPException:
+        raise  # the 409 trust refusal above: already client-safe
     except Exception as exc:
         # Raw AWS SDK detail is logged server-side; the caller gets a
         # sanitized, category-level message with no raw text (Requirement 2.3).
@@ -1903,6 +2004,8 @@ class DiscoveryStartRequest(BaseModel):
     aws_role_arn: str | None = None
     aws_external_id: str | None = None
     aws_regions: list[str] = []
+    # Board CORE #193; ACCESS_KEY when absent, for a web tier that predates it.
+    aws_auth_mode: AwsCredentialSource = AwsCredentialSource.ACCESS_KEY
     aws_access_key_id: str | None = None
     aws_secret_access_key: str | None = None  # plaintext — decrypted by web layer
 
@@ -1917,11 +2020,14 @@ def start_discovery(request: DiscoveryStartRequest, background_tasks: Background
                 status_code=status_for(Outcome.INVALID_REQUEST),
                 detail="aws_role_arn is required for AWS discovery",
             )
-        if not request.aws_access_key_id or not request.aws_secret_access_key:
-            raise HTTPException(
-                status_code=status_for(Outcome.INVALID_REQUEST),
-                detail="aws_access_key_id and aws_secret_access_key are required for AWS discovery",
-            )
+        _refuse_aws_credential_source(
+            request.aws_auth_mode,
+            role_arn=request.aws_role_arn,
+            access_key_id=request.aws_access_key_id,
+            secret_access_key=request.aws_secret_access_key,
+            external_id=request.aws_external_id,
+            detail_prefix=STORED_AWS_CREDENTIAL_REFUSED_PREFIX,
+        )
         _update_job(request.job_id, status="RUNNING", startedAt=datetime.now(UTC))
         background_tasks.add_task(_run_aws_discovery, request)
         return {"job_id": request.job_id, "status": "RUNNING"}
@@ -2126,6 +2232,7 @@ def _run_aws_discovery(request: DiscoveryStartRequest) -> None:
         # Lazy: keeps Azure-only deployments importable without boto3.
         from cna.ai_engine.analysis_engine import AnalysisEngine, AnalysisOptions
         from cna.modules.network.discovery.aws_discovery import (
+            OWN_ACCOUNT_REFUSED,
             AWSDiscovery,
         )
         from cna.modules.network.discovery.aws_discovery import (
@@ -2140,11 +2247,13 @@ def _run_aws_discovery(request: DiscoveryStartRequest) -> None:
             org_role_arn=request.aws_role_arn,  # type: ignore[arg-type]  # validated at the endpoint
             external_id=request.aws_external_id,
             regions=request.aws_regions,
+            credential_source=request.aws_auth_mode,
             access_key_id=request.aws_access_key_id,
             secret_access_key=request.aws_secret_access_key,
         )
 
         _log(f"Role: {request.aws_role_arn}")
+        _log(f"Credential source: {request.aws_auth_mode.value}")
         if request.aws_regions:
             _log(
                 f"Targeting {len(request.aws_regions)} region(s): {', '.join(request.aws_regions)}"
@@ -2162,6 +2271,12 @@ def _run_aws_discovery(request: DiscoveryStartRequest) -> None:
             f"Scanned {len(topology.regions)} region(s) across "
             f"{len(topology.accounts)} account(s)" + (f" — {blocked} blocked." if blocked else ".")
         )
+        # Review R1: every account not entered is named, with its category.
+        # The list also travels in topologyJson (AWSTopology.skipped_accounts).
+        for skipped in topology.skipped_accounts:
+            _log(f"Skipped AWS account {skipped.account_id} ({skipped.reason}).")
+        if any(s.reason == OWN_ACCOUNT_REFUSED for s in topology.skipped_accounts):
+            _log(AWS_OWN_ACCOUNT_NOT_ASSESSED_NOTE)
 
         _log("Running analysis rules…")
         engine = AnalysisEngine(

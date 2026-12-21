@@ -22,10 +22,25 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass, field
+from datetime import datetime
+from functools import cached_property
 
 import boto3
 import botocore.exceptions
+import botocore.session
+from botocore.credentials import CredentialProvider, CredentialResolver, RefreshableCredentials
 
+from cna.core.auth import (
+    AWS_DISCOVERY_SESSION_NAME,
+    AWS_DISCOVERY_SESSION_SECONDS,
+    AWS_TEST_CONNECTION_SESSION_SECONDS,
+    AWS_TRUST_PROBE_SESSION_NAME,
+    AwsCredentialSource,
+    AwsRoleArn,
+    parse_aws_role_arn,
+    trust_probe_external_id,
+    validate_aws_credential_source,
+)
 from cna.core.exceptions import CNAAuthError
 from cna.core.persistence import EngagementStore
 from cna.core.throttle import PaginationCursor, with_retry
@@ -37,6 +52,7 @@ from cna.core.topology_schema import (
     AWSNetworkCost,
     AWSNetworkFirewall,
     AWSRegionTopology,
+    AWSSkippedAccount,
     AWSTopology,
     AWSWAFWebACL,
     DirectConnectConnection,
@@ -57,6 +73,192 @@ from cna.core.topology_schema import (
 )
 
 logger = logging.getLogger("cna.discovery.aws")
+
+# The error codes STS and Organizations return when a policy refuses the call.
+_ACCESS_DENIED_CODES = frozenset({"AccessDenied", "AccessDeniedException"})
+
+# Categories an assume-role failure is recorded under (audit events, API
+# responses). Fixed strings, never AWS's own error text, which can carry
+# account IDs, ARNs and policy fragments from the client's account.
+ASSUME_ROLE_DENIED = "assume_role_denied"
+OWN_ACCOUNT_REFUSED = "own_account_refused"
+EXTERNAL_ID_NOT_ENFORCED = "external_id_not_enforced"
+TRUST_PROBE_FAILED = "trust_probe_failed"
+#: The categories that mean "this role is unsafe to use", not "AWS said no".
+TRUST_REFUSAL_CATEGORIES = frozenset({OWN_ACCOUNT_REFUSED, EXTERNAL_ID_NOT_ENFORCED})
+#: Category for an auth failure that carries none of the above.
+AUTH_ERROR_CATEGORY = "auth_error"
+
+# `method` label botocore records on the refreshable assumed-role credentials.
+_ASSUMED_ROLE_CREDENTIAL_METHOD = "cna-assume-role"
+
+
+class AwsAssumeRoleError(CNAAuthError):
+    """``sts:AssumeRole`` failed or was refused; ``category`` says which way.
+
+    The message names the role ARN (the operator's own input) and never
+    includes AWS's error text.
+    """
+
+    def __init__(self, message: str, *, category: str, remediation: str = ""):
+        super().__init__(message, remediation=remediation)
+        self.category = category
+
+
+def auth_error_category(exc: CNAAuthError) -> str:
+    """The audit-safe category of ``exc``."""
+    return exc.category if isinstance(exc, AwsAssumeRoleError) else AUTH_ERROR_CATEGORY
+
+
+class _FixedCredentialProvider(CredentialProvider):
+    """Hands botocore one pre-built (refreshable) credentials object."""
+
+    METHOD = _ASSUMED_ROLE_CREDENTIAL_METHOD
+
+    def __init__(self, credentials: RefreshableCredentials):
+        super().__init__()
+        self._credentials = credentials
+
+    def load(self) -> RefreshableCredentials:
+        return self._credentials
+
+
+def caller_account_id(session: boto3.Session) -> str:
+    """The account ``session``'s identity belongs to (``sts:GetCallerIdentity``)."""
+    return with_retry()(session.client("sts").get_caller_identity)()["Account"]
+
+
+def refuse_unsafe_appliance_trust(
+    assumer: boto3.Session, role: AwsRoleArn, *, own_account_id: str
+) -> None:
+    """Refuse a role the appliance identity must never assume (CORE #193 review F2, R2).
+
+    1. A role in the appliance's own account: the task role's own account is
+       not a client, and its roles may trust the task role for other reasons.
+    2. A role the appliance can assume WITHOUT the ExternalId: its trust policy
+       lacks the ``sts:ExternalId`` condition, so any engagement on this
+       appliance — not just this one — could have it assumed (confused deputy).
+    3. A role the appliance can assume with a random, well-formed but WRONG
+       ``cna-...`` ExternalId: the condition matches a pattern (``StringLike``
+       ``"*"`` or ``"cna-*"``), not this credential's value, which is the same
+       confused deputy.
+
+    Probes 2 and 3 call ``sts:AssumeRole`` under
+    :data:`AWS_TRUST_PROBE_SESSION_NAME`: ``AccessDenied`` is the healthy
+    answer; success refuses; any other error fails closed.
+
+    Raises:
+        AwsAssumeRoleError: category :data:`OWN_ACCOUNT_REFUSED`,
+            :data:`EXTERNAL_ID_NOT_ENFORCED` or :data:`TRUST_PROBE_FAILED`.
+    """
+    if role.account_id == own_account_id:
+        raise AwsAssumeRoleError(
+            f"{role} is in this appliance's own AWS account; refusing to assume it.",
+            category=OWN_ACCOUNT_REFUSED,
+            remediation="Use the scanner role in the client's account. The appliance's "
+            "hosting account is not assessed in appliance-identity mode; use an "
+            "access-key credential for it.",
+        )
+    sts = assumer.client("sts")
+    probes: tuple[tuple[str | None, str], ...] = (
+        (None, f"{role} trusts this appliance without an sts:ExternalId condition"),
+        (
+            trust_probe_external_id(),
+            f"{role} accepts an external ID other than this credential's "
+            "(a wildcard sts:ExternalId condition)",
+        ),
+    )
+    for probe_external_id, accepted in probes:
+        params: dict[str, str | int] = {
+            "RoleArn": str(role),
+            "RoleSessionName": AWS_TRUST_PROBE_SESSION_NAME,
+            "DurationSeconds": AWS_TEST_CONNECTION_SESSION_SECONDS,
+        }
+        if probe_external_id is not None:
+            params["ExternalId"] = probe_external_id
+        try:
+            sts.assume_role(**params)
+        except botocore.exceptions.ClientError as e:
+            if e.response["Error"]["Code"] in _ACCESS_DENIED_CODES:
+                continue
+            logger.warning("ExternalId probe for %s failed: %s", role, e.response["Error"]["Code"])
+            raise AwsAssumeRoleError(
+                f"Could not verify that {role} requires the external ID; refusing to use it.",
+                category=TRUST_PROBE_FAILED,
+                remediation="Retry; if it persists, check STS availability from the appliance.",
+            ) from e
+        raise AwsAssumeRoleError(
+            f"{accepted}; refusing to use it.",
+            category=EXTERNAL_ID_NOT_ENFORCED,
+            remediation="Use StringEquals on sts:ExternalId with exactly the external ID "
+            "shown on the credential form.",
+        )
+
+
+def _expiry_text(expiration: datetime | str) -> str:
+    return expiration.isoformat() if isinstance(expiration, datetime) else expiration
+
+
+def assume_role_session(
+    base: boto3.Session,
+    role_arn: str,
+    *,
+    external_id: str | None,
+    session_name: str = AWS_DISCOVERY_SESSION_NAME,
+    duration_seconds: int = AWS_DISCOVERY_SESSION_SECONDS,
+) -> boto3.Session:
+    """A session for ``role_arn`` that re-assumes the role before it expires.
+
+    STS caps a role session at an hour when chained, and discovery of a large
+    organization runs longer. botocore's ``RefreshableCredentials`` calls
+    ``refresh`` (here: ``sts:AssumeRole`` again from ``base``, with the same
+    ExternalId) inside its refresh window, so long discovery keeps working.
+    ``base`` is kept live — not frozen — so a refreshing ``base`` (the ECS task
+    role) keeps refreshing too.
+
+    Raises:
+        AwsAssumeRoleError: category :data:`ASSUME_ROLE_DENIED` when STS
+            refuses; other client errors propagate unchanged.
+    """
+    sts = base.client("sts")
+    params: dict[str, str | int] = {
+        "RoleArn": role_arn,
+        "RoleSessionName": session_name,
+        "DurationSeconds": duration_seconds,
+    }
+    if external_id:
+        params["ExternalId"] = external_id
+
+    def fetch() -> dict[str, str]:
+        try:
+            creds = sts.assume_role(**params)["Credentials"]
+        except botocore.exceptions.ClientError as e:
+            code = e.response["Error"]["Code"]
+            if code in _ACCESS_DENIED_CODES:
+                logger.warning("AssumeRole denied for %s (%s)", role_arn, code)
+                raise AwsAssumeRoleError(
+                    f"AssumeRole failed for {role_arn}: access denied.",
+                    category=ASSUME_ROLE_DENIED,
+                    remediation="Check the role's trust policy names this identity and, "
+                    "when set, the external ID.",
+                ) from e
+            raise
+        return {
+            "access_key": creds["AccessKeyId"],
+            "secret_key": creds["SecretAccessKey"],
+            "token": creds["SessionToken"],
+            "expiry_time": _expiry_text(creds["Expiration"]),
+        }
+
+    credentials = RefreshableCredentials.create_from_metadata(
+        metadata=fetch(), refresh_using=fetch, method=_ASSUMED_ROLE_CREDENTIAL_METHOD
+    )
+    core = botocore.session.get_session()
+    core.register_component(
+        "credential_provider", CredentialResolver(providers=[_FixedCredentialProvider(credentials)])
+    )
+    return boto3.Session(botocore_session=core)
+
 
 # Regions to skip by default (opt-in regions that require explicit enablement)
 _OPT_IN_REGIONS = {
@@ -114,6 +316,15 @@ def _associated_route_table_ids(attachments: list[TGWAttachment]) -> list[str]:
 @dataclass
 class DiscoveryOptions:
     org_role_arn: str  # arn:aws:iam::MGMT:role/CNA-ReadOnly
+    # Which identity calls sts:AssumeRole — no default, so every caller (the
+    # CLI, the API) states it; see cna.core.auth.
+    # AMBIENT (the CLI): the operator's own chain is the management session.
+    # ACCESS_KEY: the key below is the management session (an Azure-hosted
+    # appliance, which has no AWS identity). APPLIANCE_IDENTITY: the
+    # container's own chain (ECS task role) assumes `org_role_arn` for the
+    # management session and the per-account roles directly; no key at all.
+    # A key with a keyless source, or no key with ACCESS_KEY, is refused.
+    credential_source: AwsCredentialSource
     external_id: str | None = None
     regions: list[str] = field(default_factory=list)  # empty = all enabled regions
     account_ids: list[str] = field(default_factory=list)  # empty = all org accounts
@@ -126,10 +337,7 @@ class DiscoveryOptions:
     # aws-cn partitions can override it — us-east-1 does not exist in either.
     # It is a last resort: see AWSDiscovery._region_for_region_lookup().
     region_lookup_endpoint: str = "us-east-1"
-    # Explicit management-account credentials. The CLI leaves these unset and
-    # relies on the ambient credential chain (env vars, shared config, IMDS);
-    # the web/API path must pass them, because the API container runs outside
-    # AWS and has no ambient chain to fall back on.
+    # Explicit management-account credentials, used only with ACCESS_KEY.
     access_key_id: str | None = None
     secret_access_key: str | None = None
     session_token: str | None = None
@@ -167,6 +375,19 @@ class AWSDiscovery:
         self.store = store
         self.opts = options
         self._mgmt_session: boto3.Session | None = None
+        # The identity every per-account scanner role trusts. The management
+        # session in AMBIENT / ACCESS_KEY mode; the container's own chain in
+        # APPLIANCE_IDENTITY mode, where the management session is itself an
+        # assumed role. Set by `run()`.
+        self._assumer_session: boto3.Session | None = None
+        # APPLIANCE_IDENTITY only: the task role's own account, which no
+        # assumed role may belong to. Set by `run()`.
+        self._appliance_account_id: str | None = None
+
+    @cached_property
+    def _org_role(self) -> AwsRoleArn:
+        """``opts.org_role_arn``, parsed strictly; member ARNs derive from it."""
+        return parse_aws_role_arn(self.opts.org_role_arn)
 
     @property
     def _mgmt(self) -> boto3.Session:
@@ -185,34 +406,79 @@ class AWSDiscovery:
             )
         return self._mgmt_session
 
+    @property
+    def _assumer(self) -> boto3.Session:
+        """The session that calls ``sts:AssumeRole`` for each member account.
+
+        Outside APPLIANCE_IDENTITY mode it is the management session itself.
+        In that mode it must have been set by ``run()`` — reusing the assumed
+        management session there would chain roles under an identity the
+        member accounts do not trust, so a missing one is an error.
+        """
+        if self._assumer_session is not None:
+            return self._assumer_session
+        if self.opts.credential_source is AwsCredentialSource.APPLIANCE_IDENTITY:
+            raise RuntimeError(
+                "Appliance identity session not established — call run() before "
+                "per-account discovery helpers."
+            )
+        return self._mgmt
+
     # ------------------------------------------------------------------ setup
 
-    def _assume_role(self, account_id: str, role_name: str) -> boto3.Session:
-        """Assume the CNA read-only role in a member account."""
-        role_arn = f"arn:aws:iam::{account_id}:role/{role_name}"
-        sts = self._mgmt.client("sts")
-        try:
-            kwargs = {
-                "RoleArn": role_arn,
-                "RoleSessionName": "CNA-Discovery",
-                "DurationSeconds": 3600,
-            }
-            if self.opts.external_id:
-                kwargs["ExternalId"] = self.opts.external_id
-            resp = sts.assume_role(**kwargs)
-            creds = resp["Credentials"]
-            return boto3.Session(
-                aws_access_key_id=creds["AccessKeyId"],
-                aws_secret_access_key=creds["SecretAccessKey"],
-                aws_session_token=creds["SessionToken"],
+    def _assume_role_arn(self, base: boto3.Session, role: AwsRoleArn) -> boto3.Session:
+        """A refreshing session for ``role``, assumed from ``base`` with the ExternalId.
+
+        In APPLIANCE_IDENTITY mode the role is first checked by
+        :func:`refuse_unsafe_appliance_trust` — every role, every time.
+        """
+        if self.opts.credential_source is AwsCredentialSource.APPLIANCE_IDENTITY:
+            if self._appliance_account_id is None:
+                raise RuntimeError(
+                    "Appliance identity account not established — call run() before "
+                    "per-account discovery helpers."
+                )
+            refuse_unsafe_appliance_trust(base, role, own_account_id=self._appliance_account_id)
+        return assume_role_session(base, str(role), external_id=self.opts.external_id)
+
+    def _assume_role(self, account_id: str) -> boto3.Session:
+        """Assume the CNA read-only role in a member account.
+
+        The member role keeps ``org_role_arn``'s partition and path: only the
+        account changes (an ``aws-us-gov`` or pathed role stays one).
+        """
+        return self._assume_role_arn(self._assumer, self._org_role.in_account(account_id))
+
+    def _establish_sessions(self) -> None:
+        """Build the management and assumer sessions for the configured source.
+
+        Validation runs first, so a mismatched source fails before any
+        credential is read — there is no path from one source to another.
+        """
+        opts = self.opts
+        validate_aws_credential_source(
+            opts.credential_source,
+            access_key_id=opts.access_key_id,
+            secret_access_key=opts.secret_access_key,
+            external_id=opts.external_id,
+        )
+        org_role = self._org_role  # parse before any session exists
+        if opts.credential_source is AwsCredentialSource.ACCESS_KEY:
+            self._mgmt_session = boto3.Session(
+                aws_access_key_id=opts.access_key_id,
+                aws_secret_access_key=opts.secret_access_key,
+                aws_session_token=opts.session_token,
             )
-        except botocore.exceptions.ClientError as e:
-            code = e.response["Error"]["Code"]
-            if code in ("AccessDenied", "AccessDeniedException"):
-                raise CNAAuthError(
-                    f"AssumeRole failed for {role_arn}: {e.response['Error']['Message']}"
-                ) from e
-            raise
+            self._assumer_session = self._mgmt_session
+        elif opts.credential_source is AwsCredentialSource.APPLIANCE_IDENTITY:
+            # boto3's default chain; on ECS, the task role via the container
+            # credentials endpoint. No static key is passed, by construction.
+            self._assumer_session = boto3.Session()
+            self._appliance_account_id = caller_account_id(self._assumer_session)
+            self._mgmt_session = self._assume_role_arn(self._assumer_session, org_role)
+        else:
+            self._mgmt_session = boto3.Session()
+            self._assumer_session = self._mgmt_session
 
     def _list_org_accounts(self) -> list[AWSAccount]:
         """List all accounts in the AWS Organization from the management account."""
@@ -232,6 +498,18 @@ class AWSDiscovery:
                         "Discovering management account only."
                     )
                     break
+                if (
+                    self.opts.credential_source is AwsCredentialSource.APPLIANCE_IDENTITY
+                    and e.response["Error"]["Code"] in _ACCESS_DENIED_CODES
+                ):
+                    # The assumed scanner role, not a scanner user, lists the
+                    # accounts in this mode. Fail closed rather than silently
+                    # narrowing the assessment to one account.
+                    raise CNAAuthError(
+                        f"{self.opts.org_role_arn} may not call organizations:ListAccounts.",
+                        remediation="Grant organizations:ListAccounts to the scanner role "
+                        "in the management account (appliance-identity mode).",
+                    ) from e
                 raise
             for a in resp.get("Accounts", []):
                 if a["Status"] != "ACTIVE":
@@ -911,7 +1189,6 @@ class AWSDiscovery:
     def _discover_account(
         self,
         account,
-        role_name: str,
         topology: AWSTopology,
         engagement_id: str,
     ) -> None:
@@ -936,9 +1213,15 @@ class AWSDiscovery:
             if account.is_management_account:
                 acct_session = self._mgmt
             else:
-                acct_session = self._assume_role(account_id, role_name)
+                acct_session = self._assume_role(account_id)
         except CNAAuthError as e:
-            logger.error("Cannot access account %s: %s", account_id, e)
+            category = auth_error_category(e)
+            logger.error("Cannot access account %s: %s", account_id, category)
+            # Reported on the result, not just logged (review R1): a refused
+            # or denied account must never vanish from the job's outcome.
+            topology.skipped_accounts.append(
+                AWSSkippedAccount(account_id=account_id, reason=category)
+            )
             # `cloud` travels inside the event dict: write_audit_event takes
             # (engagement_id, event) only, and passing "aws" positionally bound
             # it to `event`, so the following keyword raised TypeError — in the
@@ -949,7 +1232,8 @@ class AWSDiscovery:
                     "type": "access_denied",
                     "cloud": "aws",
                     "account": account_id,
-                    "error": str(e),
+                    # A fixed category, never AWS's message (review F8).
+                    "error_code": category,
                 },
             )
             return
@@ -997,17 +1281,10 @@ class AWSDiscovery:
             )
         logger.info("[%s] AWS discovery starting", engagement_id)
 
-        # 1. Establish management account session — explicit credentials when
-        # the caller supplied them, otherwise the ambient chain.
-        if self.opts.access_key_id:
-            self._mgmt_session = boto3.Session(
-                aws_access_key_id=self.opts.access_key_id,
-                aws_secret_access_key=self.opts.secret_access_key,
-                aws_session_token=self.opts.session_token,
-            )
-        else:
-            self._mgmt_session = boto3.Session()
-        identity = with_retry()(self._mgmt_session.client("sts").get_caller_identity)()
+        # 1. Establish the management (and assumer) session for the
+        # configured credential source — see cna.core.auth.
+        self._establish_sessions()
+        identity = with_retry()(self._mgmt.client("sts").get_caller_identity)()
         mgmt_account_id = identity["Account"]
         logger.info("Management account: %s", mgmt_account_id)
 
@@ -1035,9 +1312,8 @@ class AWSDiscovery:
         )
 
         # 3. Discover each account
-        role_name = self.opts.org_role_arn.split("/")[-1]  # extract role name from ARN
         for account in accounts:
-            self._discover_account(account, role_name, topology, engagement_id)
+            self._discover_account(account, topology, engagement_id)
 
         logger.info(
             "[%s] AWS discovery complete. %d regions collected.",

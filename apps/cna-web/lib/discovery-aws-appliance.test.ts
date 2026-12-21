@@ -1,0 +1,153 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+/**
+ * Board CORE #193 (security review F1/F2): discovery uses an appliance-identity
+ * credential only after it passed Test and save, and sends only the external
+ * ID the appliance generated — never the access-key mode's client-chosen one.
+ */
+
+const mocks = vi.hoisted(() => ({
+  findUnique: vi.fn(),
+  findMany: vi.fn(),
+  jobCreate: vi.fn(),
+  jobUpdate: vi.fn(),
+  transaction: vi.fn(),
+  fetch: vi.fn(),
+}));
+
+vi.mock("@/lib/prisma", () => ({
+  prisma: {
+    cloudCredential: { findUnique: mocks.findUnique, findMany: mocks.findMany },
+    discoveryJob: { create: mocks.jobCreate, update: mocks.jobUpdate },
+    $transaction: mocks.transaction,
+  },
+}));
+vi.mock("@/lib/engagement-authz", () => ({
+  authorizeEngagement: vi.fn().mockResolvedValue({ ok: true, userId: "u1", email: null, role: "CONSULTANT" }),
+  denialMessage: () => "denied",
+}));
+vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: vi.fn().mockResolvedValue(true) }));
+vi.mock("@/lib/crypto", () => ({ decrypt: (v: string) => v }));
+vi.mock("@/lib/dedupe-findings", () => ({ dedupeDiscoveryFindings: vi.fn() }));
+vi.mock("@/lib/api-client", () => ({ apiHeaders: (h: Record<string, string>) => h }));
+vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
+
+import { startAllDiscovery, startDiscovery } from "@/app/(dashboard)/engagements/[id]/discovery/actions";
+
+const ENGAGEMENT = "eng1";
+const GENERATED = `cna-${ENGAGEMENT}-${"a".repeat(32)}`;
+const APPLIANCE = {
+  id: "cred-1",
+  engagementId: ENGAGEMENT,
+  platform: "AWS",
+  label: "Client AWS",
+  awsAuthMode: "APPLIANCE_IDENTITY",
+  awsRoleArn: "arn:aws:iam::000000000000:role/CNA-ReadOnly",
+  awsRegions: [],
+  awsExternalId: "stale-user-value",
+  awsApplianceExternalId: GENERATED,
+  awsVerifiedAt: new Date(0),
+  awsAccessKeyId: null,
+  awsSecretEnc: null,
+};
+
+function form(): FormData {
+  const fd = new FormData();
+  fd.set("engagementId", ENGAGEMENT);
+  fd.set("credentialId", APPLIANCE.id);
+  return fd;
+}
+
+beforeEach(() => {
+  for (const m of Object.values(mocks)) m.mockReset();
+  mocks.jobCreate.mockResolvedValue({ id: "job-1" });
+  mocks.transaction.mockImplementation(async (ops: unknown[]) => Promise.all(ops));
+  mocks.fetch.mockResolvedValue({ ok: true, text: async () => "" });
+  vi.stubGlobal("fetch", mocks.fetch);
+  vi.stubEnv("CNA_API_INTERNAL_URL", "http://api.internal");
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+});
+
+/** Opaque stand-in for a sealed access-key blob; never decrypted in these tests. */
+const SEALED_KEY_FIXTURE = "sealed-fixture";
+/** The shape of the API's review-R3 422 detail for a non-conforming stored row. */
+const REFUSAL =
+  "Re-save this AWS credential on Cloud Credentials: Role ARN is not a valid IAM role ARN. Copy the role ARN from the IAM console.";
+
+describe("startDiscovery with appliance identity", () => {
+  it("sends the generated external ID and no key", async () => {
+    mocks.findUnique.mockResolvedValue(APPLIANCE);
+    expect(await startDiscovery(null, form())).toEqual({ jobId: "job-1" });
+    const body = JSON.parse(mocks.fetch.mock.calls[0][1].body);
+    expect(body).toMatchObject({
+      aws_auth_mode: "APPLIANCE_IDENTITY",
+      aws_external_id: GENERATED,
+      aws_access_key_id: null,
+      aws_secret_access_key: null,
+    });
+  });
+
+  it("refuses a credential that has not passed Test and save", async () => {
+    mocks.findUnique.mockResolvedValue({ ...APPLIANCE, awsVerifiedAt: null });
+    const result = await startDiscovery(null, form());
+    expect(result.error).toMatch(/Test and save/);
+    expect(mocks.jobCreate).not.toHaveBeenCalled();
+    expect(mocks.fetch).not.toHaveBeenCalled();
+  });
+
+  it("keeps sending the client-chosen external ID for an access-key credential", async () => {
+    mocks.findUnique.mockResolvedValue({
+      ...APPLIANCE, awsAuthMode: "ACCESS_KEY", awsApplianceExternalId: null, awsVerifiedAt: null,
+      awsExternalId: "client-ext", awsAccessKeyId: "k", awsSecretEnc: SEALED_KEY_FIXTURE,
+    });
+    await startDiscovery(null, form());
+    const body = JSON.parse(mocks.fetch.mock.calls[0][1].body);
+    expect(body).toMatchObject({ aws_auth_mode: "ACCESS_KEY", aws_external_id: "client-ext" });
+  });
+
+  it("shows what to re-save when the API refuses a stored credential (422)", async () => {
+    mocks.findUnique.mockResolvedValue(APPLIANCE);
+    mocks.fetch.mockResolvedValue({ ok: false, status: 422, text: async () => JSON.stringify({ detail: REFUSAL }) });
+    const result = await startDiscovery(null, form());
+    expect(result.error).toContain("Re-save this AWS credential");
+    expect(result.error).toContain("Copy the role ARN");
+    expect(mocks.jobUpdate.mock.calls[0][0].data.errorMessage).toBe(result.error);
+  });
+});
+
+describe("startAllDiscovery with appliance identity", () => {
+  it("skips unverified appliance-identity credentials", async () => {
+    const unverified = { ...APPLIANCE, id: "cred-2", label: "Pending AWS", awsVerifiedAt: null };
+    mocks.findMany.mockResolvedValue([APPLIANCE, unverified]);
+    // Review R4: the skipped label is returned and logged, not dropped silently.
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(await startAllDiscovery(ENGAGEMENT)).toEqual({ started: 1, skippedUnverified: ["Pending AWS"] });
+    expect(warn.mock.calls[0][1]).toEqual(["Pending AWS"]);
+    warn.mockRestore();
+    expect(mocks.jobCreate).toHaveBeenCalledTimes(1);
+    expect(mocks.jobCreate.mock.calls[0][0].data.credentialId).toBe("cred-1");
+  });
+
+  it("starts nothing when every credential is unverified", async () => {
+    mocks.findMany.mockResolvedValue([{ ...APPLIANCE, awsVerifiedAt: null }]);
+    const result = await startAllDiscovery(ENGAGEMENT);
+    expect(result.error).toMatch(/Test and save/);
+    expect(result.error).toContain("Client AWS");
+    expect(result.skippedUnverified).toEqual(["Client AWS"]);
+    expect(mocks.fetch).not.toHaveBeenCalled();
+  });
+
+  it("records what to re-save on a job the API refused (422)", async () => {
+    mocks.findMany.mockResolvedValue([APPLIANCE]);
+    mocks.fetch.mockResolvedValue({ ok: false, status: 422, text: async () => JSON.stringify({ detail: REFUSAL }) });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    await startAllDiscovery(ENGAGEMENT);
+    error.mockRestore();
+    const failed = mocks.jobUpdate.mock.calls.map((c) => c[0].data.errorMessage);
+    expect(failed.every((m: string) => m.includes("Re-save this AWS credential"))).toBe(true);
+  });
+});

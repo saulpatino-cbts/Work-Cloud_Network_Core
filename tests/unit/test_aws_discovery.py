@@ -17,20 +17,40 @@ Tests cover:
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
 
+import boto3
 import botocore.exceptions
 import pytest
 
+from cna.core.auth import (
+    APPLIANCE_CLOUD_ENV,
+    AWS_DISCOVERY_SESSION_NAME,
+    AWS_TRUST_PROBE_SESSION_NAME,
+    AwsCredentialSource,
+    CredentialSourceError,
+    is_appliance_external_id,
+)
 from cna.core.exceptions import CNAAuthError, CNARateLimitError
 from cna.core.topology_schema import (
     AttachmentType,
     AWSAccount,
     AWSRegionTopology,
+    AWSSkippedAccount,
     AWSTopology,
     PeeringState,
 )
-from cna.modules.network.discovery.aws_discovery import AWSDiscovery, DiscoveryOptions
+from cna.modules.network.discovery.aws_discovery import (
+    ASSUME_ROLE_DENIED,
+    EXTERNAL_ID_NOT_ENFORCED,
+    OWN_ACCOUNT_REFUSED,
+    TRUST_PROBE_FAILED,
+    AwsAssumeRoleError,
+    AWSDiscovery,
+    DiscoveryOptions,
+    assume_role_session,
+)
 
 MODULE = "cna.modules.network.discovery.aws_discovery"
 
@@ -47,6 +67,7 @@ def store():
 def opts():
     return DiscoveryOptions(
         org_role_arn="arn:aws:iam::123456789012:role/CNA-ReadOnly",
+        credential_source=AwsCredentialSource.AMBIENT,
         regions=["us-east-1"],
         account_ids=["123456789012"],
     )
@@ -250,12 +271,30 @@ class TestDiscoveryBlocked:
 
 class TestDiscoveryOptions:
     def test_default_options(self):
-        opts = DiscoveryOptions(org_role_arn="arn:aws:iam::123:role/R")
+        opts = DiscoveryOptions(
+            org_role_arn="arn:aws:iam::123456789012:role/R",
+            credential_source=AwsCredentialSource.AMBIENT,
+        )
         assert opts.regions == []
         assert opts.account_ids == []
         assert opts.resume is False
         assert opts.skip_opt_in_regions is True
         assert opts.max_concurrent_regions == 10
+
+    def test_credential_source_has_no_default(self):
+        """Review F9: every caller states the source; none inherits one silently."""
+        with pytest.raises(TypeError, match="credential_source"):
+            DiscoveryOptions(org_role_arn="arn:aws:iam::123456789012:role/R")  # type: ignore[call-arg]
+
+    def test_an_invalid_org_role_arn_is_refused_before_any_session(self, store):
+        opts = DiscoveryOptions(
+            org_role_arn="arn:aws:iam::123:role/R",
+            credential_source=AwsCredentialSource.AMBIENT,
+        )
+        with patch(f"{MODULE}.boto3.Session") as session_cls:
+            with pytest.raises(CredentialSourceError, match="Role ARN"):
+                AWSDiscovery(store=store, options=opts).run()
+        session_cls.assert_not_called()
 
 
 class TestRun:
@@ -334,8 +373,8 @@ class TestRun:
         assert synthesized.account_name == "management"
         assert synthesized.is_management_account is True
 
-    def test_passes_the_role_name_not_the_full_arn(self, discovery):
-        """org_role_arn is an ARN; _discover_account takes the bare role name."""
+    def test_passes_account_topology_and_engagement_only(self, discovery):
+        """Member ARNs derive from the parsed org_role_arn, not a split role name."""
         accounts = [AWSAccount(account_id="123456789012", account_name="wanted")]
         with (
             patch(f"{MODULE}.boto3.Session", return_value=self._session()),
@@ -344,7 +383,9 @@ class TestRun:
         ):
             discovery.run()
 
-        assert discover.call_args.args[1] == "CNA-ReadOnly"
+        args = discover.call_args.args
+        assert len(args) == 3
+        assert args[0].account_id == "123456789012"
 
     def test_discovers_every_account_in_the_org(self, discovery, opts):
         opts.account_ids = []
@@ -446,6 +487,7 @@ class TestRegionLookupEndpoint:
         """The point of declaring it: aws-us-gov and aws-cn callers can change it."""
         opts = DiscoveryOptions(
             org_role_arn="arn:aws-us-gov:iam::123456789012:role/CNA-ReadOnly",
+            credential_source=AwsCredentialSource.AMBIENT,
             region_lookup_endpoint="us-gov-west-1",
         )
         d = AWSDiscovery(store=store, options=opts)
@@ -487,8 +529,11 @@ class TestAccessDeniedAuditEvent:
 
         account = AWSAccount(account_id="222222222222", account_name="denied")
         topology = MagicMock()
-        with patch.object(discovery, "_assume_role", side_effect=CNAAuthError("AssumeRole failed")):
-            discovery._discover_account(account, "CNA-ReadOnly", topology, engagement_id)
+        refusal = AwsAssumeRoleError(
+            "AssumeRole failed: access denied.", category=ASSUME_ROLE_DENIED
+        )
+        with patch.object(discovery, "_assume_role", side_effect=refusal):
+            discovery._discover_account(account, topology, engagement_id)
 
         audit = store.engagement_dir(engagement_id) / store.AUDIT_LOG_FILE
         assert audit.is_file(), "access-denied path wrote no audit event"
@@ -497,7 +542,9 @@ class TestAccessDeniedAuditEvent:
         assert events[0]["type"] == "access_denied"
         assert events[0]["cloud"] == "aws", "the cloud label must survive inside the event"
         assert events[0]["account"] == "222222222222"
-        assert "AssumeRole failed" in events[0]["error"]
+        # Review F8: a fixed category, never the error text.
+        assert events[0]["error_code"] == ASSUME_ROLE_DENIED
+        assert "error" not in events[0]
         assert "timestamp" in events[0]
 
 
@@ -533,7 +580,7 @@ class TestRegionCheckpointWrite:
             patch.object(discovery, "_get_enabled_regions", return_value=["us-east-1"]),
             patch.object(discovery, "_discover_region", return_value=region_topo),
         ):
-            discovery._discover_account(account, "CNA-ReadOnly", topology, engagement_id)
+            discovery._discover_account(account, topology, engagement_id)
 
         checkpoints = sorted(
             (store.engagement_dir(engagement_id) / store.DISCOVERY_DIR).glob("*.json")
@@ -576,57 +623,92 @@ class TestMgmtSessionGuard:
         assert discovery._mgmt is discovery._mgmt_session
 
 
+# Placeholders for the temporary credentials a fake STS returns; never credentials.
+_TEMP_VALUE = "temp-placeholder"
+_TEMP_TOKEN = "temp-token-placeholder"
+
+
+def _sts_credentials(access_key: str, *, expires_in: timedelta = timedelta(hours=1)) -> dict:
+    """An ``sts:AssumeRole`` response the way the SDK returns one."""
+    return {
+        "Credentials": {
+            "AccessKeyId": access_key,
+            "SecretAccessKey": _TEMP_VALUE,
+            "SessionToken": _TEMP_TOKEN,
+            "Expiration": datetime.now(UTC) + expires_in,
+        },
+        "AssumedRoleUser": {"Arn": "arn:aws:sts::222222222222:assumed-role/CNA-ReadOnly/s"},
+    }
+
+
+def _frozen_access_key(session: boto3.Session) -> str:
+    return session.get_credentials().get_frozen_credentials().access_key
+
+
 class TestAssumeRole:
     def test_builds_session_from_returned_credentials(self, discovery):
         sts = MagicMock()
-        sts.assume_role.return_value = {
-            "Credentials": {
-                "AccessKeyId": "ASIAEXAMPLE",
-                "SecretAccessKey": "example-secret-not-real",
-                "SessionToken": "example-token-not-real",
-            }
-        }
+        sts.assume_role.return_value = _sts_credentials("ASIAEXAMPLE")
         discovery._mgmt_session.client.return_value = sts
 
-        with patch(f"{MODULE}.boto3.Session") as session_cls:
-            discovery._assume_role("222222222222", "CNA-ReadOnly")
+        session = discovery._assume_role("222222222222")
 
         kwargs = sts.assume_role.call_args.kwargs
         assert kwargs["RoleArn"] == "arn:aws:iam::222222222222:role/CNA-ReadOnly"
         assert kwargs["DurationSeconds"] == 3600
         assert "ExternalId" not in kwargs, "no external id was configured"
-        assert session_cls.call_args.kwargs["aws_access_key_id"] == "ASIAEXAMPLE"
+        assert _frozen_access_key(session) == "ASIAEXAMPLE"
+
+    def test_member_arn_keeps_the_org_roles_partition_and_path(self, store):
+        """Review F6: member ARNs come from org_role_arn's partition and path."""
+        opts = DiscoveryOptions(
+            org_role_arn="arn:aws-us-gov:iam::123456789012:role/scanners/cna/CNA-ReadOnly",
+            credential_source=AwsCredentialSource.AMBIENT,
+        )
+        d = AWSDiscovery(store=store, options=opts)
+        d._mgmt_session = MagicMock()
+        sts = d._mgmt_session.client.return_value
+        sts.assume_role.return_value = _sts_credentials("ASIAEXAMPLE")
+
+        d._assume_role("222222222222")
+
+        assert (
+            sts.assume_role.call_args.kwargs["RoleArn"]
+            == "arn:aws-us-gov:iam::222222222222:role/scanners/cna/CNA-ReadOnly"
+        )
+
+    def test_a_malformed_member_account_is_refused(self, discovery):
+        with pytest.raises(CredentialSourceError, match="12 digits"):
+            discovery._assume_role("*")
+        discovery._mgmt_session.client.assert_not_called()
 
     def test_passes_external_id_when_configured(self, store):
         opts = DiscoveryOptions(
             org_role_arn="arn:aws:iam::123456789012:role/CNA-ReadOnly",
-            external_id="shared-secret-placeholder",
+            credential_source=AwsCredentialSource.AMBIENT,
+            external_id="shared-placeholder",
         )
         d = AWSDiscovery(store=store, options=opts)
         d._mgmt_session = MagicMock()
-        sts = MagicMock()
-        sts.assume_role.return_value = {
-            "Credentials": {
-                "AccessKeyId": "a",
-                "SecretAccessKey": "b",
-                "SessionToken": "c",
-            }
-        }
-        d._mgmt_session.client.return_value = sts
+        sts = d._mgmt_session.client.return_value
+        sts.assume_role.return_value = _sts_credentials("a")
 
-        with patch(f"{MODULE}.boto3.Session"):
-            d._assume_role("222222222222", "CNA-ReadOnly")
+        d._assume_role("222222222222")
 
-        assert sts.assume_role.call_args.kwargs["ExternalId"] == "shared-secret-placeholder"
+        assert sts.assume_role.call_args.kwargs["ExternalId"] == "shared-placeholder"
 
     @pytest.mark.parametrize("code", ["AccessDenied", "AccessDeniedException"])
-    def test_access_denied_becomes_cna_auth_error(self, discovery, code):
+    def test_access_denied_becomes_a_categorised_auth_error(self, discovery, code):
         sts = MagicMock()
-        sts.assume_role.side_effect = _client_error(code, "not authorized", "AssumeRole")
+        sts.assume_role.side_effect = _client_error(
+            code, "User arn:aws:sts::999999999999:x is not authorized", "AssumeRole"
+        )
         discovery._mgmt_session.client.return_value = sts
 
-        with pytest.raises(CNAAuthError, match="AssumeRole failed"):
-            discovery._assume_role("222222222222", "CNA-ReadOnly")
+        with pytest.raises(AwsAssumeRoleError, match="AssumeRole failed") as excinfo:
+            discovery._assume_role("222222222222")
+        assert excinfo.value.category == ASSUME_ROLE_DENIED
+        assert "999999999999" not in str(excinfo.value), "AWS's text must not leak"
 
     def test_other_client_errors_propagate_unchanged(self, discovery):
         """Only the access-denied codes are translated; the rest must not be swallowed."""
@@ -635,7 +717,59 @@ class TestAssumeRole:
         discovery._mgmt_session.client.return_value = sts
 
         with pytest.raises(botocore.exceptions.ClientError):
-            discovery._assume_role("222222222222", "CNA-ReadOnly")
+            discovery._assume_role("222222222222")
+
+
+class TestAssumedSessionRefresh:
+    """Review F4: an assumed session outlives the one-hour STS credential."""
+
+    def test_near_expiry_credentials_are_re_assumed_with_the_external_id(self):
+        base = MagicMock()
+        sts = base.client.return_value
+        sts.assume_role.side_effect = [
+            # Inside botocore's mandatory refresh window: the next use refreshes.
+            _sts_credentials("ASIAFIRST", expires_in=timedelta(minutes=1)),
+            _sts_credentials("ASIASECOND"),
+        ]
+
+        session = assume_role_session(
+            base,
+            "arn:aws:iam::222222222222:role/CNA-ReadOnly",
+            external_id="cna-c1-" + "0" * 32,
+        )
+
+        assert _frozen_access_key(session) == "ASIASECOND"
+        assert sts.assume_role.call_count == 2
+        for call in sts.assume_role.call_args_list:
+            assert call.kwargs["ExternalId"] == "cna-c1-" + "0" * 32
+            assert call.kwargs["RoleArn"] == "arn:aws:iam::222222222222:role/CNA-ReadOnly"
+
+    def test_fresh_credentials_are_not_re_assumed(self):
+        base = MagicMock()
+        sts = base.client.return_value
+        sts.assume_role.return_value = _sts_credentials("ASIAFRESH")
+
+        session = assume_role_session(
+            base, "arn:aws:iam::222222222222:role/CNA-ReadOnly", external_id=None
+        )
+
+        assert _frozen_access_key(session) == "ASIAFRESH"
+        assert sts.assume_role.call_count == 1
+        assert "ExternalId" not in sts.assume_role.call_args.kwargs
+
+    def test_a_refusal_during_refresh_is_categorised(self):
+        base = MagicMock()
+        sts = base.client.return_value
+        sts.assume_role.side_effect = [
+            _sts_credentials("ASIAFIRST", expires_in=timedelta(minutes=1)),
+            _client_error("AccessDenied", "trust removed", "AssumeRole"),
+        ]
+        session = assume_role_session(
+            base, "arn:aws:iam::222222222222:role/CNA-ReadOnly", external_id=None
+        )
+        with pytest.raises(AwsAssumeRoleError) as excinfo:
+            session.get_credentials().get_frozen_credentials()
+        assert excinfo.value.category == ASSUME_ROLE_DENIED
 
 
 class TestListOrgAccounts:
@@ -695,7 +829,11 @@ class TestGetEnabledRegions:
     def test_returns_all_enabled_regions_when_none_requested(self, store):
         d = AWSDiscovery(
             store=store,
-            options=DiscoveryOptions(org_role_arn="arn:aws:iam::1:role/r", regions=[]),
+            options=DiscoveryOptions(
+                org_role_arn="arn:aws:iam::111111111111:role/r",
+                credential_source=AwsCredentialSource.AMBIENT,
+                regions=[],
+            ),
         )
         d._mgmt_session = MagicMock()
         session = self._session_returning(["us-west-2", "us-east-1"])
@@ -1309,9 +1447,7 @@ class TestDiscoverAccount:
         store.list_completed_checkpoints.return_value = ["aws_111111111111_us-east-1"]
         topology = self._topology()
 
-        discovery._discover_account(
-            AWSAccount(account_id="111111111111"), "CNA-ReadOnly", topology, "eng-1"
-        )
+        discovery._discover_account(AWSAccount(account_id="111111111111"), topology, "eng-1")
 
         assert topology.regions == []
         store.write_discovery_checkpoint.assert_not_called()
@@ -1322,7 +1458,7 @@ class TestDiscoverAccount:
             patch.object(discovery, "_assume_role") as assume,
             patch.object(discovery, "_get_enabled_regions", return_value=[]),
         ):
-            discovery._discover_account(account, "CNA-ReadOnly", self._topology(), "eng-1")
+            discovery._discover_account(account, self._topology(), "eng-1")
 
         assume.assert_not_called()
 
@@ -1332,16 +1468,17 @@ class TestDiscoverAccount:
             patch.object(discovery, "_assume_role") as assume,
             patch.object(discovery, "_get_enabled_regions", return_value=[]),
         ):
-            discovery._discover_account(account, "CNA-ReadOnly", self._topology(), "eng-1")
+            discovery._discover_account(account, self._topology(), "eng-1")
 
-        assume.assert_called_once_with("222222222222", "CNA-ReadOnly")
+        assume.assert_called_once_with("222222222222")
 
     def test_inaccessible_account_writes_one_audit_event_and_returns(self, discovery, store):
         """The T-402 regression: `cloud` travels inside the event dict, not positionally."""
         account = AWSAccount(account_id="222222222222")
         topology = self._topology()
-        with patch.object(discovery, "_assume_role", side_effect=CNAAuthError("denied")):
-            discovery._discover_account(account, "CNA-ReadOnly", topology, "eng-1")
+        raw = "User: arn:aws:sts::999999999999:assumed-role/x is not authorized"
+        with patch.object(discovery, "_assume_role", side_effect=CNAAuthError(raw)):
+            discovery._discover_account(account, topology, "eng-1")
 
         assert topology.regions == []
         args = store.write_audit_event.call_args.args
@@ -1350,6 +1487,8 @@ class TestDiscoverAccount:
         assert args[1]["type"] == "access_denied"
         assert args[1]["cloud"] == "aws"
         assert args[1]["account"] == "222222222222"
+        assert args[1]["error_code"] == "auth_error"
+        assert raw not in json.dumps(args[1])
 
     def test_writes_one_checkpoint_per_region_positionally(self, discovery, store):
         account = AWSAccount(account_id="111111111111", is_management_account=True)
@@ -1362,7 +1501,7 @@ class TestDiscoverAccount:
             ),
             patch.object(discovery, "_discover_region", return_value=region_topo),
         ):
-            discovery._discover_account(account, "CNA-ReadOnly", topology, "eng-1")
+            discovery._discover_account(account, topology, "eng-1")
 
         assert len(topology.regions) == 2
         assert store.write_discovery_checkpoint.call_count == 2
@@ -1387,6 +1526,7 @@ class TestExplicitCredentials:
         opts = DiscoveryOptions(
             org_role_arn="arn:aws:iam::123456789012:role/CNA-ReadOnly",
             account_ids=["111111111111"],
+            credential_source=AwsCredentialSource.ACCESS_KEY,
             access_key_id="AKIAEXAMPLE",
             secret_access_key="placeholder-not-real",
             session_token="placeholder-not-real",
@@ -1415,6 +1555,280 @@ class TestExplicitCredentials:
             discovery.run()
 
         session_cls.assert_called_once_with()
+
+    def test_access_key_mode_assumes_member_roles_with_the_key_session(self, store):
+        opts = DiscoveryOptions(
+            org_role_arn="arn:aws:iam::123456789012:role/CNA-ReadOnly",
+            credential_source=AwsCredentialSource.ACCESS_KEY,
+            access_key_id="AKIAEXAMPLE",
+            secret_access_key="placeholder-not-real",
+        )
+        discovery = AWSDiscovery(store=store, options=opts)
+        key_session = self._session()
+        with patch(f"{MODULE}.boto3.Session", return_value=key_session):
+            discovery._establish_sessions()
+        assert discovery._mgmt is key_session
+        assert discovery._assumer is key_session
+
+
+_ORG_ROLE = "arn:aws:iam::123456789012:role/CNA-ReadOnly"
+# The shape the web tier generates (cna-<engagement>-<32 hex>); low-entropy on purpose.
+_EXTERNAL_ID = "cna-clengagement01-" + "0" * 32
+# The task role's own account — never a client account.
+_APPLIANCE_ACCOUNT = "999999999999"
+# Client trust-policy shapes the fake STS models (see `_ambient`).
+_TRUST_STRICT = "strict"
+_TRUST_WILDCARD = "wildcard"
+_TRUST_NONE = "none"
+_REAL_SESSION = boto3.Session
+
+
+def _sessions_for(ambient: MagicMock):
+    """``boto3.Session`` stand-in: the bare default chain is ``ambient``; an
+    assumed-role session (``botocore_session=``) is built for real, so its
+    refreshable credentials can be inspected."""
+    return lambda *args, **kwargs: _REAL_SESSION(**kwargs) if kwargs else ambient
+
+
+class TestApplianceIdentity:
+    """CORE #193: the ECS task role assumes the client's scanner role; no key."""
+
+    def _opts(self, **overrides):
+        values = {
+            "org_role_arn": _ORG_ROLE,
+            "account_ids": ["111111111111"],
+            "credential_source": AwsCredentialSource.APPLIANCE_IDENTITY,
+            "external_id": _EXTERNAL_ID,
+        }
+        values.update(overrides)
+        return DiscoveryOptions(**values)
+
+    def _ambient(self, *, trust: str = _TRUST_STRICT, account: str = _APPLIANCE_ACCOUNT):
+        """The task role, against a client trust policy of the given shape.
+
+        strict: StringEquals on this credential's ExternalId (a correct trust).
+        wildcard: any ExternalId at all (StringLike "*"). none: no condition.
+        """
+        ambient = MagicMock(name="ambient")
+        sts = ambient.client.return_value
+        sts.get_caller_identity.return_value = {"Account": account}
+
+        def assume_role(**kwargs):
+            given = kwargs.get("ExternalId")
+            denied = (trust == _TRUST_STRICT and given != _EXTERNAL_ID) or (
+                trust == _TRUST_WILDCARD and given is None
+            )
+            if denied:
+                raise _client_error("AccessDenied", "not authorized", "AssumeRole")
+            return _sts_credentials("ASIATEMP")
+
+        sts.assume_role.side_effect = assume_role
+        return ambient
+
+    def _ready(self, store, monkeypatch, ambient):
+        monkeypatch.setenv(APPLIANCE_CLOUD_ENV, "aws")
+        discovery = AWSDiscovery(store=store, options=self._opts())
+        discovery._assumer_session = ambient
+        discovery._appliance_account_id = _APPLIANCE_ACCOUNT
+        discovery._mgmt_session = MagicMock(name="mgmt")
+        return discovery
+
+    def test_ambient_chain_probes_then_assumes_the_org_role_with_external_id(
+        self, store, monkeypatch
+    ):
+        monkeypatch.setenv(APPLIANCE_CLOUD_ENV, "aws")
+        discovery = AWSDiscovery(store=store, options=self._opts())
+        ambient = self._ambient()
+        with patch(f"{MODULE}.boto3.Session", side_effect=_sessions_for(ambient)) as session_cls:
+            discovery._establish_sessions()
+
+        # First call: the default chain, with no static key of any kind.
+        assert session_cls.call_args_list[0] == ((), {})
+        calls = ambient.client.return_value.assume_role.call_args_list
+        # Review F2/R2: two probes run first and are refused — no ExternalId,
+        # then a well-formed but wrong one — and only then the real assumption.
+        assert calls[0].kwargs["RoleSessionName"] == AWS_TRUST_PROBE_SESSION_NAME
+        assert "ExternalId" not in calls[0].kwargs
+        assert calls[1].kwargs["RoleSessionName"] == AWS_TRUST_PROBE_SESSION_NAME
+        assert is_appliance_external_id(calls[1].kwargs["ExternalId"])
+        assert calls[1].kwargs["ExternalId"] != _EXTERNAL_ID
+        assert calls[2].kwargs["RoleArn"] == _ORG_ROLE
+        assert calls[2].kwargs["ExternalId"] == _EXTERNAL_ID
+        assert calls[2].kwargs["RoleSessionName"] == AWS_DISCOVERY_SESSION_NAME
+        # The management session is the assumed role, not the task role.
+        assert _frozen_access_key(discovery._mgmt) == "ASIATEMP"
+        assert discovery._assumer is ambient
+        assert discovery._appliance_account_id == _APPLIANCE_ACCOUNT
+
+    def test_member_accounts_are_assumed_by_the_task_role_not_chained(self, store, monkeypatch):
+        ambient = self._ambient()
+        discovery = self._ready(store, monkeypatch, ambient)
+
+        discovery._assume_role("222222222222")
+
+        calls = ambient.client.return_value.assume_role.call_args_list
+        assert "ExternalId" not in calls[0].kwargs, "member roles are probed too"
+        assert calls[1].kwargs["ExternalId"] != _EXTERNAL_ID, "with a wrong ID too"
+        assert calls[2].kwargs["RoleArn"] == "arn:aws:iam::222222222222:role/CNA-ReadOnly"
+        assert calls[2].kwargs["ExternalId"] == _EXTERNAL_ID
+        discovery._mgmt_session.client.assert_not_called()
+
+    def test_a_role_assumable_without_the_external_id_is_refused(self, store, monkeypatch):
+        """Review F2: a trust policy with no sts:ExternalId condition is a confused deputy."""
+        ambient = self._ambient(trust=_TRUST_NONE)
+        discovery = self._ready(store, monkeypatch, ambient)
+
+        with pytest.raises(AwsAssumeRoleError, match="without an sts:ExternalId") as excinfo:
+            discovery._assume_role("222222222222")
+
+        assert excinfo.value.category == EXTERNAL_ID_NOT_ENFORCED
+        # Only the probe ran; the role was never assumed with the ExternalId.
+        assert ambient.client.return_value.assume_role.call_count == 1
+
+    def test_a_role_accepting_any_external_id_is_refused(self, store, monkeypatch):
+        """Review R2: a StringLike "*" condition passes the no-ID probe but not this one."""
+        ambient = self._ambient(trust=_TRUST_WILDCARD)
+        discovery = self._ready(store, monkeypatch, ambient)
+
+        with pytest.raises(AwsAssumeRoleError, match="other than this credential") as excinfo:
+            discovery._assume_role("222222222222")
+
+        assert excinfo.value.category == EXTERNAL_ID_NOT_ENFORCED
+        calls = ambient.client.return_value.assume_role.call_args_list
+        assert len(calls) == 2, "never assumed with the real ExternalId"
+        assert all(c.kwargs["RoleSessionName"] == AWS_TRUST_PROBE_SESSION_NAME for c in calls)
+
+    def test_the_wrong_external_id_probe_is_fresh_every_time(self, store, monkeypatch):
+        ambient = self._ambient()
+        discovery = self._ready(store, monkeypatch, ambient)
+
+        discovery._assume_role("222222222222")
+        discovery._assume_role("333333333333")
+
+        calls = ambient.client.return_value.assume_role.call_args_list
+        assert calls[1].kwargs["ExternalId"] != calls[4].kwargs["ExternalId"]
+
+    def test_the_management_role_is_refused_when_not_enforcing(self, store, monkeypatch):
+        monkeypatch.setenv(APPLIANCE_CLOUD_ENV, "aws")
+        discovery = AWSDiscovery(store=store, options=self._opts())
+        ambient = self._ambient(trust=_TRUST_NONE)
+        with patch(f"{MODULE}.boto3.Session", side_effect=_sessions_for(ambient)):
+            with pytest.raises(AwsAssumeRoleError) as excinfo:
+                discovery._establish_sessions()
+        assert excinfo.value.category == EXTERNAL_ID_NOT_ENFORCED
+        assert discovery._mgmt_session is None
+
+    def test_a_role_in_the_appliances_own_account_is_refused(self, store, monkeypatch):
+        """Review F2: the task role's own account is never a client account."""
+        monkeypatch.setenv(APPLIANCE_CLOUD_ENV, "aws")
+        discovery = AWSDiscovery(store=store, options=self._opts())
+        ambient = self._ambient(account="123456789012")  # = the org role's account
+        with patch(f"{MODULE}.boto3.Session", side_effect=_sessions_for(ambient)):
+            with pytest.raises(AwsAssumeRoleError, match="own AWS account") as excinfo:
+                discovery._establish_sessions()
+        assert excinfo.value.category == OWN_ACCOUNT_REFUSED
+        ambient.client.return_value.assume_role.assert_not_called()
+
+    def test_an_own_account_member_is_skipped_audited_and_reported(self, store, monkeypatch):
+        ambient = self._ambient()
+        discovery = self._ready(store, monkeypatch, ambient)
+        topology = AWSTopology(engagement_id="eng-1")
+
+        discovery._discover_account(AWSAccount(account_id=_APPLIANCE_ACCOUNT), topology, "eng-1")
+
+        event = store.write_audit_event.call_args.args[1]
+        assert event["type"] == "access_denied"
+        assert event["error_code"] == OWN_ACCOUNT_REFUSED
+        ambient.client.return_value.assume_role.assert_not_called()
+        # Review R1: on the result, not only in a log line.
+        assert topology.skipped_accounts == [
+            AWSSkippedAccount(account_id=_APPLIANCE_ACCOUNT, reason=OWN_ACCOUNT_REFUSED)
+        ]
+
+    def test_a_denied_member_is_reported_with_its_category(self, store, monkeypatch):
+        ambient = self._ambient()
+        ambient.client.return_value.assume_role.side_effect = _client_error(
+            "AccessDenied", "not authorized", "AssumeRole"
+        )
+        discovery = self._ready(store, monkeypatch, ambient)
+        # Past the probes (which AccessDenied satisfies), the real call is denied.
+        topology = AWSTopology(engagement_id="eng-1")
+
+        discovery._discover_account(AWSAccount(account_id="222222222222"), topology, "eng-1")
+
+        assert topology.skipped_accounts == [
+            AWSSkippedAccount(account_id="222222222222", reason=ASSUME_ROLE_DENIED)
+        ]
+        assert topology.regions == []
+
+    def test_an_inconclusive_probe_fails_closed(self, store, monkeypatch):
+        ambient = self._ambient()
+        ambient.client.return_value.assume_role.side_effect = _client_error(
+            "RegionDisabledException", "sts disabled"
+        )
+        discovery = self._ready(store, monkeypatch, ambient)
+
+        with pytest.raises(AwsAssumeRoleError) as excinfo:
+            discovery._assume_role("222222222222")
+        assert excinfo.value.category == TRUST_PROBE_FAILED
+
+    def test_member_assumption_before_run_is_refused(self, store, monkeypatch):
+        monkeypatch.setenv(APPLIANCE_CLOUD_ENV, "aws")
+        discovery = AWSDiscovery(store=store, options=self._opts())
+        discovery._mgmt_session = MagicMock()
+        with pytest.raises(RuntimeError, match="Appliance identity"):
+            discovery._assume_role("222222222222")
+
+    @pytest.mark.parametrize("cloud", ["azure", "", "AWS"])
+    def test_refused_unless_the_appliance_runs_on_aws(self, store, monkeypatch, cloud):
+        monkeypatch.setenv(APPLIANCE_CLOUD_ENV, cloud)
+        discovery = AWSDiscovery(store=store, options=self._opts())
+        with patch(f"{MODULE}.boto3.Session") as session_cls:
+            with pytest.raises(CredentialSourceError):
+                discovery.run()
+        session_cls.assert_not_called()
+
+    def test_a_user_chosen_external_id_is_refused(self, store, monkeypatch):
+        """Review F1: only the appliance-generated ExternalId is accepted."""
+        monkeypatch.setenv(APPLIANCE_CLOUD_ENV, "aws")
+        discovery = AWSDiscovery(store=store, options=self._opts(external_id="client-chosen"))
+        with patch(f"{MODULE}.boto3.Session") as session_cls:
+            with pytest.raises(CredentialSourceError, match="generated"):
+                discovery.run()
+        session_cls.assert_not_called()
+
+    def test_a_key_with_appliance_identity_is_refused_not_ignored(self, store, monkeypatch):
+        monkeypatch.setenv(APPLIANCE_CLOUD_ENV, "aws")
+        discovery = AWSDiscovery(
+            store=store,
+            options=self._opts(
+                access_key_id="AKIAEXAMPLE", secret_access_key="placeholder-not-real"
+            ),
+        )
+        with patch(f"{MODULE}.boto3.Session") as session_cls:
+            with pytest.raises(CredentialSourceError):
+                discovery.run()
+        session_cls.assert_not_called()
+
+    def test_access_key_mode_without_a_key_does_not_fall_back(self, store):
+        discovery = AWSDiscovery(
+            store=store, options=self._opts(credential_source=AwsCredentialSource.ACCESS_KEY)
+        )
+        with patch(f"{MODULE}.boto3.Session") as session_cls:
+            with pytest.raises(CredentialSourceError):
+                discovery.run()
+        session_cls.assert_not_called()
+
+    def test_list_accounts_denied_fails_closed(self, store, monkeypatch):
+        monkeypatch.setenv(APPLIANCE_CLOUD_ENV, "aws")
+        discovery = AWSDiscovery(store=store, options=self._opts())
+        mgmt = MagicMock()
+        mgmt.client.return_value.list_accounts.side_effect = botocore.exceptions.ClientError(
+            {"Error": {"Code": "AccessDeniedException", "Message": "denied"}}, "ListAccounts"
+        )
+        discovery._mgmt_session = mgmt
+        with pytest.raises(CNAAuthError, match="organizations:ListAccounts"):
+            discovery._list_org_accounts()
 
 
 # ── BUILD-01 surpass-depth orchestration ───────────────────────────────────
@@ -1452,6 +1866,7 @@ class TestSurpassDepthOrchestration:
     def test_depth_on_invokes_collector(self, store):
         opts = DiscoveryOptions(
             org_role_arn="arn:aws:iam::123456789012:role/CNA-ReadOnly",
+            credential_source=AwsCredentialSource.AMBIENT,
             regions=["us-east-1"],
             collect_surpass_depth=True,
         )
@@ -1468,6 +1883,7 @@ class TestSurpassDepthOrchestration:
 
         opts = DiscoveryOptions(
             org_role_arn="arn:aws:iam::123456789012:role/CNA-ReadOnly",
+            credential_source=AwsCredentialSource.AMBIENT,
             regions=["us-east-1"],
             collect_surpass_depth=True,
         )
@@ -1587,6 +2003,7 @@ class TestTransitGatewayRouteTableIds:
 
         opts = DiscoveryOptions(
             org_role_arn="arn:aws:iam::123456789012:role/CNA-ReadOnly",
+            credential_source=AwsCredentialSource.AMBIENT,
             regions=["us-east-1"],
             collect_surpass_depth=True,
         )
@@ -1645,7 +2062,7 @@ class TestCostCollectionWiring:
         session = MagicMock()
         discovery._mgmt_session = session
         with patch.object(discovery, "_get_enabled_regions", return_value=[]):
-            discovery._discover_account(account, "CNA-ReadOnly", topology, "e-1")
+            discovery._discover_account(account, topology, "e-1")
 
         assert topology.network_costs == []
         assert "ce" not in [c.args[0] for c in session.client.call_args_list if c.args]
@@ -1653,6 +2070,7 @@ class TestCostCollectionWiring:
     def test_on_collects_account_level_cost(self, store):
         opts = DiscoveryOptions(
             org_role_arn="arn:aws:iam::123456789012:role/CNA-ReadOnly",
+            credential_source=AwsCredentialSource.AMBIENT,
             collect_cost=True,
             cost_window_days=(30,),
         )
@@ -1675,7 +2093,7 @@ class TestCostCollectionWiring:
         topology = AWSTopology(engagement_id="e-1")
 
         with patch.object(d, "_get_enabled_regions", return_value=[]):
-            d._discover_account(account, "CNA-ReadOnly", topology, "e-1")
+            d._discover_account(account, topology, "e-1")
 
         assert [c.window_days for c in topology.network_costs] == [30]
         assert topology.network_costs[0].total_cost == 12.5
@@ -1688,6 +2106,7 @@ class TestCostCollectionWiring:
 
         opts = DiscoveryOptions(
             org_role_arn="arn:aws:iam::123456789012:role/CNA-ReadOnly",
+            credential_source=AwsCredentialSource.AMBIENT,
             collect_cost=True,
         )
         d = AWSDiscovery(store=store, options=opts)
@@ -1702,6 +2121,7 @@ class TestCostCollectionWiring:
     def test_a_cost_fault_degrades_without_losing_the_account(self, store):
         opts = DiscoveryOptions(
             org_role_arn="arn:aws:iam::123456789012:role/CNA-ReadOnly",
+            credential_source=AwsCredentialSource.AMBIENT,
             collect_cost=True,
         )
         d = AWSDiscovery(store=store, options=opts)
@@ -1717,7 +2137,7 @@ class TestCostCollectionWiring:
                 "_discover_region",
                 return_value=AWSRegionTopology(account_id="111111111111", region="us-east-1"),
             ):
-                d._discover_account(account, "CNA-ReadOnly", topology, "e-1")
+                d._discover_account(account, topology, "e-1")
 
         assert topology.network_costs == []
         assert len(topology.regions) == 1

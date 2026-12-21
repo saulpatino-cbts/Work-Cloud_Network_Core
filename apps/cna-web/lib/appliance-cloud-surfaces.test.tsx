@@ -40,8 +40,10 @@ vi.mock("@/app/(dashboard)/engagements/[id]/presentation/_lib/get-merged-topolog
 vi.mock("@/app/(dashboard)/engagements/[id]/cloud-credentials/actions", () => ({
   addAwsCredential: vi.fn(),
   addBulkCredentials: vi.fn(),
+  prepareAwsApplianceCredential: vi.fn(),
   testAwsConnection: vi.fn(),
   testAzureConnection: vi.fn(),
+  verifyAwsApplianceCredential: vi.fn(),
 }));
 vi.mock("@/app/(dashboard)/engagements/[id]/connections/connections-panel", () => ({
   ConnectionsPanel: () => null,

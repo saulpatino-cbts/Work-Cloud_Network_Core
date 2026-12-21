@@ -11,12 +11,16 @@ import json
 import logging
 import os
 import shutil
+import signal
 import sys
+import threading
 import unicodedata
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from functools import partial
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 from pathlib import Path
@@ -25,7 +29,7 @@ from typing import Any
 
 import psycopg2
 import psycopg2.extras
-from fastapi import BackgroundTasks, FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
@@ -102,6 +106,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from auth import BearerTokenMiddleware  # noqa: E402, I001
 import db  # noqa: E402, I001
+import job_lease  # noqa: E402, I001
 from routers.chat import router as chat_router  # noqa: E402, I001
 from routers.metrics import rebuild_metrics  # noqa: E402
 from routers.metrics import router as metrics_router  # noqa: E402
@@ -114,8 +119,10 @@ CNA_API_TOKEN = os.environ.get("CNA_API_TOKEN", "")
 # Set by the appliance Terraform ("azure" | "aws"); empty means local dev.
 CNA_APPLIANCE_CLOUD = os.environ.get("CNA_APPLIANCE_CLOUD", "")
 
-# A RUNNING job whose updatedAt (bumped by every progress line — see _log) is
-# older than this has no live owner and is reaped to FAILED (REL-001 / DATA-003).
+# Legacy rule only (CORE #164): a RUNNING job with no heartbeatAt was started
+# by an image older than the job lease; if its updatedAt (bumped by every
+# progress line — see _log) is older than this it has no live owner and is
+# reaped to FAILED (REL-001 / DATA-003). Leased jobs use JOB_LEASE_SECONDS.
 
 
 def _parse_stale_job_minutes(raw: str | None) -> int:
@@ -144,6 +151,53 @@ _STALE_JOB_MINUTES = _parse_stale_job_minutes(os.environ.get("CNA_STALE_JOB_MINU
 _STALE_JOB_ERROR = (
     "Discovery stopped reporting progress (the API restarted or the job was "
     "interrupted). Start discovery again."
+)
+# Written when this process shuts down with jobs it still owns (CORE #164).
+_SHUTDOWN_JOB_ERROR = "Discovery was interrupted by an API restart — start discovery again."
+# Written (and returned with the 503) when a start claims a job after this
+# process began shutting down, or its worker could not be scheduled (CORE #164).
+_RESTARTING_JOB_ERROR = "The API is restarting — start discovery again."
+# Written when an operator cancels a job (CORE #164).
+_CANCELLED_JOB_MESSAGE = "Discovery was cancelled at the operator's request."
+# Written when a QUEUED job is reaped because its /discovery/start never arrived
+# (CORE #164). Same text the web's own reap rule writes.
+_NEVER_STARTED_JOB_ERROR = "Discovery never started — start it again."
+# The PostgreSQL enum Prisma created for DiscoveryJob.status. A CASE expression
+# yields text, which PostgreSQL will not assign to an enum column without a cast.
+_JOB_STATUS_TYPE = '"DiscoveryJobStatus"'
+# status = 'FAILED', or 'CANCELLED' when an operator asked to cancel the job.
+_FAILED_OR_CANCELLED_STATUS = (
+    f"CASE WHEN \"cancelRequestedAt\" IS NULL THEN 'FAILED'::{_JOB_STATUS_TYPE} "
+    f"ELSE 'CANCELLED'::{_JOB_STATUS_TYPE} END"
+)
+_FAILED_OR_CANCELLED_MESSAGE = 'CASE WHEN "cancelRequestedAt" IS NULL THEN %s ELSE %s END'
+# What _claim_job reports when the job row does not exist at all.
+_JOB_MISSING = "MISSING"
+# Discovery workers run on a dedicated bounded executor, not the anyio
+# threadpool that serves sync request handlers: a burst of long discoveries
+# could otherwise take every handler thread and starve /discovery/jobs/{id}/cancel
+# — the request that exists to stop them. Jobs beyond this many wait in the
+# executor queue with their heartbeat running (see JOB_WORKER_START_SECONDS).
+DISCOVERY_MAX_WORKERS = 8
+DISCOVERY_THREAD_NAME_PREFIX = "cna-discovery"
+# Backpressure: at most this many discovery jobs may be accepted by this process
+# at once — running plus waiting in the executor queue. Each accepted job holds
+# a claimed lease and a heartbeat thread, so the queue must not grow without
+# bound. A start beyond it is refused with 503 *before* the claim, so the row
+# stays QUEUED: the web fails it while QUEUED, or the reaper does after
+# JOB_QUEUED_START_SECONDS.
+DISCOVERY_MAX_PENDING = 32
+# Retry-After on that 503: roughly one heartbeat, long enough for a slot to free.
+DISCOVERY_RETRY_AFTER_SECONDS = 30
+_DISCOVERY_BUSY_ERROR = (
+    "This API is already running or queueing its maximum number of discovery jobs — retry shortly."
+)
+# Detail of the 409 for cancelling a RUNNING job started by an API image older
+# than the lease: its worker never reads cancelRequestedAt, so a cancel would
+# be recorded and then silently ignored.
+_LEGACY_CANCEL_CONFLICT = (
+    "This job was started by an older API version and cannot be cancelled; "
+    "it will finish or be reaped."
 )
 
 if not DATABASE_URL:
@@ -202,21 +256,53 @@ _validate_startup_config(os.environ)
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
-    """Reap jobs left RUNNING by a previous process on startup (REL-001).
+    """Reap orphaned jobs on startup and periodically; release this process's jobs on shutdown.
 
-    Single-replica assumption: the API runs one uvicorn worker, so any RUNNING
-    job older than the stale threshold was orphaned by a restart/crash and has
-    no live owner. Best effort — a reaper failure never blocks startup.
+    Startup (REL-001, CORE #164): a RUNNING job whose lease has expired has no
+    live owner and is reaped, and so is a QUEUED job whose start never arrived.
+    Keyed on the lease, so it is safe while another API task or revision is
+    still running its own jobs. A job whose lease was still fresh at startup (a
+    crash followed by a fast restart) expires later, and the web reads job rows
+    straight from the database rather than through the status poll, so a
+    :class:`job_lease.PeriodicReaper` sweeps every ``JOB_REAP_INTERVAL_SECONDS``
+    while the process runs. Shutdown: discovery workers run on their own bounded
+    executor (:data:`_discovery_pool`), so uvicorn's drain does not wait for them;
+    the shutdown-signal hook installed here still stops the workers and releases
+    their jobs the moment SIGTERM/SIGINT arrives (:func:`_on_shutdown_signal`). On
+    exit the original handlers are restored, the shutdown latch is set (a start
+    that claims from now on is refused), running workers are told to stop, the
+    executor's queued jobs are cancelled and released, the reaper stops, and the
+    jobs this process still owns are marked FAILED. All of it is best effort — a
+    failure never blocks startup or shutdown.
     """
+    job_lease.reset_shutdown()
     try:
         reaped = _reap_stale_jobs()
         if reaped:
-            logger.warning("startup reaper marked %d stale RUNNING job(s) as FAILED", reaped)
+            logger.warning("startup reaper marked %d stale discovery job(s) as ended", reaped)
     except Exception:
         logger.exception("startup stale-job reaper failed")
+    reaper: job_lease.PeriodicReaper | None = None
+    if DATABASE_URL:
+        reaper = job_lease.PeriodicReaper(_reap_stale_jobs, job_lease.JOB_REAP_INTERVAL_SECONDS)
+        reaper.start()
+    original_signal_handlers = _install_shutdown_signal_hooks()
     try:
         yield
     finally:
+        _restore_signal_handlers(original_signal_handlers)
+        job_lease.begin_shutdown()
+        job_lease.interrupt_all(job_lease.SHUTTING_DOWN)
+        try:
+            _discovery_pool.shutdown()
+        except Exception:
+            logger.exception("shutting down the discovery executor failed")
+        if reaper is not None:
+            reaper.stop()
+        try:
+            _release_owned_jobs()
+        except Exception:
+            logger.exception("releasing this process's discovery jobs on shutdown failed")
         # Return every pooled connection to the server on shutdown (T-704).
         db.close_all()
 
@@ -281,105 +367,327 @@ def _get_db():
     return db.connection(DATABASE_URL)
 
 
-def _update_job(job_id: str, **kwargs: Any) -> None:
+class _JobInterrupted(Exception):
+    """Ends a discovery worker that lost its lease or was cancelled (CORE #164).
+
+    Raised at a checkpoint; the worker catches it and stops without writing
+    findings. ``reason`` is :data:`job_lease.LEASE_LOST` or
+    :data:`job_lease.CANCEL_REQUESTED`.
+    """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _update_job(job_id: str, **kwargs: Any) -> bool:
+    """Write columns of a job this process owns; ``False`` if it no longer does.
+
+    Owner-guarded (CORE #164): the write applies only while the row is RUNNING
+    and leased to this process, so a worker whose job was reaped, cancelled or
+    released can never overwrite the state another actor wrote. Local dev (no
+    database) has nothing to guard and reports success.
+    """
     if not DATABASE_URL:
-        return
+        return True
     sets = ", ".join(f'"{k}" = %s' for k in kwargs)
-    values = list(kwargs.values()) + [job_id]
+    values = [*kwargs.values(), job_id, job_lease.LEASE_OWNER]
     with _get_db() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                f'UPDATE "DiscoveryJob" SET {sets}, "updatedAt" = NOW() WHERE id = %s',  # noqa: S608
+                f'UPDATE "DiscoveryJob" SET {sets}, "updatedAt" = NOW() '  # noqa: S608
+                "WHERE id = %s AND status = 'RUNNING' AND \"leaseOwner\" = %s",
                 values,
             )
+            updated = cur.rowcount
         conn.commit()
+    return updated > 0
 
 
-def _replace_discovery_findings(
-    engagement_id: str, credential_id: str | None, findings: list[dict]
+def _claim_job(job_id: str) -> str | None:
+    """Claim a QUEUED job for this process; return ``None`` or the blocking status.
+
+    One conditional UPDATE (CORE #164): only a QUEUED row moves to RUNNING, so a
+    retried or doubled ``/discovery/start`` can never run one job twice. When
+    nothing was claimed the row's current status is returned (``"MISSING"`` if
+    there is no such row) for the caller's 409/404.
+    """
+    with _get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """UPDATE "DiscoveryJob"
+                   SET status = 'RUNNING', "startedAt" = NOW(), "leaseOwner" = %s,
+                       "heartbeatAt" = NOW(), "updatedAt" = NOW()
+                   WHERE id = %s AND status = 'QUEUED'
+                   RETURNING id""",
+                (job_lease.LEASE_OWNER, job_id),
+            )
+            if cur.fetchone():
+                conn.commit()
+                return None
+            cur.execute('SELECT status FROM "DiscoveryJob" WHERE id = %s', (job_id,))
+            row = cur.fetchone()
+    return str(row["status"]) if row else _JOB_MISSING
+
+
+def _renew_job_lease(job_id: str) -> str:
+    """One heartbeat: renew the lease if this process still owns the job.
+
+    ``updatedAt`` is bumped too: during a mixed rollout an older API revision
+    reaps RUNNING rows on ``updatedAt`` alone (``CNA_STALE_JOB_MINUTES``), and
+    must see a live job as live even while the engine prints no progress.
+    """
+    with _get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """UPDATE "DiscoveryJob" SET "heartbeatAt" = NOW(), "updatedAt" = NOW()
+                   WHERE id = %s AND status = 'RUNNING' AND "leaseOwner" = %s
+                   RETURNING "cancelRequestedAt"
+                """,
+                (job_id, job_lease.LEASE_OWNER),
+            )
+            row = cur.fetchone()
+        conn.commit()
+    if not row:
+        return job_lease.LEASE_LOST
+    if row["cancelRequestedAt"] is not None:
+        return job_lease.CANCEL_REQUESTED
+    return job_lease.LEASE_HELD
+
+
+def _start_job_lease(job_id: str) -> job_lease.JobLease | None:
+    """Start the heartbeat for a claimed job; ``None`` in local dev (no database)."""
+    if not DATABASE_URL:
+        return None
+    lease = job_lease.JobLease(job_id, _renew_job_lease)
+    lease.start()
+    return lease
+
+
+def _checkpoint(lease: job_lease.JobLease | None) -> None:
+    """Stop the worker here if its lease was lost or cancellation was requested."""
+    if lease is not None and lease.reason is not None:
+        raise _JobInterrupted(lease.reason)
+
+
+def _record_progress(job_id: str, lease: job_lease.JobLease | None, progress: list[str]) -> None:
+    """A worker's progress line: checkpoint, then an owner-guarded progress write.
+
+    A write that matches no row means this process no longer owns the job (it
+    was reaped or released), so the worker stops here instead of running on.
+    """
+    _checkpoint(lease)
+    if not _update_job(job_id, progressLog=json.dumps(progress)) and lease is not None:
+        lease.interrupt(job_lease.LEASE_LOST)
+        raise _JobInterrupted(lease.reason or job_lease.LEASE_LOST)
+
+
+def _lease_verdict(row: Mapping[str, Any] | None) -> str | None:
+    """Why a locked job row may not be completed by this process, or ``None``."""
+    if not row or row["status"] != "RUNNING" or row["leaseOwner"] != job_lease.LEASE_OWNER:
+        return job_lease.LEASE_LOST
+    if row["cancelRequestedAt"] is not None:
+        return job_lease.CANCEL_REQUESTED
+    return None
+
+
+def _insert_findings(
+    cur: Any, engagement_id: str, credential_id: str | None, findings: list[dict]
 ) -> None:
-    """Replace discovery findings for a specific credential (subscription sync group).
+    """Replace one credential's discovery findings, inside the caller's transaction.
 
-    On success: delete old non-AI findings for this credential, then insert fresh ones.
-    On failure: this function is never called, so old data is preserved.
+    Deletes the credential's previous non-AI findings (other credentials are
+    untouched) and inserts the fresh ones. Called only on a successful run, so a
+    failed discovery keeps the previous data.
+    """
+    if credential_id:
+        cur.execute(
+            'DELETE FROM "Finding" WHERE "engagementId" = %s AND "credentialId" = %s AND "aiGenerated" = false',
+            (engagement_id, credential_id),
+        )
+    if findings:
+        psycopg2.extras.execute_values(
+            cur,
+            """INSERT INTO "Finding"
+                 (id, "engagementId", "credentialId", title, severity, category,
+                  description, recommendation, "aiGenerated",
+                  "trafficDirection", region, "resourceType", "estCostImpact",
+                  "createdAt", "updatedAt")
+               VALUES %s""",
+            [
+                (
+                    str(uuid.uuid4()),
+                    engagement_id,
+                    credential_id,
+                    f["title"],
+                    f["severity"],
+                    f["category"],
+                    f["description"],
+                    f.get("recommendation", ""),
+                    False,
+                    f.get("traffic_direction") or None,
+                    f.get("region") or None,
+                    f.get("resource_type") or None,
+                    f.get("est_cost_impact"),
+                    datetime.now(UTC),
+                    datetime.now(UTC),
+                )
+                for f in findings
+            ],
+        )
+
+
+def _persist_discovery_result(
+    job_id: str,
+    engagement_id: str,
+    credential_id: str | None,
+    findings: list[dict],
+    topology_json: str,
+    progress: list[str],
+) -> None:
+    """Write a finished discovery in ONE transaction, or nothing at all (CORE #164).
+
+    Locks the job row ``FOR UPDATE`` and verifies this process still owns a
+    RUNNING, not-cancelled job; then replaces the credential's findings,
+    advances the engagement out of DRAFT and marks the job COMPLETED, and
+    commits. A crash anywhere leaves nothing half-written, and a worker whose
+    job was reaped or cancelled meanwhile rolls back and raises
+    :class:`_JobInterrupted` instead of overwriting it.
     """
     if not DATABASE_URL:
         return
     with _get_db() as conn:
         with conn.cursor() as cur:
             if credential_id:
-                # Remove stale findings for this subscription — other subscriptions untouched
-                cur.execute(
-                    'DELETE FROM "Finding" WHERE "engagementId" = %s AND "credentialId" = %s AND "aiGenerated" = false',
-                    (engagement_id, credential_id),
-                )
-            if findings:
-                psycopg2.extras.execute_values(
-                    cur,
-                    """INSERT INTO "Finding"
-                         (id, "engagementId", "credentialId", title, severity, category,
-                          description, recommendation, "aiGenerated",
-                          "trafficDirection", region, "resourceType", "estCostImpact",
-                          "createdAt", "updatedAt")
-                       VALUES %s""",
-                    [
-                        (
-                            str(uuid.uuid4()),
-                            engagement_id,
-                            credential_id,
-                            f["title"],
-                            f["severity"],
-                            f["category"],
-                            f["description"],
-                            f.get("recommendation", ""),
-                            False,
-                            f.get("traffic_direction") or None,
-                            f.get("region") or None,
-                            f.get("resource_type") or None,
-                            f.get("est_cost_impact"),
-                            datetime.now(UTC),
-                            datetime.now(UTC),
-                        )
-                        for f in findings
-                    ],
-                )
-        conn.commit()
-
-
-def _advance_engagement_status(engagement_id: str) -> None:
-    if not DATABASE_URL:
-        return
-    with _get_db() as conn:
-        with conn.cursor() as cur:
+                # Serialize findings replacement per credential across concurrent
+                # jobs; the web's start claim takes the same key, always before
+                # any job-row lock, so the lock order is consistent.
+                cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (credential_id,))
+            cur.execute(
+                """SELECT status, "leaseOwner", "cancelRequestedAt"
+                   FROM "DiscoveryJob" WHERE id = %s FOR UPDATE""",
+                (job_id,),
+            )
+            verdict = _lease_verdict(cur.fetchone())
+            if verdict is not None:
+                conn.rollback()
+                raise _JobInterrupted(verdict)
+            _insert_findings(cur, engagement_id, credential_id, findings)
             cur.execute(
                 """UPDATE "Engagement"
                    SET status = 'DISCOVERY', "updatedAt" = NOW()
                    WHERE id = %s AND status = 'DRAFT'""",
                 (engagement_id,),
             )
+            cur.execute(
+                """UPDATE "DiscoveryJob"
+                   SET status = 'COMPLETED', "completedAt" = NOW(), "findingsCount" = %s,
+                       "topologyJson" = %s, "progressLog" = %s, "updatedAt" = NOW()
+                   WHERE id = %s AND status = 'RUNNING' AND "leaseOwner" = %s""",
+                (
+                    len(findings),
+                    topology_json,
+                    json.dumps(progress),
+                    job_id,
+                    job_lease.LEASE_OWNER,
+                ),
+            )
         conn.commit()
 
 
-def _reap_stale_jobs(job_id: str | None = None) -> int:
-    """Mark RUNNING jobs whose heartbeat has gone stale as FAILED (REL-001).
+def _end_interrupted_job(job_id: str, reason: str, progress: list[str]) -> None:
+    """Finish a worker stopped at a checkpoint: CANCELLED if requested, else write nothing.
 
-    ``updatedAt`` is bumped by every progress line (``_log`` → ``_update_job``),
-    so it doubles as a heartbeat: a RUNNING job that has not written progress in
-    ``_STALE_JOB_MINUTES`` was orphaned by a restart/crash and has no live owner
-    (single-replica assumption). Passing ``job_id`` scopes the reap to one job
-    (used by the job-status endpoint); omitting it reaps every stale job (used by
-    the startup lifespan). Returns the number of rows updated.
+    A lost lease means another actor (the reaper, a shutdown) already ended the
+    row; the owner guard in :func:`_update_job` makes a late write a no-op anyway.
+    """
+    if reason == job_lease.SHUTTING_DOWN:
+        logger.warning("[job:%s] API shutting down — recording the job as interrupted", job_id)
+        _fail_job(job_id, _SHUTDOWN_JOB_ERROR, progress)
+        return
+    if reason != job_lease.CANCEL_REQUESTED:
+        logger.warning("[job:%s] lease lost — stopping without writing results", job_id)
+        return
+    logger.info("[job:%s] cancelled at the operator's request", job_id)
+    _update_job(
+        job_id,
+        status="CANCELLED",
+        errorMessage=_CANCELLED_JOB_MESSAGE,
+        completedAt=datetime.now(UTC),
+        progressLog=json.dumps([*progress, _CANCELLED_JOB_MESSAGE]),
+    )
+
+
+def _fail_job(job_id: str, message: str, progress: list[str]) -> bool:
+    """End a job this process owns as FAILED — or CANCELLED if a cancel was requested.
+
+    Status and message are chosen in the UPDATE itself, from the row's
+    ``cancelRequestedAt``, so a cancel that lands while the worker is failing is
+    never overwritten by FAILED. Owner-guarded like :func:`_update_job`; returns
+    ``False`` when this process no longer owns the job. Local dev: no-op.
+    """
+    if not DATABASE_URL:
+        return True
+    with _get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                'UPDATE "DiscoveryJob" '  # noqa: S608 — fragments are module constants; values are bound
+                f"SET status = {_FAILED_OR_CANCELLED_STATUS}, "
+                f'"errorMessage" = {_FAILED_OR_CANCELLED_MESSAGE}, '
+                '"progressLog" = %s, "completedAt" = NOW(), "updatedAt" = NOW() '
+                "WHERE id = %s AND status = 'RUNNING' AND \"leaseOwner\" = %s",
+                (
+                    message,
+                    _CANCELLED_JOB_MESSAGE,
+                    json.dumps(progress),
+                    job_id,
+                    job_lease.LEASE_OWNER,
+                ),
+            )
+            updated = cur.rowcount
+        conn.commit()
+    return updated > 0
+
+
+def _reap_stale_jobs(job_id: str | None = None) -> int:
+    """End RUNNING and QUEUED jobs that have no live owner (REL-001, CORE #164).
+
+    A leased job (``heartbeatAt`` set) is orphaned once its heartbeat is older
+    than ``JOB_LEASE_SECONDS`` — its process crashed or was killed. A job started
+    by an image older than the lease (``heartbeatAt IS NULL``) keeps the old rule:
+    ``updatedAt`` older than ``_STALE_JOB_MINUTES``. Either becomes FAILED with
+    the "start again" message. A QUEUED job older than
+    ``JOB_QUEUED_START_SECONDS`` never received its start and becomes FAILED
+    with the "never started" message. Any of them becomes CANCELLED instead if
+    an operator had asked to cancel it. ``leaseOwner`` is kept for diagnostics.
+    Keyed on the lease, so it is safe with two overlapping API tasks. Passing
+    ``job_id`` scopes the reap to one job (status poll, cancel); omitting it
+    reaps every orphan (startup and the periodic reaper). Returns the number of
+    rows updated.
     """
     if not DATABASE_URL:
         return 0
+    # Every SET expression reads the row as it was before the UPDATE, so the
+    # message CASE sees the original QUEUED / RUNNING status.
     sql = (
-        'UPDATE "DiscoveryJob" '
-        "SET status = 'FAILED', \"errorMessage\" = %s, "
+        'UPDATE "DiscoveryJob" '  # noqa: S608 — fragments are module constants; values are bound
+        f"SET status = {_FAILED_OR_CANCELLED_STATUS}, "
+        '"errorMessage" = CASE WHEN "cancelRequestedAt" IS NOT NULL THEN %s '
+        "WHEN status = 'QUEUED' THEN %s ELSE %s END, "
         '"completedAt" = NOW(), "updatedAt" = NOW() '
-        "WHERE status = 'RUNNING' "
-        "AND \"updatedAt\" < NOW() - (%s * INTERVAL '1 minute')"
+        "WHERE ((status = 'RUNNING' AND ("
+        '("heartbeatAt" IS NOT NULL AND "heartbeatAt" < NOW() - (%s * INTERVAL \'1 second\')) '
+        'OR ("heartbeatAt" IS NULL AND "updatedAt" < NOW() - (%s * INTERVAL \'1 minute\')))) '
+        "OR (status = 'QUEUED' AND \"createdAt\" < NOW() - (%s * INTERVAL '1 second')))"
     )
-    params: list[Any] = [_STALE_JOB_ERROR, _STALE_JOB_MINUTES]
+    params: list[Any] = [
+        _CANCELLED_JOB_MESSAGE,
+        _NEVER_STARTED_JOB_ERROR,
+        _STALE_JOB_ERROR,
+        job_lease.JOB_LEASE_SECONDS,
+        _STALE_JOB_MINUTES,
+        job_lease.JOB_QUEUED_START_SECONDS,
+    ]
     if job_id is not None:
         sql += " AND id = %s"
         params.append(job_id)
@@ -389,6 +697,201 @@ def _reap_stale_jobs(job_id: str | None = None) -> int:
             reaped = cur.rowcount
         conn.commit()
     return reaped
+
+
+def _release_owned_jobs() -> int:
+    """On shutdown, stop this process's workers and end the jobs it owns (CORE #164).
+
+    The rows are marked FAILED ("interrupted by an API restart"), or CANCELLED
+    if cancellation had been requested, so the UI shows it at once instead of
+    after lease expiry. The workers are told their lease is gone; their own
+    late writes are owner-guarded no-ops. Returns the number of rows released.
+    """
+    interrupted = job_lease.interrupt_all(job_lease.SHUTTING_DOWN)
+    if interrupted:
+        logger.warning("shutdown: stopping %d running discovery job(s)", len(interrupted))
+    if not DATABASE_URL:
+        return 0
+    with _get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                'UPDATE "DiscoveryJob" '  # noqa: S608 — fragments are module constants
+                f"SET status = {_FAILED_OR_CANCELLED_STATUS}, "
+                f'"errorMessage" = {_FAILED_OR_CANCELLED_MESSAGE}, '
+                '"completedAt" = NOW(), "updatedAt" = NOW() '
+                "WHERE status = 'RUNNING' AND \"leaseOwner\" = %s",
+                (_SHUTDOWN_JOB_ERROR, _CANCELLED_JOB_MESSAGE, job_lease.LEASE_OWNER),
+            )
+            released = cur.rowcount
+        conn.commit()
+    return released
+
+
+# Signals that start a graceful shutdown (ECS / Container Apps send SIGTERM).
+_SHUTDOWN_SIGNALS: tuple[signal.Signals, ...] = (signal.SIGTERM, signal.SIGINT)
+
+
+def _release_owned_jobs_quietly() -> None:
+    try:
+        _release_owned_jobs()
+    except Exception:
+        logger.exception("releasing this process's discovery jobs on a shutdown signal failed")
+
+
+def _on_shutdown_signal() -> None:
+    """A shutdown signal arrived: stop this process's workers and release their jobs.
+
+    The shutdown latch is set first, so a ``/discovery/start`` that claims after
+    this sweep is refused instead of starting a worker nobody stops. Workers are
+    interrupted at once (they stop at their next checkpoint and record the job
+    as interrupted, owner-guarded); the database release runs on its own thread
+    and is waited for at most ``JOB_SIGNAL_RELEASE_TIMEOUT_SECONDS``, because
+    this runs on the event loop. Best effort: never raises.
+    """
+    try:
+        job_lease.begin_shutdown()
+        stopped = job_lease.interrupt_all(job_lease.SHUTTING_DOWN)
+        if stopped:
+            logger.warning("shutdown signal: stopping %d running discovery job(s)", len(stopped))
+        releaser = threading.Thread(
+            target=_release_owned_jobs_quietly, name="job-release-on-signal", daemon=True
+        )
+        releaser.start()
+        releaser.join(job_lease.JOB_SIGNAL_RELEASE_TIMEOUT_SECONDS)
+    except Exception:
+        logger.exception("handling a shutdown signal for discovery jobs failed")
+
+
+def _chain_signal(original: Any, signum: int, frame: Any) -> None:
+    """Hand the signal on to whatever handler was installed before ours."""
+    if callable(original):
+        original(signum, frame)
+    elif original == signal.SIG_DFL:
+        signal.signal(signum, signal.SIG_DFL)
+        signal.raise_signal(signum)
+    # SIG_IGN, or None (a handler not installed from Python): nothing to chain to.
+
+
+def _install_shutdown_signal_hooks() -> dict[int, Any]:
+    """Wrap the current SIGTERM/SIGINT handlers; return the originals to restore.
+
+    Called at lifespan startup: uvicorn (0.56, ``Server.capture_signals``) has
+    already installed its own handlers with ``signal.signal`` by then, so ours
+    runs first and then chains to uvicorn's, which starts its normal graceful
+    shutdown. ``signal.signal`` only works on the main thread; elsewhere (a test
+    client's portal thread, an embedded server) nothing is installed.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return {}
+    originals: dict[int, Any] = {}
+    for sig in _SHUTDOWN_SIGNALS:
+        try:
+            original = signal.getsignal(sig)
+
+            def _handler(signum: int, frame: Any, _original: Any = original) -> None:
+                _on_shutdown_signal()
+                _chain_signal(_original, signum, frame)
+
+            signal.signal(sig, _handler)
+            originals[sig] = original
+        except (ValueError, OSError):
+            logger.warning("could not install the discovery shutdown hook for %s", sig)
+    return originals
+
+
+def _restore_signal_handlers(originals: Mapping[int, Any]) -> None:
+    """Put back the handlers :func:`_install_shutdown_signal_hooks` wrapped."""
+    for sig, original in originals.items():
+        try:
+            signal.signal(sig, original if original is not None else signal.SIG_DFL)
+        except (ValueError, OSError):
+            logger.warning("could not restore the original handler for signal %s", sig)
+
+
+def _abandon_claim(job_id: str, lease: job_lease.JobLease | None) -> None:
+    """Undo a claim whose worker will never run: stop the heartbeat, release the job.
+
+    Owner-guarded (:func:`_fail_job`), so it never touches a job another process
+    or the shutdown sweep already ended. Best effort: never raises.
+    """
+    if lease is not None:
+        lease.stop()
+    try:
+        _fail_job(job_id, _RESTARTING_JOB_ERROR, [_RESTARTING_JOB_ERROR])
+    except Exception:
+        logger.exception("[job:%s] releasing an unscheduled discovery job failed", job_id)
+
+
+def _on_worker_done(job_id: str, lease: job_lease.JobLease | None, future: Future[None]) -> None:
+    """Executor callback: free the job's slot; a job cancelled before it ran is released."""
+    try:
+        if future.cancelled():
+            logger.warning("[job:%s] queued discovery cancelled by shutdown — releasing", job_id)
+            _abandon_claim(job_id, lease)
+            return
+        exc = future.exception()
+        if exc is not None:  # the runners catch their own errors; this is a backstop
+            logger.error("[job:%s] discovery worker crashed", job_id, exc_info=exc)
+    finally:
+        _discovery_pool.release_slot()
+
+
+class _DiscoveryPool:
+    """The bounded executor discovery workers run on (CORE #164).
+
+    Created lazily, and again after a shutdown for a fresh serve in the same
+    process — but never while the shutdown latch is set, so a late start cannot
+    resurrect it during the drain. Admission is bounded too: a start reserves
+    one of ``DISCOVERY_MAX_PENDING`` slots before it claims its job, and the
+    slot is freed when the job's future completes (or at once if the claim or
+    submission fails).
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._executor: ThreadPoolExecutor | None = None
+        self._pending = 0
+
+    def reserve_slot(self) -> bool:
+        """Take an admission slot; ``False`` when the process is at capacity."""
+        with self._lock:
+            if self._pending >= DISCOVERY_MAX_PENDING:
+                return False
+            self._pending += 1
+            return True
+
+    def release_slot(self) -> None:
+        with self._lock:
+            self._pending = max(0, self._pending - 1)
+
+    @property
+    def pending(self) -> int:
+        return self._pending
+
+    def submit(self, fn: Callable[..., None], *args: Any) -> Future[None]:
+        with self._lock:
+            if job_lease.is_shutting_down():
+                raise RuntimeError("the API is shutting down")
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(
+                    max_workers=DISCOVERY_MAX_WORKERS,
+                    thread_name_prefix=DISCOVERY_THREAD_NAME_PREFIX,
+                )
+            return self._executor.submit(fn, *args)
+
+    def shutdown(self) -> None:
+        """Cancel queued jobs (their callbacks release them) and stop accepting work.
+
+        Does not wait: running workers were already interrupted and stop at
+        their next checkpoint.
+        """
+        with self._lock:
+            executor, self._executor = self._executor, None
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
+
+
+_discovery_pool = _DiscoveryPool()
 
 
 def _check_db_ready() -> bool:
@@ -1397,7 +1900,7 @@ def _topology_to_findings(sub_topo: dict) -> list[dict]:
 
 def _finding_model_to_dict(finding: Any) -> dict:
     """Map a cna.core.findings_schema.Finding to the flat dict shape used by
-    _replace_discovery_findings (Prisma Finding columns).
+    _insert_findings (Prisma Finding columns).
 
     The Prisma Finding table has no ruleId column, so the rule id is embedded
     as a title prefix; the stat-master / encyclopedia / copilot loaders all
@@ -2018,9 +2521,10 @@ class DiscoveryStartRequest(BaseModel):
 
 
 @app.post("/discovery/start")
-def start_discovery(request: DiscoveryStartRequest, background_tasks: BackgroundTasks) -> dict:
+def start_discovery(request: DiscoveryStartRequest) -> dict:
     # Plain ``def`` on purpose (T-705): the job-row writes below block on the
-    # database; a sync handler runs in the threadpool, off the event loop.
+    # database; a sync handler runs in the threadpool, off the event loop. The
+    # discovery itself runs on ``_discovery_pool``, not on that threadpool.
     if request.platform.upper() == "AWS":
         if not request.aws_role_arn:
             raise HTTPException(
@@ -2035,8 +2539,7 @@ def start_discovery(request: DiscoveryStartRequest, background_tasks: Background
             external_id=request.aws_external_id,
             detail_prefix=STORED_AWS_CREDENTIAL_REFUSED_PREFIX,
         )
-        _update_job(request.job_id, status="RUNNING", startedAt=datetime.now(UTC))
-        background_tasks.add_task(_run_aws_discovery, request)
+        _start_job(_run_aws_discovery, request)
         return {"job_id": request.job_id, "status": "RUNNING"}
 
     if not request.tenant_id:
@@ -2044,9 +2547,86 @@ def start_discovery(request: DiscoveryStartRequest, background_tasks: Background
             status_code=status_for(Outcome.INVALID_REQUEST),
             detail="tenant_id is required",
         )
-    _update_job(request.job_id, status="RUNNING", startedAt=datetime.now(UTC))
-    background_tasks.add_task(_run_azure_discovery, request)
+    _start_job(_run_azure_discovery, request)
     return {"job_id": request.job_id, "status": "RUNNING"}
+
+
+def _start_job(
+    worker: Callable[[DiscoveryStartRequest, job_lease.JobLease | None], None],
+    request: DiscoveryStartRequest,
+) -> None:
+    """Admit, claim and submit one job (CORE #164).
+
+    The admission slot is reserved *before* the claim: at capacity the start is
+    refused with 503 + Retry-After and the row is left QUEUED, untouched. Once
+    reserved, the slot is freed by the job's done-callback, or here if the
+    claim or the submission fails.
+    """
+    if not _discovery_pool.reserve_slot():
+        logger.warning(
+            "[job:%s] refused: %d discovery job(s) already accepted",
+            request.job_id,
+            DISCOVERY_MAX_PENDING,
+        )
+        raise HTTPException(
+            status_code=status_for(Outcome.UNAVAILABLE),
+            detail=_DISCOVERY_BUSY_ERROR,
+            headers={"Retry-After": str(DISCOVERY_RETRY_AFTER_SECONDS)},
+        )
+    try:
+        lease = _claim_or_raise(request.job_id)
+        _submit_worker(worker, request, lease)
+    except BaseException:
+        _discovery_pool.release_slot()
+        raise
+
+
+def _submit_worker(
+    worker: Callable[[DiscoveryStartRequest, job_lease.JobLease | None], None],
+    request: DiscoveryStartRequest,
+    lease: job_lease.JobLease | None,
+) -> None:
+    """Hand a claimed job, with its already-running heartbeat, to the discovery executor.
+
+    Refused with 503 when the process began shutting down — the executor checks
+    the shutdown latch *after* the claim, because a claim can land after the
+    shutdown sweep — or when the executor will not take the job. Either way the
+    heartbeat is stopped and the claimed job released (owner-guarded) so it does
+    not wait for lease expiry.
+    """
+    job_id = request.job_id
+    try:
+        future = _discovery_pool.submit(worker, request, lease)
+    except Exception as exc:
+        logger.warning("[job:%s] discovery not scheduled: %s", job_id, exc)
+        _abandon_claim(job_id, lease)
+        raise HTTPException(
+            status_code=status_for(Outcome.UNAVAILABLE), detail=_RESTARTING_JOB_ERROR
+        ) from None
+    future.add_done_callback(partial(_on_worker_done, job_id, lease))
+
+
+def _claim_or_raise(job_id: str) -> job_lease.JobLease | None:
+    """Claim the job for this process and start its heartbeat, or refuse (CORE #164).
+
+    404 when the row does not exist; 409 with the current status when it is not
+    QUEUED (already running, finished or cancelled) — a retried or doubled POST
+    never starts a second worker. The heartbeat starts here, on its own daemon
+    thread, the moment the claim commits: the job may wait in the discovery
+    executor's queue when every worker is busy, and the claim must not expire meanwhile.
+    Local dev (no database) has no row to claim and returns ``None``.
+    """
+    if not DATABASE_URL:
+        return None
+    current = _claim_job(job_id)
+    if current is None:
+        return _start_job_lease(job_id)
+    if current == _JOB_MISSING:
+        raise HTTPException(status_code=status_for(Outcome.NOT_FOUND), detail="job not found")
+    raise HTTPException(
+        status_code=status_for(Outcome.CONFLICT),
+        detail=f"job is {current}, not QUEUED — it cannot be started again",
+    )
 
 
 @app.get("/discovery/jobs/{job_id}")
@@ -2056,14 +2636,15 @@ def get_job_status(job_id: str) -> dict:
             status_code=status_for(Outcome.NOT_CONFIGURED),
             detail="DATABASE_URL not configured",
         )
-    # Reap this job first if its heartbeat has gone stale, so the row read below
-    # reflects the FAILED state rather than a RUNNING spinner forever (REL-001).
+    # Reap this job first if its lease has expired, so the row read below
+    # reflects the ended state rather than a RUNNING spinner forever (REL-001).
     _reap_stale_jobs(job_id)
     with _get_db() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """SELECT id, status, "startedAt", "completedAt",
-                          "findingsCount", "errorMessage", "progressLog", "updatedAt"
+                          "findingsCount", "errorMessage", "progressLog", "updatedAt",
+                          "heartbeatAt", "cancelRequestedAt"
                    FROM "DiscoveryJob" WHERE id = %s""",
                 (job_id,),
             )
@@ -2071,6 +2652,83 @@ def get_job_status(job_id: str) -> dict:
     if not row:
         raise HTTPException(status_code=status_for(Outcome.NOT_FOUND), detail="job not found")
     return dict(row)
+
+
+@app.post("/discovery/jobs/{job_id}/cancel")
+def cancel_job(job_id: str) -> dict:
+    """Cancel a discovery job (CORE #164).
+
+    QUEUED ends CANCELLED at once. RUNNING is cooperative: ``cancelRequestedAt``
+    is set and the worker ends CANCELLED at its next checkpoint without writing
+    findings (cloud SDK calls already in flight finish first); if the job's lease
+    has already expired it is reaped to CANCELLED right here. A RUNNING job with
+    no heartbeat was started by an API image older than the lease, whose worker
+    never reads ``cancelRequestedAt`` and writes unconditionally: nothing is
+    recorded, an expired one is reaped (FAILED, as before), and otherwise the
+    cancel is refused with 409 rather than accepted and silently ignored. A
+    finished job is a 409 carrying its status; an unknown id is a 404.
+    """
+    if not DATABASE_URL:
+        raise HTTPException(
+            status_code=status_for(Outcome.NOT_CONFIGURED),
+            detail="DATABASE_URL not configured",
+        )
+    with _get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                'SELECT status, "heartbeatAt" FROM "DiscoveryJob" WHERE id = %s FOR UPDATE',
+                (job_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                raise HTTPException(
+                    status_code=status_for(Outcome.NOT_FOUND), detail="job not found"
+                )
+            status = str(row["status"])
+            legacy = status == "RUNNING" and row["heartbeatAt"] is None
+            if status == "QUEUED":
+                cur.execute(
+                    """UPDATE "DiscoveryJob"
+                       SET status = 'CANCELLED', "errorMessage" = %s,
+                           "completedAt" = NOW(), "updatedAt" = NOW()
+                       WHERE id = %s AND status = 'QUEUED'""",
+                    (_CANCELLED_JOB_MESSAGE, job_id),
+                )
+            elif status == "RUNNING" and not legacy:
+                # Only leased rows reach here; the CASE also keeps a legacy row's
+                # updatedAt (its liveness timestamp) untouched if one ever does.
+                cur.execute(
+                    """UPDATE "DiscoveryJob"
+                       SET "cancelRequestedAt" = COALESCE("cancelRequestedAt", NOW()),
+                           "updatedAt" = CASE WHEN "heartbeatAt" IS NOT NULL
+                                              THEN NOW() ELSE "updatedAt" END
+                       WHERE id = %s AND status = 'RUNNING'""",
+                    (job_id,),
+                )
+            elif status != "RUNNING":
+                raise HTTPException(
+                    status_code=status_for(Outcome.CONFLICT),
+                    detail=f"job is already {status}; there is nothing to cancel",
+                )
+        conn.commit()
+    if status == "QUEUED":
+        return {"job_id": job_id, "status": "CANCELLED", "cancel_requested": False}
+    if legacy:
+        # An expired legacy job is reaped (FAILED — no cancel was recorded);
+        # a live one cannot be stopped by this API.
+        if _reap_stale_jobs(job_id):
+            raise HTTPException(
+                status_code=status_for(Outcome.CONFLICT),
+                detail="job is already FAILED (it had stopped reporting progress); "
+                "there is nothing to cancel",
+            )
+        raise HTTPException(
+            status_code=status_for(Outcome.CONFLICT), detail=_LEGACY_CANCEL_CONFLICT
+        )
+    # An orphaned RUNNING job will never reach a checkpoint: reap it now.
+    if _reap_stale_jobs(job_id):
+        return {"job_id": job_id, "status": "CANCELLED", "cancel_requested": True}
+    return {"job_id": job_id, "status": "RUNNING", "cancel_requested": True}
 
 
 # ─── Background discovery task ────────────────────────────────────────────────
@@ -2098,17 +2756,33 @@ def _cleanup_discovery_tmpdir(job_id: str, tmpdir: Path | None) -> None:
         )
 
 
-def _run_azure_discovery(request: DiscoveryStartRequest) -> None:
+def _attach_job_lease(job_id: str, lease: job_lease.JobLease | None) -> job_lease.JobLease | None:
+    """The worker takes over the heartbeat the start handler began (CORE #164).
+
+    A worker called without one (a direct call, not via ``/discovery/start``)
+    starts its own, as before.
+    """
+    if lease is None:
+        lease = _start_job_lease(job_id)
+    if lease is not None:
+        lease.attach()
+    return lease
+
+
+def _run_azure_discovery(
+    request: DiscoveryStartRequest, lease: job_lease.JobLease | None = None
+) -> None:
     job_id = request.job_id
     engagement_id = request.engagement_id
     progress: list[str] = []
+    lease = _attach_job_lease(job_id, lease)
 
     def _log(msg: str) -> None:
         ts = datetime.now(UTC).strftime("%H:%M:%S")
         entry = f"[{ts} UTC] {msg}"
         progress.append(entry)
         logger.info("[job:%s] %s", job_id, msg)
-        _update_job(job_id, progressLog=json.dumps(progress))
+        _record_progress(job_id, lease, progress)
 
     tmpdir: Path | None = None
     try:
@@ -2175,17 +2849,13 @@ def _run_azure_discovery(request: DiscoveryStartRequest) -> None:
                 len(all_findings),
             )
         _log(f"Writing {len(all_findings)} finding(s) to database…")
-        _replace_discovery_findings(engagement_id, request.credential_id, all_findings)
-        _advance_engagement_status(engagement_id)
-
-        topology_json = topology.model_dump_json()
-        _update_job(
+        _persist_discovery_result(
             job_id,
-            status="COMPLETED",
-            completedAt=datetime.now(UTC),
-            findingsCount=len(all_findings),
-            topologyJson=topology_json,
-            progressLog=json.dumps(progress + ["Done."]),
+            engagement_id,
+            request.credential_id,
+            all_findings,
+            topology.model_dump_json(),
+            [*progress, "Done."],
         )
 
         # Phase C: materialize stat-master records (best effort — never fail the job)
@@ -2195,7 +2865,13 @@ def _run_azure_discovery(request: DiscoveryStartRequest) -> None:
         except Exception:
             logger.exception("[job:%s] stat-master rebuild failed", job_id)
 
+    except _JobInterrupted as stop:
+        _end_interrupted_job(job_id, stop.reason, progress)
     except Exception as exc:
+        if lease is not None and lease.reason is not None:
+            # The stop signal surfaced as another error (an SDK wrapped it).
+            _end_interrupted_job(job_id, lease.reason, progress)
+            return
         # Raw exception text can embed tenant/client ids, AAD endpoints, DB host
         # or a plaintext secret; persist only the sanitized, category-level
         # message (PY-011). The full detail is logged server-side by the
@@ -2204,14 +2880,10 @@ def _run_azure_discovery(request: DiscoveryStartRequest) -> None:
             exc, logger=logger, context=f"azure discovery job {job_id}"
         )
         logger.exception("[job:%s] discovery failed", job_id)
-        _update_job(
-            job_id,
-            status="FAILED",
-            errorMessage=sanitized.client_message,
-            completedAt=datetime.now(UTC),
-            progressLog=json.dumps(progress),
-        )
+        _fail_job(job_id, sanitized.client_message, progress)
     finally:
+        if lease is not None:
+            lease.stop()
         _cleanup_discovery_tmpdir(job_id, tmpdir)
 
 
@@ -2237,7 +2909,9 @@ def _aws_refusal_message(exc: Exception) -> str | None:
     return message
 
 
-def _run_aws_discovery(request: DiscoveryStartRequest) -> None:
+def _run_aws_discovery(
+    request: DiscoveryStartRequest, lease: job_lease.JobLease | None = None
+) -> None:
     """AWS counterpart of _run_azure_discovery (CNA-0.90 §3: AWS end-to-end).
 
     Findings come from the cna package's AnalysisEngine AWS rules rather than
@@ -2248,13 +2922,14 @@ def _run_aws_discovery(request: DiscoveryStartRequest) -> None:
     job_id = request.job_id
     engagement_id = request.engagement_id
     progress: list[str] = []
+    lease = _attach_job_lease(job_id, lease)
 
     def _log(msg: str) -> None:
         ts = datetime.now(UTC).strftime("%H:%M:%S")
         entry = f"[{ts} UTC] {msg}"
         progress.append(entry)
         logger.info("[job:%s] %s", job_id, msg)
-        _update_job(job_id, progressLog=json.dumps(progress))
+        _record_progress(job_id, lease, progress)
 
     tmpdir: Path | None = None
     try:
@@ -2290,7 +2965,7 @@ def _run_aws_discovery(request: DiscoveryStartRequest) -> None:
         else:
             _log("No region filter — will discover all enabled regions.")
 
-        discovery = AWSDiscovery(store, options)
+        discovery = AWSDiscovery(store, options, progress_callback=_log)
 
         _log("Running discovery — this may take a few minutes…")
         topology = discovery.run()
@@ -2336,19 +3011,22 @@ def _run_aws_discovery(request: DiscoveryStartRequest) -> None:
                 len(all_findings),
             )
         _log(f"Writing {len(all_findings)} finding(s) to database…")
-        _replace_discovery_findings(engagement_id, request.credential_id, all_findings)
-        _advance_engagement_status(engagement_id)
-
-        _update_job(
+        _persist_discovery_result(
             job_id,
-            status="COMPLETED",
-            completedAt=datetime.now(UTC),
-            findingsCount=len(all_findings),
-            topologyJson=topology.model_dump_json(),
-            progressLog=json.dumps(progress + ["Done."]),
+            engagement_id,
+            request.credential_id,
+            all_findings,
+            topology.model_dump_json(),
+            [*progress, "Done."],
         )
 
+    except _JobInterrupted as stop:
+        _end_interrupted_job(job_id, stop.reason, progress)
     except Exception as exc:
+        if lease is not None and lease.reason is not None:
+            # The stop signal surfaced as another error (an SDK wrapped it).
+            _end_interrupted_job(job_id, lease.reason, progress)
+            return
         # Sanitize before persisting — raw boto3/psycopg2 text can carry ARNs,
         # endpoints, or a plaintext secret into DiscoveryJob.errorMessage (PY-011).
         error_message = _aws_refusal_message(exc)
@@ -2359,12 +3037,8 @@ def _run_aws_discovery(request: DiscoveryStartRequest) -> None:
         else:
             progress.append(error_message)
         logger.exception("[job:%s] AWS discovery failed", job_id)
-        _update_job(
-            job_id,
-            status="FAILED",
-            errorMessage=error_message,
-            completedAt=datetime.now(UTC),
-            progressLog=json.dumps(progress),
-        )
+        _fail_job(job_id, error_message, progress)
     finally:
+        if lease is not None:
+            lease.stop()
         _cleanup_discovery_tmpdir(job_id, tmpdir)

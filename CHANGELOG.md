@@ -79,6 +79,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **API: discovery jobs hold a heartbeat lease and persist in one transaction (CORE
+  #164 / CORE T-706, part 1).** `/discovery/start` claims a job only from QUEUED (a repeated
+  POST returns 409 and starts nothing), a heartbeat thread renews `heartbeatAt` every 30
+  seconds, and every progress, failure and completion write is guarded by the lease
+  owner. Findings replacement, the engagement status advance and COMPLETED now commit
+  in one transaction under `SELECT … FOR UPDATE`, so a crash or a lost lease leaves
+  nothing half-written. A periodic reaper (and the startup and poll reaps) fails a
+  RUNNING job whose lease expired after 180 seconds — keyed on the lease, so it is safe
+  with two overlapping ECS tasks or Container Apps revisions — and a QUEUED job that
+  never started; rows from an older image keep the `CNA_STALE_JOB_MINUTES` rule. SIGTERM
+  releases this process's jobs at once. New `POST /discovery/jobs/{id}/cancel`.
+  Migration `20261221000020_job_leases` adds five nullable columns and nothing else:
+  **rolling the image back is safe** — an older Prisma client never selects columns it
+  does not declare (the opposite of CORE #166's dropped columns), and older API code
+  falls back to its `updatedAt` reaper. No new runtime variable. Findings replacement also
+  takes a per-credential advisory lock, SIGTERM releases jobs before uvicorn drains
+  background tasks, and AWS discovery checks the lease between accounts and regions.
+
 - **`200-build-images` requests a registry token only on `refs/heads/main` (CORE #175).**
   A `workflow_dispatch` from a feature branch used to build, push by digest and sign
   all four images (only `tag-images` was main-only). `build-images` and `build-web`

@@ -156,6 +156,9 @@ export const FIXED_JOB_ERRORS: ReadonlySet<string> = new Set([
   "aws_role_arn is required for AWS discovery",
   "tenant_id is required",
   "job not found",
+  // BearerTokenMiddleware (apps/cna-api/auth.py) when the web's CNA_API_TOKEN
+  // is not the API's: discovery never started.
+  "unauthorized",
   "Discovery was interrupted — start it again.",
   "The discovery service is busy — try again shortly.",
   "CNA_API_INTERNAL_URL is not configured.",

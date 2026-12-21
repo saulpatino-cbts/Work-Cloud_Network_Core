@@ -49,12 +49,12 @@ export const AWS_PARTITIONS = ["aws", "aws-us-gov", "aws-cn"] as const;
 export type AwsPartition = (typeof AWS_PARTITIONS)[number];
 // IAM limits: a role path is at most 512 characters, a role name at most 64.
 export const AWS_ROLE_PATH_MAX_LENGTH = 512;
-const AWS_NAME_CHARS = "A-Za-z0-9_+=,.@\\-";
+export const AWS_NAME_CHARS = "A-Za-z0-9_+=,.@\\-";
 // IAM's role-path rule is wider than its name rule: "/", or "/" + printable
 // ASCII U+0021-U+007E ("/" included) + "/" (IAM CreateRole API reference).
 // "*" (U+002A) and "?" (U+003F) are excluded, so a role ARN is never a
 // wildcard pattern. Mirrors _AWS_ROLE_PATH_CHARS in cna/core/auth.py.
-const AWS_ROLE_PATH_CHARS = "\\x21-\\x29\\x2B-\\x3E\\x40-\\x7E";
+export const AWS_ROLE_PATH_CHARS = "\\x21-\\x29\\x2B-\\x3E\\x40-\\x7E";
 const AWS_ROLE_ARN_RE = new RegExp(
   `^arn:(${AWS_PARTITIONS.join("|")}):iam::([0-9]{12}):role` +
     `(/(?:[${AWS_ROLE_PATH_CHARS}]+/)?)([${AWS_NAME_CHARS}]{1,64})$`,

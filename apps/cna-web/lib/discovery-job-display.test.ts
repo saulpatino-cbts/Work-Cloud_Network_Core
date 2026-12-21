@@ -272,6 +272,9 @@ const CURRENT_ERRORS = [
   // As the web stores a long credential refusal: bounded by summarizeErrorText.
   ...CREDENTIAL_REFUSED_MESSAGES.filter((m) => m.length > MAX_LEN).map((m) => summarizeErrorText(JSON.stringify({ detail: m }), "aws")),
   "AWS discovery refused (assume_role_denied): AssumeRole failed for arn:aws-us-gov:iam::123456789012:role/path/to/CNA+Scan@x: access denied.",
+  // Role ARNs both credential validators accept (aws_credential_vectors.json).
+  "AWS discovery refused (trust_probe_failed): Could not verify that arn:aws:iam::123456789012:role/team!network/Scanner requires the external ID; refusing to use it.",
+  `AWS discovery refused (assume_role_denied): AssumeRole failed for arn:aws:iam::123456789012:role/${"p".repeat(510)}/${"n".repeat(64)}: access denied.`,
   "Discovery failed to start (API error 500).",
   "job is RUNNING, not QUEUED — it cannot be started again",
 ];

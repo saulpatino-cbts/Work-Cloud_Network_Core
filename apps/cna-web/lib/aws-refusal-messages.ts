@@ -6,11 +6,16 @@
 // aws_discovery.py, cna/core/auth.py and apps/cna-api/main.py renders to one of
 // them. A message is shown only when it matches a whole template; its only
 // variable fields are the operator's own role ARN and a credential mode name.
+import { AWS_NAME_CHARS, AWS_PARTITIONS, AWS_ROLE_PATH_CHARS, AWS_ROLE_PATH_MAX_LENGTH } from "./aws-auth-mode";
 import { MAX_LEN } from "./summarize-error";
 
-// The role ARN a refusal names (the operator's own input, already validated by
-// parse_aws_role_arn). No spaces: it cannot carry a sentence of provider text.
-export const AWS_ROLE_ARN_PATTERN = "arn:aws[a-z-]*:iam::[0-9]{12}:role/[A-Za-z0-9_+=,.@/-]{1,512}";
+// The role ARN a refusal names: the operator's own input, already validated by
+// parse_aws_role_arn, so the same grammar and limits (aws-auth-mode.ts). A
+// path is "/" or "/<printable ASCII>/" of at most 512 characters, a name at most
+// 64. Neither allows a space, so the slot cannot carry a sentence of provider text.
+export const AWS_ROLE_ARN_PATTERN =
+  `arn:(?:${AWS_PARTITIONS.join("|")}):iam::[0-9]{12}:role` +
+  `/(?:[${AWS_ROLE_PATH_CHARS}]{1,${AWS_ROLE_PATH_MAX_LENGTH - 2}}/)?[${AWS_NAME_CHARS}]{1,64}`;
 // AwsCredentialSource values in cna/core/auth.py.
 export const AWS_CREDENTIAL_MODES = ["ACCESS_KEY", "APPLIANCE_IDENTITY", "AMBIENT"] as const;
 const ROLE_FIELD = "{role}";

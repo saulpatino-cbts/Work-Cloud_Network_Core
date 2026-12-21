@@ -14,6 +14,7 @@
     "aws_role_arn is required for AWS discovery",
     "tenant_id is required",
     "job not found",
+    "unauthorized",
     "Discovery was interrupted — start it again.",
     "The discovery service is busy — try again shortly.",
     "CNA_API_INTERNAL_URL is not configured.",
@@ -24,7 +25,7 @@
     "^Discovery failed to start \\(API error \\d{3}\\)\\.$",
     "^job is [A-Z_]+, not QUEUED — it cannot be started again$"
   ],
-  "aws_role_arn_pattern": "arn:aws[a-z-]*:iam::[0-9]{12}:role/[A-Za-z0-9_+=,.@/-]{1,512}",
+  "aws_role_arn_pattern": "arn:(?:aws|aws-us-gov|aws-cn):iam::[0-9]{12}:role/(?:[\\x21-\\x29\\x2B-\\x3E\\x40-\\x7E]{1,510}/)?[A-Za-z0-9_+=,.@\\-]{1,64}",
   "aws_credential_modes": [
     "ACCESS_KEY",
     "APPLIANCE_IDENTITY",

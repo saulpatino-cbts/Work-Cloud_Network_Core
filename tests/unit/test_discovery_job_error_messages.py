@@ -482,3 +482,55 @@ class TestAwsRefusalMessages:
                 detail_prefix=api_main.STORED_AWS_CREDENTIAL_REFUSED_PREFIX,
             )
         assert caught.value.detail in _CREDENTIAL_REFUSED_MESSAGES
+
+
+# CORE #319 review (PRRT_kwDOUbVS1c7HPIQ0): BearerTokenMiddleware answers a
+# mismatched CNA_API_TOKEN with {"detail": "unauthorized"}, which the web stores
+# as the job's errorMessage (sanitizeBackendDetail). It must stay displayable.
+def test_api_token_middleware_detail_is_allowed() -> None:
+    tree = ast.parse((_REPO_ROOT / "apps" / "cna-api" / "auth.py").read_text(encoding="utf-8"))
+    details = [
+        value.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Dict)
+        for key, value in zip(node.keys, node.values, strict=True)
+        if isinstance(key, ast.Constant)
+        and key.value == "detail"
+        and isinstance(value, ast.Constant)
+        and isinstance(value.value, str)
+    ]
+    assert details == ["unauthorized"]
+    assert all(detail in _EXACT for detail in details)
+
+
+def _expand(value: object) -> str:
+    """The aws_credential_vectors.json ``repeat`` / ``concat`` encodings, as in test_auth.py."""
+    if isinstance(value, dict) and "repeat" in value:
+        return value["repeat"] * value["count"]
+    if isinstance(value, dict) and "concat" in value:
+        return "".join(_expand(part) for part in value["concat"])
+    assert isinstance(value, str)
+    return value
+
+
+_VALID_ROLE_ARNS = [
+    f"arn:{v['partition']}:iam::{v['account_id']}:role{_expand(v['path'])}{_expand(v['name'])}"
+    for v in json.loads(
+        (_REPO_ROOT / "tests" / "fixtures" / "aws_credential_vectors.json").read_text(encoding="utf-8")
+    )["role_arns"]
+    if v["ok"]
+]
+
+
+# CORE #319 review (PRRT_kwDOUbVS1c7HPIQK): the {role} slot accepts every role
+# ARN the shared validators accept, so no current refusal loses its remediation.
+@pytest.mark.parametrize("role_arn", _VALID_ROLE_ARNS)
+def test_every_valid_role_arn_fills_a_refusal_template(role_arn: str) -> None:
+    from cna.core.auth import parse_aws_role_arn
+
+    parse_aws_role_arn(role_arn)
+    for category, refusal in _AWS_REFUSALS.items():
+        for template in refusal["messages"]:
+            message = f"AWS discovery refused ({category}): {template.replace(_ROLE_FIELD, role_arn)}"
+            assert _allowed(message), message
+            assert _allowed(f"{message} Fix: {refusal['remediation']}")

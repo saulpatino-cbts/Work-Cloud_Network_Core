@@ -604,3 +604,56 @@ def test_startup_with_invalid_provider_config_withdraws_nothing(monkeypatch, cap
     assert chat_router.withdraw_byo_ack_on_startup() is False
     assert chat_router.BYO_DATA_EGRESS_ACK_KEY in store.rows
     assert "not-a-provider" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("mode", "providers", "cause"),
+    [
+        pytest.param("byo-api", '["anthropic","openai"]', "provider-change", id="provider change"),
+        pytest.param("saas", '["anthropic"]', "byo-disabled", id="byo disabled"),
+    ],
+)
+def test_withdrawal_log_names_the_cause(monkeypatch, caplog, mode, providers, cause):
+    monkeypatch.setenv("CNA_AI_MODE", mode)
+    monkeypatch.setenv("CNA_BYO_AI_PROVIDERS", providers)
+    store = _AppSettingStore({chat_router.BYO_DATA_EGRESS_ACK_KEY: ACK_VALUE})
+    store.install(monkeypatch)
+
+    with caplog.at_level("WARNING", logger="cna-api.chat"):
+        assert chat_router.withdraw_byo_ack_on_startup() is True
+    assert f"BYO data-egress acknowledgement withdrawn ({cause})" in caplog.text
+
+
+def test_failed_withdrawal_still_refuses_the_chat(monkeypatch, caplog):
+    monkeypatch.setenv("CNA_AI_MODE", "byo-api")
+    monkeypatch.setenv("CNA_BYO_AI_PROVIDERS", '["anthropic","openai"]')
+    monkeypatch.setattr(
+        chat_router, "decrypt", lambda _blob: pytest.fail("decrypt must not run for a stale ack")
+    )
+
+    def failing_withdrawal(_providers):
+        raise ConnectionError("database unreachable at db.internal")
+
+    monkeypatch.setattr(chat_router, "withdraw_byo_ack_for_changed_providers", failing_withdrawal)
+
+    with pytest.raises(chat_router.ChatConfigError, match="admin acknowledges"):
+        chat_router._load_byo_credentials(
+            {chat_router.BYO_DATA_EGRESS_ACK_KEY: ACK_VALUE}, ("anthropic", "openai")
+        )
+    assert "BYO ack withdrawal failed (ConnectionError)" in caplog.text
+    assert "db.internal" not in caplog.text
+
+
+def test_startup_swallows_a_database_error(monkeypatch, caplog):
+    monkeypatch.setenv("CNA_AI_MODE", "byo-api")
+    monkeypatch.setenv("CNA_BYO_AI_PROVIDERS", '["anthropic"]')
+    monkeypatch.setattr(chat_router, "DATABASE_URL", "postgresql://test")
+
+    def unreachable(_url):
+        raise ConnectionError("database unreachable at db.internal")
+
+    monkeypatch.setattr(chat_router.db, "connection", unreachable)
+
+    assert chat_router.withdraw_byo_ack_on_startup() is False
+    assert "BYO ack startup provider check skipped (ConnectionError)" in caplog.text
+    assert "db.internal" not in caplog.text

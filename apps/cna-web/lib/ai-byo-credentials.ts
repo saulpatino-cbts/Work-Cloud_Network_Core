@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 
 import { decrypt, encrypt } from "./crypto";
 import { prisma } from "./prisma";
+import { recordAuditEvent } from "./audit";
 import { BYO_PROBE_BUDGET, createAnthropicClient, createOpenAiClient } from "./ai-provider-clients";
 
 import {
@@ -261,19 +262,33 @@ type ByoEgressSnapshot = ByoAckBinding & {
  * both test suites pin the same vectors.
  */
 export function byoAckProviderSetChanged(ackValue: string | null | undefined, current: readonly string[]): boolean {
+  const acked = ackedProviderList(ackValue);
+  return acked !== null && !sameProviders(acked, ackProviders(current));
+}
+
+/** The ack's provider list, sorted; null when the ack or its list is malformed. */
+function ackedProviderList(ackValue: string | null | undefined): string[] | null {
   const raw = clean(ackValue);
-  if (!raw) return false;
+  if (!raw) return null;
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
-    return false;
+    return null;
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
   const acked = (parsed as { providers?: unknown }).providers;
-  if (!Array.isArray(acked) || !acked.every((p) => typeof p === "string")) return false;
-  return !sameProviders([...(acked as string[])].sort(), ackProviders(current));
+  if (!Array.isArray(acked) || !acked.every((p) => typeof p === "string")) return null;
+  return [...(acked as string[])].sort();
 }
+
+/** Audit reasons for an automatic withdrawal (the key-change reason lives in the admin action). */
+export const ACK_WITHDRAWN_BY_PROVIDER_CHANGE = "provider-change";
+export const ACK_WITHDRAWN_BY_BYO_DISABLED = "byo-disabled";
+/** Actor role recorded when the system, not an admin, withdrew the ack. */
+export const SYSTEM_AUDIT_ROLE = "system";
+/** Upper bound on the startup withdrawal, so an unreachable database cannot delay boot. */
+export const BYO_ACK_STARTUP_TIMEOUT_MS = 5_000;
 
 /**
  * Deletes the ack row when its provider list is not the current set, guarded
@@ -289,8 +304,25 @@ async function withdrawAckRowIfProvidersChanged(
   const { count } = await prisma.appSetting.deleteMany({
     where: { key: BYO_DATA_EGRESS_ACK_KEY, value: row.value, updatedAt: row.updatedAt },
   });
-  if (count > 0) console.warn("[byo-ack] data-egress acknowledgement withdrawn: the enabled providers changed");
-  return count > 0;
+  if (count === 0) return false;
+  const reason = current.length === 0 ? ACK_WITHDRAWN_BY_BYO_DISABLED : ACK_WITHDRAWN_BY_PROVIDER_CHANGE;
+  console.warn(`[byo-ack] data-egress acknowledgement withdrawn (${reason})`);
+  // Same audit action as an admin clear or a key change (R-2), with a system
+  // actor. Provider ids are not secret. recordAuditEvent never throws.
+  await recordAuditEvent({
+    action: "ai.byo-egress-ack.clear",
+    actorId: null,
+    actorEmail: null,
+    actorRole: SYSTEM_AUDIT_ROLE,
+    targetType: "AppSetting",
+    targetId: BYO_DATA_EGRESS_ACK_KEY,
+    metadata: {
+      reason,
+      previousProviders: (ackedProviderList(row.value) ?? []).join(","),
+      currentProviders: ackProviders(current).join(","),
+    },
+  });
+  return true;
 }
 
 /**
@@ -307,6 +339,33 @@ export async function withdrawByoAckForChangedProviders(): Promise<boolean> {
     select: { value: true, updatedAt: true },
   });
   return withdrawAckRowIfProvidersChanged(row, current);
+}
+
+/**
+ * The web startup hook: withdrawByoAckForChangedProviders(), bounded by
+ * `timeoutMs` and never throwing, so neither an unreachable database nor an
+ * invalid provider configuration can delay or fail boot. A timed-out call is
+ * abandoned, not cancelled; the next ack read withdraws a stale ack anyway.
+ */
+export async function withdrawByoAckOnStartup(timeoutMs: number = BYO_ACK_STARTUP_TIMEOUT_MS): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => resolve("timeout"), timeoutMs);
+    timer.unref?.();
+  });
+  try {
+    const result = await Promise.race([withdrawByoAckForChangedProviders(), timeout]);
+    if (result === "timeout") {
+      console.warn(`[byo-ack] startup provider check timed out after ${timeoutMs} ms`);
+      return false;
+    }
+    return result;
+  } catch (error) {
+    console.warn("[byo-ack] startup provider check skipped:", (error as Error)?.constructor?.name ?? "Error");
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** Ack row and every allowed key blob in one query, so they agree. */

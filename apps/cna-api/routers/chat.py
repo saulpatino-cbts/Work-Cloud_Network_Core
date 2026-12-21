@@ -277,7 +277,12 @@ def withdraw_byo_ack_for_changed_providers(providers: tuple[str, ...]) -> bool:
             )
             deleted = cur.rowcount > 0
     if deleted:
-        logger.warning("BYO data-egress acknowledgement withdrawn: the enabled providers changed")
+        # Log-only: the api tier has no audit-trail writer; the web tier records
+        # the same withdrawal as an ai.byo-egress-ack.clear audit row.
+        logger.warning(
+            "BYO data-egress acknowledgement withdrawn (%s)",
+            "provider-change" if providers else "byo-disabled",
+        )
     return deleted
 
 

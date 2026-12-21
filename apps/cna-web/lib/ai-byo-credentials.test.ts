@@ -19,6 +19,9 @@ vi.mock("./prisma", () => ({
   },
 }));
 
+const audit = vi.hoisted(() => ({ recordAuditEvent: vi.fn(async () => true) }));
+vi.mock("./audit", () => ({ recordAuditEvent: audit.recordAuditEvent }));
+
 const clients = vi.hoisted(() => {
   const list = vi.fn().mockResolvedValue({ data: [] });
   return {
@@ -55,6 +58,7 @@ import {
   setByoApiKey,
   setByoDataEgressAck,
   withdrawByoAckForChangedProviders,
+  withdrawByoAckOnStartup,
 } from "./ai-byo-credentials";
 
 const appSetting = vi.mocked(prisma.appSetting);
@@ -594,6 +598,79 @@ describe("a provider-set change durably withdraws the acknowledgement (PR #305 r
     appSetting.deleteMany.mockRejectedValueOnce(new Error("db down"));
     await expect(getByoDataEgressAck()).resolves.toBeNull();
     expect(console.warn).toHaveBeenCalledWith("[byo-ack] withdrawal failed:", "Error");
+  });
+
+  it("audits an automatic withdrawal with a system actor and both provider lists", async () => {
+    installStore({ "ai.byo.anthropic.apiKey": ANTHROPIC_BLOB, [ACK_KEY]: ANTHROPIC_ACK });
+    process.env.CNA_BYO_AI_PROVIDERS = '["openai","anthropic"]';
+    await getByoDataEgressAck();
+    expect(audit.recordAuditEvent).toHaveBeenCalledTimes(1);
+    expect(audit.recordAuditEvent).toHaveBeenCalledWith({
+      action: "ai.byo-egress-ack.clear",
+      actorId: null,
+      actorEmail: null,
+      actorRole: "system",
+      targetType: "AppSetting",
+      targetId: ACK_KEY,
+      metadata: { reason: "provider-change", previousProviders: "anthropic", currentProviders: "anthropic,openai" },
+    });
+  });
+
+  it("audits a startup withdrawal after leaving byo-api as byo-disabled", async () => {
+    installStore({ [ACK_KEY]: ANTHROPIC_ACK });
+    process.env.CNA_AI_MODE = "saas";
+    await expect(withdrawByoAckForChangedProviders()).resolves.toBe(true);
+    expect(audit.recordAuditEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: "ai.byo-egress-ack.clear",
+        actorRole: "system",
+        metadata: { reason: "byo-disabled", previousProviders: "anthropic", currentProviders: "" },
+      }),
+    );
+  });
+
+  it("writes no audit row when the guarded delete removed nothing", async () => {
+    installStore({ "ai.byo.anthropic.apiKey": ANTHROPIC_BLOB, [ACK_KEY]: ANTHROPIC_ACK });
+    process.env.CNA_BYO_AI_PROVIDERS = '["anthropic","openai"]';
+    appSetting.deleteMany.mockResolvedValueOnce({ count: 0 } as never);
+    await getByoDataEgressAck();
+    expect(appSetting.deleteMany).toHaveBeenCalledTimes(1);
+    expect(audit.recordAuditEvent).not.toHaveBeenCalled();
+  });
+
+  it("writes no audit row when the ack matches the current set", async () => {
+    installStore({ "ai.byo.anthropic.apiKey": ANTHROPIC_BLOB, [ACK_KEY]: ANTHROPIC_ACK });
+    await getByoDataEgressAck();
+    expect(audit.recordAuditEvent).not.toHaveBeenCalled();
+  });
+
+  it("bounds the startup withdrawal so an unreachable database cannot delay boot", async () => {
+    vi.useFakeTimers();
+    try {
+      appSetting.findUnique.mockReturnValue(new Promise(() => {}) as never);
+      const startup = withdrawByoAckOnStartup(5_000);
+      await vi.advanceTimersByTimeAsync(5_000);
+      await expect(startup).resolves.toBe(false);
+      expect(console.warn).toHaveBeenCalledWith("[byo-ack] startup provider check timed out after 5000 ms");
+      expect(appSetting.deleteMany).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("never throws from the startup hook, and logs only the error class", async () => {
+    installStore({ [ACK_KEY]: ANTHROPIC_ACK });
+    process.env.CNA_BYO_AI_PROVIDERS = '["not-a-provider"]';
+    await expect(withdrawByoAckOnStartup()).resolves.toBe(false);
+    expect(console.warn).toHaveBeenCalledWith("[byo-ack] startup provider check skipped:", expect.any(String));
+    expect(rows.has(ACK_KEY)).toBe(true);
+  });
+
+  it("withdraws through the startup hook when the set changed", async () => {
+    installStore({ [ACK_KEY]: ANTHROPIC_ACK });
+    process.env.CNA_BYO_AI_PROVIDERS = '["anthropic","openai"]';
+    await expect(withdrawByoAckOnStartup()).resolves.toBe(true);
+    expect(rows.has(ACK_KEY)).toBe(false);
   });
 
   it("withdraws at startup when the configured set differs", async () => {

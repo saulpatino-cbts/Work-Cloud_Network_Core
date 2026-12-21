@@ -272,8 +272,34 @@ describe("malformed findings responses reject like a refusal (PR #305 review)", 
     });
     expect(parseFindingsResponse(raw)).toEqual([
       VALID,
+      { ...VALID, recommendation: null },
       { ...VALID, title: "Lower-case severity", severity: "MEDIUM" },
     ]);
+  });
+
+  it("keeps an item without a recommendation, storing a null recommendation", () => {
+    const withoutRecommendation: Record<string, unknown> = { ...VALID };
+    delete withoutRecommendation.recommendation;
+    const raw = JSON.stringify({
+      findings: [withoutRecommendation, { ...VALID, title: "Blank recommendation", recommendation: "   " }],
+    });
+    expect(parseFindingsResponse(raw)).toEqual([
+      { ...VALID, recommendation: null },
+      { ...VALID, title: "Blank recommendation", recommendation: null },
+    ]);
+  });
+
+  it.each([
+    ["a json-tagged fence", "```json\n%s\n```"],
+    ["a bare fence", "```\n%s\n```"],
+    ["a fence with CRLF and surrounding whitespace", "  ```JSON\r\n%s\r\n```  \n"],
+  ])("strips %s around the JSON", (_name, template) => {
+    const raw = template.replace("%s", JSON.stringify({ findings: [VALID] }));
+    expect(parseFindingsResponse(raw)).toEqual([VALID]);
+  });
+
+  it("still rejects a fenced response that is not the findings schema", () => {
+    expect(() => parseFindingsResponse("```json\n{}\n```")).toThrow(AiMalformedCompletionError);
   });
 
   it("never quotes the response in the error", () => {

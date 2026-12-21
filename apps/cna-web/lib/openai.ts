@@ -22,7 +22,8 @@ export interface RawFinding {
   severity: FindingSeverity;
   category: string;
   description: string;
-  recommendation: string;
+  /** Optional: Finding.recommendation is nullable, so a missing one is stored as null. */
+  recommendation: string | null;
   msLearnLinks?: string[];
   frameworkMapping?: string;
 }
@@ -367,10 +368,12 @@ function nonBlankString(value: unknown): value is string {
 }
 
 /**
- * One finding item, or null when it cannot be stored: title, category,
- * description and recommendation must be non-blank strings and severity one
- * of FindingSeverity (case-insensitive). Optional fields of the wrong type are
- * left out rather than failing the item.
+ * One finding item, or null when it cannot be stored: title, category and
+ * description must be non-blank strings and severity one of FindingSeverity
+ * (case-insensitive). The recommendation is optional, like the nullable
+ * Finding.recommendation column: a missing, blank or non-string one is stored
+ * as null. Other optional fields of the wrong type are left out rather than
+ * failing the item.
  */
 function parseFindingItem(item: unknown): RawFinding | null {
   if (!item || typeof item !== "object" || Array.isArray(item)) return null;
@@ -378,13 +381,13 @@ function parseFindingItem(item: unknown): RawFinding | null {
   const severity = typeof f.severity === "string" ? f.severity.trim().toUpperCase() : "";
   if (!FINDING_SEVERITIES.has(severity)) return null;
   if (!nonBlankString(f.title) || !nonBlankString(f.category)) return null;
-  if (!nonBlankString(f.description) || !nonBlankString(f.recommendation)) return null;
+  if (!nonBlankString(f.description)) return null;
   const finding: RawFinding = {
     title: f.title,
     severity: severity as FindingSeverity,
     category: f.category,
     description: f.description,
-    recommendation: f.recommendation,
+    recommendation: nonBlankString(f.recommendation) ? f.recommendation : null,
   };
   if (Array.isArray(f.msLearnLinks) && f.msLearnLinks.every((link) => typeof link === "string")) {
     finding.msLearnLinks = f.msLearnLinks as string[];
@@ -394,7 +397,21 @@ function parseFindingItem(item: unknown): RawFinding | null {
 }
 
 /**
- * The findings in a json_object completion (PR #305 review). Throws
+ * One Markdown code fence wrapping the whole response (```json ... ``` or a
+ * bare ``` ... ```). Some models fence JSON even in json_object mode.
+ */
+const SURROUNDING_CODE_FENCE = /^```[\w-]*[ \t]*\r?\n([\s\S]*?)\r?\n?```$/;
+
+/** The response with a single surrounding Markdown code fence removed, if any. */
+function stripSurroundingCodeFence(raw: string): string {
+  const trimmed = raw.trim();
+  const match = SURROUNDING_CODE_FENCE.exec(trimmed);
+  return match ? match[1] : trimmed;
+}
+
+/**
+ * The findings in a json_object completion (PR #305 review). A single
+ * surrounding Markdown code fence is removed first. Throws
  * AiMalformedCompletionError, handled like a refusal, when the response is
  * not JSON, not an object, or has no `findings` array, so a malformed answer
  * is a failed focus rather than "no findings". `{"findings": []}` is a valid
@@ -405,7 +422,7 @@ function parseFindingItem(item: unknown): RawFinding | null {
 export function parseFindingsResponse(raw: string): RawFinding[] {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(raw);
+    parsed = JSON.parse(stripSurroundingCodeFence(raw));
   } catch {
     throw new AiMalformedCompletionError();
   }

@@ -1,6 +1,14 @@
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { AZURE_DISCOVERY_REQUIRED_ROLE } from "./azure-discovery-permissions";
-import { isCategorizedBlockReason, sanitizeBackendDetail, summarizeErrorText } from "./summarize-error";
+import {
+  CATEGORIZED_REASON_MAX_LEN,
+  isCategorizedBlockReason,
+  MAX_LEN,
+  sanitizeBackendDetail,
+  summarizeErrorText,
+} from "./summarize-error";
 
 describe("cloud-aware error summaries", () => {
   it("preserves Azure authorization advice and the default for existing callers", () => {
@@ -101,5 +109,67 @@ describe("cloud-aware error summaries", () => {
       "Network client creation failed: timeout",
     );
     expect(summarizeErrorText("AuthorizationFailed: legacy text", "azure")).toContain("Access denied by Azure");
+  });
+});
+
+// ─── Shared vectors (tests/fixtures/discovery_block_reasons.json) ───────────
+// The block_reason strings the backend really stores, pinned by
+// tests/unit/test_discovery_provider_error_text.py against the Python constants.
+type BlockReasonVectors = {
+  aws: Record<string, string>;
+  azure: Record<string, string>;
+  azure_all_collectors_failed: string;
+};
+const BLOCK_REASON_FIXTURE = join("tests", "fixtures", "discovery_block_reasons.json");
+
+function findBlockReasonFixture(): string {
+  let dir = process.cwd();
+  for (;;) {
+    const candidate = join(dir, BLOCK_REASON_FIXTURE);
+    if (existsSync(candidate)) return candidate;
+    const parent = dirname(dir);
+    if (parent === dir) throw new Error(`Shared vectors not found: ${BLOCK_REASON_FIXTURE}`);
+    dir = parent;
+  }
+}
+
+const BLOCK_REASONS = JSON.parse(readFileSync(findBlockReasonFixture(), "utf-8")) as BlockReasonVectors;
+
+describe("backend block_reason vectors (CORE #312 review)", () => {
+  it("include remediations longer than the free-text cap", () => {
+    expect(BLOCK_REASONS.azure.auth_failed.length).toBeGreaterThan(MAX_LEN);
+    expect(BLOCK_REASONS.aws.access_denied.length).toBeGreaterThan(MAX_LEN);
+  });
+
+  it.each(Object.entries(BLOCK_REASONS.aws))("shows the AWS %s reason whole", (_category, reason) => {
+    expect(summarizeErrorText(reason, "aws")).toBe(reason);
+  });
+
+  it.each(Object.entries(BLOCK_REASONS.azure).filter(([category]) => category !== "access_denied"))(
+    "shows the Azure %s reason whole",
+    (_category, reason) => {
+      expect(summarizeErrorText(reason, "azure")).toBe(reason);
+    },
+  );
+
+  it("maps the Azure access_denied reason to the canonical advice", () => {
+    expect(summarizeErrorText(BLOCK_REASONS.azure.access_denied, "azure")).toMatch(/^Access denied by Azure/);
+  });
+
+  it("shows the longest reason the backend writes whole", () => {
+    const reason = BLOCK_REASONS.azure_all_collectors_failed;
+    expect(reason.length).toBeLessThanOrEqual(CATEGORIZED_REASON_MAX_LEN);
+    expect(summarizeErrorText(reason, "azure")).toBe(reason);
+  });
+
+  it("still caps an oversized categorised reason", () => {
+    const summary = summarizeErrorText(`other: ${"x".repeat(CATEGORIZED_REASON_MAX_LEN * 2)}`, "azure");
+    expect(summary).toHaveLength(CATEGORIZED_REASON_MAX_LEN + 1);
+    expect(summary.endsWith("…")).toBe(true);
+  });
+
+  it("keeps the free-text cap for legacy reasons", () => {
+    const summary = summarizeErrorText("y".repeat(MAX_LEN * 2), "azure");
+    expect(summary).toHaveLength(MAX_LEN + 1);
   });
 });

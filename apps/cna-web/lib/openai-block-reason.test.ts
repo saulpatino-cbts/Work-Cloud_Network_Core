@@ -5,6 +5,8 @@ vi.mock("@/lib/ai-engine", () => ({ generateAiCompletion }));
 
 import { blockedFindingPromptDescription, BLOCKED_FINDING_UNKNOWN_REASON } from "./discovery-block";
 import { generateDeliverableContent, LEGACY_BLOCK_REASON_PLACEHOLDER, promptSafeBlockReason, summarizeTopology } from "./openai";
+import { buildSectionMessages } from "./report-prompts";
+import { buildEnvironmentSnapshot, COMPREHENSIVE_SECTIONS, type SectionInput } from "./report-sections";
 
 // CORE #312: no stored block_reason text — free text from earlier runs, or the
 // suffix after a category — may reach the model prompt.
@@ -75,5 +77,47 @@ describe("blocked-subscription findings in the deliverable prompt", () => {
     const prompt = JSON.stringify(generateAiCompletion.mock.calls[0][0]);
     expect(prompt).not.toContain("SENTINEL-312");
     expect(prompt).toContain(blockedFindingPromptDescription(BLOCKED_FINDING_UNKNOWN_REASON));
+  });
+});
+
+// The whole composed prompt of every comprehensive-report section, as
+// report-orchestrator builds it: environment snapshot, topology summary and the
+// section slice, including what the section regexes extract from descriptions.
+describe("blocked-subscription findings in the composed comprehensive-report prompts", () => {
+  // Provider-only text a run before CORE #312 stored: an RBAC message naming a
+  // resource group, and a control id the framework matcher would extract.
+  const PROVIDER_TEXT =
+    "(AuthorizationFailed) client 'SENTINEL-312' cannot read /subscriptions/0000/resourceGroups/RG-SECRET-312 under CIS Azure 31.2";
+  const SENTINELS = ["SENTINEL-312", "RG-SECRET-312", "CIS Azure 31.2"];
+
+  it("contain no provider-only text from a legacy blocked finding or block_reason", () => {
+    const topologyJson = blockedTopology(PROVIDER_TEXT);
+    const input: SectionInput = {
+      clientOrg: "Org",
+      engagementName: "Eng",
+      topologyJson,
+      topologySummary: summarizeTopology(topologyJson),
+      findings: [
+        {
+          id: "f1",
+          title: "Discovery blocked for subscription 'Prod'",
+          severity: "HIGH",
+          category: "Access Control",
+          description: `The service principal lacks permissions to discover subscription sub-1. Reason: ${PROVIDER_TEXT}. Network topology is unknown for this subscription.`,
+          recommendation: null,
+        },
+      ],
+    };
+    const meta = { clientOrg: "Org", engagementName: "Eng", title: "Assessment", date: "2026-12-21" };
+    const snapshot = buildEnvironmentSnapshot(input);
+    const prompts = COMPREHENSIVE_SECTIONS.flatMap((spec) => {
+      const slice = spec.slice(input);
+      if (!slice) return [];
+      const { system, user } = buildSectionMessages(spec, slice, meta, snapshot);
+      return [system, user];
+    });
+    expect(prompts.length).toBeGreaterThan(0);
+    const composed = prompts.join("\n");
+    for (const sentinel of SENTINELS) expect(composed).not.toContain(sentinel);
   });
 });

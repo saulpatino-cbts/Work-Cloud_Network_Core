@@ -5,7 +5,14 @@
 import { AZURE_DISCOVERY_REQUIRED_ROLE } from "./azure-discovery-permissions";
 import type { ApplianceCloud } from "./ai-engine-rules";
 
-const MAX_LEN = 220;
+// Free text (legacy reasons, backend detail) is cut to one short line.
+export const MAX_LEN = 220;
+// A categorised reason is the backend's own fixed remediation, not provider
+// text, so it gets a bound that fits the longest the backend writes (Azure
+// auth_failed with every Phase 1 collector listed is 803 characters; see
+// tests/fixtures/discovery_block_reasons.json) and still caps a tampered or
+// corrupted stored value.
+export const CATEGORIZED_REASON_MAX_LEN = 1000;
 // cna/api_errors.py deliberately omits the SDK cause from this message.
 const AWS_SANITIZED_DOWNSTREAM_ERROR = "A downstream AWS service request failed. See the API logs for details.";
 const AWS_AUTHORIZATION_ERROR = /\b(?:AccessDenied(?:Exception)?|UnauthorizedOperation)\b|not authorized to perform|access denied/i;
@@ -37,9 +44,9 @@ export function blockReasonCategory(reason: unknown): DiscoveryReasonCategory | 
   return match ? (match[1] as DiscoveryReasonCategory) : null;
 }
 
-function boundedFirstLine(text: string): string {
+function boundedFirstLine(text: string, maxLen: number = MAX_LEN): string {
   const firstLine = text.split("\n")[0].trim();
-  return firstLine.length > MAX_LEN ? `${firstLine.slice(0, MAX_LEN)}…` : firstLine;
+  return firstLine.length > maxLen ? `${firstLine.slice(0, maxLen)}…` : firstLine;
 }
 
 export function summarizeErrorText(reason: string, cloud: ApplianceCloud = "azure"): string {
@@ -61,7 +68,7 @@ export function summarizeErrorText(reason: string, cloud: ApplianceCloud = "azur
   const category = blockReasonCategory(firstLine);
   if (category) {
     if (cloud === "azure" && category === "access_denied") return AZURE_ACCESS_DENIED_ADVICE;
-    return boundedFirstLine(firstLine);
+    return boundedFirstLine(firstLine, CATEGORIZED_REASON_MAX_LEN);
   }
   if (cloud === "aws" && AWS_AUTHORIZATION_ERROR.test(text)) {
     return "Access denied by AWS — check the discovery role’s trust policy and the caller’s permission to assume it. If role assumption succeeds, check the role’s read permissions for the denied operation.";

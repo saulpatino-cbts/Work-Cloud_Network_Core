@@ -53,6 +53,29 @@ describe("comprehensive report sections", () => {
     expect(slices).toContain(blockedFindingPromptDescription(BLOCKED_FINDING_UNKNOWN_REASON));
     expect(slices).not.toContain("SENTINEL-312");
   });
+
+  it("extracts compliance frameworks from the prompt-safe description only", () => {
+    const compliance = COMPREHENSIVE_SECTIONS.find((s) => s.id === "compliance");
+    const legacy: ReportFinding = {
+      id: "f1",
+      title: BLOCKED_TITLE,
+      severity: "HIGH",
+      category: "Access Control",
+      description: `… Reason: ${LEAKED} under CIS Azure 31.2. Network topology is unknown.`,
+      recommendation: null,
+    };
+    const ordinary: ReportFinding = {
+      id: "f2",
+      title: "NSG allows RDP from Internet",
+      severity: "HIGH",
+      category: "Network Security",
+      description: "Violates NIST SP 800-53 AC-17.",
+      recommendation: null,
+    };
+    const slice = compliance?.slice({ clientOrg: "Org", engagementName: "Eng", findings: [legacy, ordinary] }) ?? "";
+    expect(slice).not.toContain("CIS Azure 31.2");
+    expect(slice).toContain("frameworks: NIST SP 800-53 AC-17");
+  });
 });
 
 describe("blockedBannerAdvice", () => {

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -656,3 +657,23 @@ class TestLogLinesCannotBeForged:
             azure_discovery._discover_subscription("sub-0001", "Prod")
 
         _assert_single_line_logs(caplog)
+
+
+class TestSharedBlockReasonVectors:
+    """tests/fixtures/discovery_block_reasons.json pins what the backend stores.
+
+    apps/cna-web/lib/summarize-error.test.ts reads the same file to prove the web
+    tier shows every reason whole; this keeps the file equal to the constants.
+    """
+
+    _PATH = Path(__file__).resolve().parents[1] / "fixtures" / "discovery_block_reasons.json"
+
+    def test_rows_equal_the_reasons_the_backend_builds(self):
+        vectors = json.loads(self._PATH.read_text(encoding="utf-8"))
+        assert vectors["aws"] == {
+            c: format_block_reason(c, r) for c, r in AWS_REGION_BLOCK_REMEDIATION.items()
+        }
+        assert vectors["azure"] == {
+            c: format_block_reason(c, r) for c, r in AZURE_BLOCK_REMEDIATION.items()
+        }
+        assert vectors["azure_all_collectors_failed"].startswith(vectors["azure"][AUTH_FAILED])

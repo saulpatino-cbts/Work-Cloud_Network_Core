@@ -512,9 +512,13 @@ def build_grounding_context(  # noqa: PLR0913
     grounded: list[GroundedFinding] = []
     for f in findings:
         title = str(f.get("title") or "")
+        # Sanitise first: every field derived from the description (the rule_id
+        # inferred from it included) must come from the prompt-safe text, so a
+        # stored provider message can never reach the prompt (CORE #312).
+        description = prompt_safe_finding_description(title, f.get("description"))
         rule_id = str(f.get("rule_id") or f.get("ruleId") or "")
         if not rule_id:
-            match = _RULE_ID_RE.search(title) or _RULE_ID_RE.search(str(f.get("description") or ""))
+            match = _RULE_ID_RE.search(title) or _RULE_ID_RE.search(description)
             rule_id = match.group(1) if match else ""
         cost = f.get("est_monthly_cost_usd") or f.get("estCostImpact")
         grounded.append(
@@ -530,7 +534,7 @@ def build_grounding_context(  # noqa: PLR0913
                 traffic_direction=str(
                     f.get("traffic_direction") or f.get("trafficDirection") or ""
                 ),
-                description=prompt_safe_finding_description(title, f.get("description"))[:600],
+                description=description[:600],
                 est_monthly_cost_usd=float(cost) if cost is not None else None,
             )
         )

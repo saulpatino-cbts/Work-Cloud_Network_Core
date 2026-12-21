@@ -518,9 +518,9 @@ describe("re-encryption keeps a valid BYO data-egress acknowledgement (CORE #179
     expect(ackOf(settings).credentialVersion).toBe(byoCredentialVersion(openaiOnly, blobsOf(settings)));
   });
 
-  it("leaves an unparsable ack untouched and still rewrites the key", async () => {
+  it.each(["not json", "null", "[]", "42"])("leaves an invalid ack (%s) untouched and still rewrites the key", async (value) => {
     const { creds, settings } = seed();
-    settings.push({ key: BYO_DATA_EGRESS_ACK_KEY, value: "not json", updatedAt: T0 });
+    settings.push({ key: BYO_DATA_EGRESS_ACK_KEY, value, updatedAt: T0 });
     const keyBefore = settings[0].value;
     setKeys(NEW_KEY, OLD_KEY);
     const db = fakeDb(creds, settings);
@@ -531,7 +531,7 @@ describe("re-encryption keeps a valid BYO data-egress acknowledgement (CORE #179
     expect(settings[0].value).not.toBe(keyBefore);
     expect(settings.find((r) => r.key === BYO_DATA_EGRESS_ACK_KEY)).toEqual({
       key: BYO_DATA_EGRESS_ACK_KEY,
-      value: "not json",
+      value,
       updatedAt: T0,
     });
   });

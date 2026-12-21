@@ -118,7 +118,9 @@ async function rebindByoAck(
   if (!ack?.value) return true;
   let parsed: Record<string, unknown>;
   try {
-    parsed = JSON.parse(ack.value) as Record<string, unknown>;
+    const json: unknown = JSON.parse(ack.value);
+    if (json === null || typeof json !== "object" || Array.isArray(json)) return true;
+    parsed = json as Record<string, unknown>;
   } catch {
     return true;
   }

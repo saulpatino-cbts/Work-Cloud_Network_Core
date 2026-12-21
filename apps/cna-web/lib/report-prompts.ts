@@ -9,6 +9,7 @@
 // calls narrate one coherent network instead of twelve disconnected essays.
 // ──────────────────────────────────────────────────────────────────────────────
 
+import { createUntrustedFraming, type UntrustedFraming } from "@/lib/prompt-delimiters";
 import type { SectionSpec } from "@/lib/report-sections";
 
 export interface ReportMeta {
@@ -50,20 +51,23 @@ export function buildSectionMessages(
   meta: ReportMeta,
   environmentSnapshot: string,
   msLearnContext?: string,
+  untrusted: UntrustedFraming = createUntrustedFraming(),
 ): { system: string; user: string } {
   const charter = spec.charter.map((c) => `- ${c}`).join("\n");
+  // CORE #179 (F-11): the snapshot, slice, and fetched references carry
+  // customer-influenceable names and text, so each sits in a nonce-tagged block.
   return {
-    system: SHARED_SYSTEM(meta),
+    system: `${SHARED_SYSTEM(meta)}\n\n${untrusted.instruction}`,
     user: `Write Section ${spec.number}: "${spec.title}".
 
 SECTION CHARTER — your verdict and narrative must cover:
 ${charter}
 
-${environmentSnapshot}
+${untrusted.wrap("environment-snapshot", environmentSnapshot)}
 
 === ENGAGEMENT DATA (this section's evidence — the only source of facts) ===
-${sliceText}
-${msLearnContext ? `\n${msLearnContext}\n(Reference these Microsoft Learn links inline where relevant — they are verified.)` : ""}
+${untrusted.wrap("engagement-data", sliceText)}
+${msLearnContext ? `\n${untrusted.wrap("ms-learn-reference", msLearnContext)}\n(Reference these Microsoft Learn links inline where relevant — they are verified.)` : ""}
 
 Begin with the heading "## ${spec.number}. ${spec.title}".`,
   };
@@ -75,6 +79,7 @@ export function buildSynthesisMessages(
   meta: ReportMeta,
   sectionSummaries: Array<{ number: number; title: string; summary: string }>,
   findingStats: { total: number; bySeverity: Array<{ severity: string; count: number }> },
+  untrusted: UntrustedFraming = createUntrustedFraming(),
 ): { system: string; user: string } {
   return {
     system: `You are the distinguished CBTS principal network architect who led the Cloud Network Assessment for ${meta.clientOrg} (${meta.engagementName}, ${meta.date}). Write the Executive Summary — the story of this network for the people who pay for it.
@@ -88,10 +93,12 @@ SHAPE:
 - ≤750 words, executive tone, zero CLI commands.
 
 GROUNDING: only the section summaries and statistics below. Carry forward any [VERIFY]/[REVIEW REQUIRED] caveats attached to figures you cite.
-FORMAT: professional Markdown starting exactly with "## 1. Executive Summary". No preamble.`,
+FORMAT: professional Markdown starting exactly with "## 1. Executive Summary". No preamble.
+
+${untrusted.instruction}`,
     user: `Finding statistics: ${findingStats.total} findings total — ${findingStats.bySeverity.map((s) => `${s.count} ${s.severity}`).join(", ")}.
 
 Section verdicts:
-${sectionSummaries.map((s) => `§${s.number} ${s.title}: ${s.summary}`).join("\n\n")}`,
+${untrusted.wrap("section-verdicts", sectionSummaries.map((s) => `§${s.number} ${s.title}: ${s.summary}`).join("\n\n"))}`,
   };
 }

@@ -1,8 +1,9 @@
 import { prisma } from "@/lib/prisma";
 import { requireEngagement } from "@/lib/engagement-authz";
-import { normalizeApplianceCloud } from "@/lib/ai-engine-rules";
+import { serverApplianceCloud } from "@/lib/aws-auth-mode";
 import { notFound } from "next/navigation";
 import { CredentialForm } from "../cloud-credentials/credential-form";
+import { isRunnableCredential } from "@/lib/discovery-readiness";
 import { ConnectionsPanel } from "./connections-panel";
 
 interface PageProps {
@@ -18,7 +19,9 @@ export default async function ConnectionsPage({ params }: PageProps) {
   });
   if (!engagement) notFound();
   await requireEngagement(id, "engagement:readInternal");
-  const cloud = normalizeApplianceCloud(process.env.CNA_APPLIANCE_CLOUD);
+  // The same strict rule as the server actions: it decides whether the form
+  // offers appliance identity (PR #307 review).
+  const cloud = serverApplianceCloud();
 
   let credentials: Awaited<ReturnType<typeof prisma.cloudCredential.findMany>> = [];
   let jobs: Awaited<ReturnType<typeof prisma.discoveryJob.findMany>> = [];
@@ -48,6 +51,7 @@ export default async function ConnectionsPage({ params }: PageProps) {
     errorMessage: j.errorMessage,
     progressLog: j.progressLog,
     credentialId: j.credentialId,
+    cancelRequestedAt: j.cancelRequestedAt,
   }));
 
   return (
@@ -87,6 +91,8 @@ export default async function ConnectionsPage({ params }: PageProps) {
             subscriptionIds: c.subscriptionIds,
             awsRoleArn: c.awsRoleArn,
             awsRegions: c.awsRegions,
+            // Only the verdict reaches the client, not the fields behind it.
+            runnable: isRunnableCredential(c),
           }))}
           jobs={jobsForPanel}
         />

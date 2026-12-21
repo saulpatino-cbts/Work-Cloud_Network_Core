@@ -1,4 +1,6 @@
-import type { PrismaClient } from "@prisma/client";
+import { createHash } from "node:crypto";
+
+import type { Prisma, PrismaClient } from "@prisma/client";
 
 /**
  * Credential re-encryption job (CORE #165, DATA-006).
@@ -25,12 +27,19 @@ import type { PrismaClient } from "@prisma/client";
  *   counted as a conflict, never clobbered. `updatedAt` is kept, because the
  *   secret itself did not change; the timestamp guard is what stops that from
  *   restoring an older `updatedAt` over a newer save.
+ * - Keeps a valid BYO data-egress acknowledgement valid (CORE #179). The ack
+ *   is bound to a SHA-256 of the stored BYO key blobs, and a rewrite changes
+ *   the blob but not the key. So in the same transaction as each BYO key
+ *   rewrite, an ack whose binding matched the blobs before the rewrite is
+ *   rebound to the blobs after it, guarded by the ack's value and `updatedAt`.
+ *   A stale ack stays stale; an ack changed concurrently rolls the rewrite
+ *   back and counts as a conflict.
  * - Reports counts only. Plaintext and ciphertext are never returned or
  *   logged; failures are aggregated by error message, which the crypto module
  *   guarantees contains neither (at most a non-secret key id).
  *
  * Runs under Node's type stripping as well as under tsc/vitest: erasable
- * syntax only, and only type imports.
+ * syntax only, and only type imports apart from Node built-ins.
  */
 
 /** The cipher operations the job needs; lib/crypto.ts provides them. */
@@ -41,7 +50,7 @@ export type CredentialCipher = {
   needsReencryption(ciphertext: string): boolean;
 };
 
-export type ReencryptDb = Pick<PrismaClient, "cloudCredential" | "appSetting">;
+export type ReencryptDb = Pick<PrismaClient, "cloudCredential" | "appSetting" | "$transaction">;
 
 type StoredValue = { ref: string; value: string | null; updatedAt: Date };
 
@@ -62,6 +71,81 @@ export const REENCRYPT_BATCH_SIZE = 100;
  *  longer allowed is still re-encrypted. */
 export const BYO_CREDENTIAL_SETTING_PREFIX = "ai.byo.";
 export const BYO_CREDENTIAL_SETTING_SUFFIX = ".apiKey";
+
+/** The data-egress acknowledgement row. Must equal BYO_DATA_EGRESS_ACK_KEY in
+ *  lib/ai-byo-credentials.ts (pinned by credential-reencrypt.test.ts). */
+export const BYO_DATA_EGRESS_ACK_SETTING_KEY = "ai.byo.dataEgressAck";
+
+function byoKeySetting(provider: string): string {
+  return `${BYO_CREDENTIAL_SETTING_PREFIX}${provider}${BYO_CREDENTIAL_SETTING_SUFFIX}`;
+}
+
+/**
+ * The ack's credential version over `blobs`: SHA-256 hex of
+ * `<provider>:<trimmed blob>` lines for the unique sorted providers, missing
+ * key = empty. Must equal lib/ai-byo-credentials.ts byoCredentialVersion()
+ * (pinned by credential-reencrypt.test.ts); this module cannot import it.
+ */
+export function ackCredentialVersion(
+  providers: readonly string[],
+  blobs: ReadonlyMap<string, string | null | undefined>,
+): string {
+  const input = [...new Set(providers)]
+    .sort()
+    .map((provider) => `${provider}:${(blobs.get(byoKeySetting(provider)) ?? "").trim()}`)
+    .join("\n");
+  return createHash("sha256").update(input, "utf8").digest("hex");
+}
+
+/** Thrown inside the transaction to roll a BYO key rewrite back. */
+class AckConflictError extends Error {}
+
+/**
+ * Runs inside the BYO key rewrite's transaction, after the key row is written.
+ * Rebinds a valid ack to the rewritten blob; leaves an absent, unparsable,
+ * unrelated or already-stale ack alone. False when the ack row changed since
+ * it was read (the caller rolls back).
+ */
+async function rebindByoAck(
+  tx: Prisma.TransactionClient,
+  row: StoredValue & { value: string },
+  next: string,
+): Promise<boolean> {
+  const [ack] = await tx.appSetting.findMany({
+    where: { key: { in: [BYO_DATA_EGRESS_ACK_SETTING_KEY] } },
+    select: { key: true, value: true, updatedAt: true },
+  });
+  if (!ack?.value) return true;
+  let parsed: Record<string, unknown>;
+  try {
+    const json: unknown = JSON.parse(ack.value);
+    if (json === null || typeof json !== "object" || Array.isArray(json)) return true;
+    parsed = json as Record<string, unknown>;
+  } catch {
+    return true;
+  }
+  const providers = parsed.providers;
+  if (!Array.isArray(providers) || !providers.every((p) => typeof p === "string")) return true;
+  if (!providers.some((provider) => byoKeySetting(provider) === row.ref)) return true;
+
+  const rows = await tx.appSetting.findMany({
+    where: { key: { in: providers.map(byoKeySetting) } },
+    select: { key: true, value: true },
+  });
+  const before = new Map(rows.map((r) => [r.key, r.value]));
+  before.set(row.ref, row.value);
+  if (parsed.credentialVersion !== ackCredentialVersion(providers, before)) return true;
+  const after = new Map(before).set(row.ref, next);
+
+  const { count } = await tx.appSetting.updateMany({
+    where: { key: BYO_DATA_EGRESS_ACK_SETTING_KEY, value: ack.value, updatedAt: ack.updatedAt },
+    data: {
+      value: JSON.stringify({ ...parsed, credentialVersion: ackCredentialVersion(providers, after) }),
+      updatedAt: ack.updatedAt,
+    },
+  });
+  return count === 1;
+}
 
 /** Keyset condition: strictly after the last key seen (none on the first page). */
 function keysetAfter(after: string | undefined): { gt: string } | undefined {
@@ -133,12 +217,22 @@ export const ENCRYPTED_FIELDS: readonly EncryptedField[] = [
       return rows.map((r) => ({ ref: r.key, value: r.value, updatedAt: r.updatedAt }));
     },
     async write(db, row, next) {
-      if (row.value === null) return false;
-      const { count } = await db.appSetting.updateMany({
-        where: { key: row.ref, value: row.value, updatedAt: row.updatedAt },
-        data: { value: next, updatedAt: row.updatedAt },
-      });
-      return count === 1;
+      const value = row.value;
+      if (value === null) return false;
+      try {
+        return await db.$transaction(async (tx) => {
+          const { count } = await tx.appSetting.updateMany({
+            where: { key: row.ref, value, updatedAt: row.updatedAt },
+            data: { value: next, updatedAt: row.updatedAt },
+          });
+          if (count !== 1) return false;
+          if (!(await rebindByoAck(tx, { ...row, value }, next))) throw new AckConflictError();
+          return true;
+        });
+      } catch (error) {
+        if (error instanceof AckConflictError) return false;
+        throw error;
+      }
     },
   },
 ];

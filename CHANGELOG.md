@@ -11,6 +11,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Raw provider error text no longer reaches stored or displayed discovery
+  data (CORE #312).** AWS `Error.Message` and Azure `HttpResponseError` text can
+  carry account and subscription ids, ARNs, policy fragments and request ids, and
+  discovery copied it into a region's or subscription's `block_reason`, into
+  `collection_error` on metrics and BGP items, and into progress-log lines the web
+  tier shows. Those fields now hold a fixed category (`auth_failed`,
+  `access_denied`, `opt_in_required`, `throttled`, `other`) plus static
+  remediation text, defined in `cna/modules/network/discovery/provider_errors.py`
+  with per-provider remediation constants; the raw text goes to the server-side
+  logger only, with CR and LF escaped so it cannot forge log lines; per-item
+  metric failures log it at WARNING. Azure 401 and
+  `ClientAuthenticationError` are `auth_failed` (fix the credential — a service
+  principal secret or certificate, or the managed or workload identity
+  `DefaultAzureCredential` resolves to), not an RBAC denial; the AWS region
+  throttle codes are the retry wrapper's own list, and an AWS HTTP 429 is
+  `throttled` whatever its code. The AWS
+  `AuthFailure` exception and the four Azure credential-rejected `CNAAuthError`
+  messages no longer quote the provider either: they are fixed texts pointing at
+  the discovery logs, with the SDK error chained as the cause, so the CLI's
+  `Auth error:` line now shows the fixed text. The web summary decides the advice
+  from a reason's leading category only (so mixed 401/403 failures show the
+  `auth_failed` advice): Azure `access_denied` maps to the existing
+  access-denied advice, every other category shows its stored remediation whole
+  (bounded at 1000 characters, which fits the longest reason the backend writes;
+  free text keeps the 220-character cap), and
+  free-text reasons stored by earlier runs still render. The inventory banner and
+  the blocked-subscription finding `apps/cna-api` records are category-aware
+  (re-run later when throttled, fix the credential on `auth_failed`, grant Reader
+  on `access_denied`, see the logs otherwise); the finding's description names
+  the category and never copies the stored reason. Nothing stored reaches an AI
+  model: `summarizeTopology` sends a reason's category alone (or `blocked (see
+  discovery logs)` for legacy text), and the deliverable, comprehensive-report
+  and chat prompts rebuild a blocked-subscription finding's description from
+  fixed text and at most its category. Anything extracted from a description
+  into a prompt (the report's compliance framework ids, the chat agent's
+  inferred `rule_id`) is read from that rebuilt text, never the stored one.
+  Backfilling legacy reasons and finding
+  descriptions in stored data is a follow-up.
+
 - **Stored credentials can now be re-keyed: versioned keyring and re-encrypt job
   (CORE #165, T-707, DATA-006).** One static `CREDENTIAL_ENCRYPTION_KEY` meant a
   rotation left every stored cloud credential (`CloudCredential.spSecretEnc`,
@@ -78,6 +117,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   behaviour.
 
 ### Changed
+
+- **Web: one live discovery job per credential, Cancel, and deliverables that cannot
+  spin forever (CORE #164 / CORE T-706, part 2).** Starting discovery takes a per-credential
+  advisory lock, expires a dead job (no heartbeat for 3 minutes, or QUEUED for 3
+  minutes) and reuses a live one instead of running the credential twice; a 409 from
+  the API means "already running", not a failure. Running jobs get a Cancel button.
+  Background deliverable generation (`after()`) now holds the same heartbeat lease: it
+  renews `heartbeatAt` every 30 seconds, only the lease owner can complete or fail the
+  row, a web restart's orphans are reaped to FAILED with an "interrupted — generate
+  again" step when the page or the progress poll loads, and a second live generation of
+  the same type is refused. Encyclopedia editions and single-shot generation use the
+  same locked claim; a live (leased) deliverable cannot be deleted; the engagement moves
+  to REVIEW only when a generation actually completes, in the same transaction; a
+  completion write that fails marks the row FAILED and removes its orphaned blob; and
+  one credential that cannot be claimed no longer strands the others.
+
+- **API: discovery jobs hold a heartbeat lease and persist in one transaction (CORE
+  #164 / CORE T-706, part 1).** `/discovery/start` claims a job only from QUEUED (a repeated
+  POST returns 409 and starts nothing), a heartbeat thread renews `heartbeatAt` every 30
+  seconds, and every progress, failure and completion write is guarded by the lease
+  owner. Findings replacement, the engagement status advance and COMPLETED now commit
+  in one transaction under `SELECT … FOR UPDATE`, so a crash or a lost lease leaves
+  nothing half-written. A periodic reaper (and the startup and poll reaps) fails a
+  RUNNING job whose lease expired after 180 seconds — keyed on the lease, so it is safe
+  with two overlapping ECS tasks or Container Apps revisions — and a QUEUED job that
+  never started; rows from an older image keep the `CNA_STALE_JOB_MINUTES` rule. SIGTERM
+  releases this process's jobs at once. New `POST /discovery/jobs/{id}/cancel`.
+  Migration `20261221000020_job_leases` adds five nullable columns and nothing else:
+  **rolling the image back is safe** — an older Prisma client never selects columns it
+  does not declare (the opposite of CORE #166's dropped columns), and older API code
+  falls back to its `updatedAt` reaper. No new runtime variable. Findings replacement also
+  takes a per-credential advisory lock, SIGTERM releases jobs before uvicorn drains
+  background tasks, and AWS discovery checks the lease between accounts and regions.
+  The final shutdown sweep is bounded like the signal path, so a stalled database
+  cannot hang exit; discovery workers are daemon threads, so one blocked in a cloud
+  call cannot hold the process open, and a second signal never re-enters the cleanup. **Upgrade note (one-time):** during the single rolling deploy that
+  introduces this, a still-running older API task writes job rows unconditionally, as
+  it does today, so a discovery started in that window is not protected by the lease.
+  Start no discovery while the API revision is rolling (both appliances' deploy takes
+  minutes); a job caught in the overlap can run twice or end with the older task's
+  status, and running it again afterwards restores a clean result. Every later
+  deploy is new-on-new and fully guarded.
 
 - **`200-build-images` requests a registry token only on `refs/heads/main` (CORE #175).**
   A `workflow_dispatch` from a feature branch used to build, push by digest and sign
@@ -1035,6 +1116,290 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **An AWS-hosted appliance no longer needs a stored long-lived AWS key to assess AWS (CORE #193).**
+  AWS discovery required a scanner-user access key, stored AES-256-GCM encrypted in the
+  appliance database and decrypted for every discovery start, while `cna/core/auth.py`
+  claimed no long-lived key was ever used and held only unimplemented stubs. **Decision
+  (product owner, option 2 of the issue):** on an AWS-hosted appliance the ECS task role
+  assumes the client's scanner role itself, so no key is stored; the key stays only for an
+  Azure-hosted appliance assessing AWS, and as an explicit fallback on AWS.
+
+  A credential now carries an explicit `awsAuthMode` (`ACCESS_KEY` | `APPLIANCE_IDENTITY`;
+  migration `20261221000019_aws_appliance_identity`, existing rows default to `ACCESS_KEY`
+  and behave as before). `APPLIANCE_IDENTITY` stores no key and is accepted only when the
+  server's own `CNA_APPLIANCE_CLOUD` is exactly `aws`: the server actions
+  (`lib/aws-auth-mode.ts`) and the API (`cna/core/auth.py`, `/discovery/start` and
+  `/discovery/test-connection-aws`) both enforce it, never the browser. A key sent with the
+  keyless mode, or a missing key with `ACCESS_KEY`, is refused; nothing falls back from one
+  identity to the other, and the API never accepts the CLI's ambient mode. Discovery assumes
+  the management-account role from boto3's default chain (`RoleSessionName` `CNA-Discovery`,
+  with the `ExternalId`), lists accounts with it, and assumes each member-account role
+  directly from the task role (no role chaining). If that role may not call
+  `organizations:ListAccounts`, discovery stops with an authorisation error instead of
+  quietly assessing one account. The form defaults to appliance identity on an AWS
+  appliance. `cna/core/auth.py` now holds these rules instead of the unused
+  `AWSCredentials` / `AzureCredentials` / `KeyVaultCredentialProvider` stubs; the Azure
+  service-principal secret is still stored the same way (unchanged, documented there). No
+  runtime-contract variable was added. The removed stubs were the only readers of
+  `CNA_AWS_ROLE_ARN`, `CNA_AWS_EXTERNAL_ID` and `AZURE_KEY_VAULT_URL`; they stay documented
+  in `.env.example` (classified as injected-but-unread by the environment-inventory test)
+  because dropping them would change what the appliances inject.
+
+  An independent security review of the first cut returned changes required; all of the
+  following are in this release:
+  - **The external ID is generated by the appliance, not typed (F1).** AWS's guidance is
+    that the external ID is "generated by the third party, not their customers", one per
+    customer. Appliance identity now uses `cna-<engagement id>-<128-bit random hex>`,
+    generated server-side once per credential ("Generate external ID"), stored in the new
+    `awsApplianceExternalId` column (unique index, same unreleased migration), shown
+    read-only, and never editable. The web tier and the API both refuse a user-supplied
+    value in this mode; user-chosen external IDs remain for `ACCESS_KEY` only.
+  - **A role that does not enforce the external ID, or sits in the appliance's own
+    account, is refused (F2).** The connection test and every discovery run first try
+    `AssumeRole` *without* the external ID (under the same `RoleSessionName` as the real
+    assumption) and refuse
+    if it succeeds; any other result than `AccessDenied` also refuses (fail closed). A
+    management or member role whose account equals the task role's own account (from
+    `sts:GetCallerIdentity`) is refused. An appliance-identity credential is saved only by
+    "Test and save" after that test passes (`awsVerifiedAt`), and discovery refuses one
+    that never passed.
+  - **The AWS connection test is engagement-scoped and audited (F3).** It is authorised on
+    `credential:manage` for that engagement (refusals recorded), writes a new
+    `credential.test` audit event (mode, role ARN, outcome, error category; never the
+    external ID or a key), and returns the appliance's own account id to admins only.
+  - **Assumed-role sessions refresh (F4)**, so a discovery longer than the one-hour session
+    re-assumes the role (with the external ID) instead of failing part-way.
+  - **One strict validator in both tiers (F6/F7).** Partition `aws` | `aws-us-gov` |
+    `aws-cn`, a 12-digit account, an IAM path and name without wildcards, and an external
+    ID of 2-1224 characters from `[A-Za-z0-9_+=,.@:/-]`; in appliance-identity mode member
+    ARNs keep the organisation role's partition and path. `CNA_APPLIANCE_CLOUD` matching (trim, then exact `aws`) is
+    identical in both tiers. Both are pinned by one shared vector file,
+    `tests/fixtures/aws_credential_vectors.json`, read by the Python and the vitest suites.
+  - **Audit events store an error category, never AWS's error text (F8)**, and
+    `DiscoveryOptions.credential_source` has no default, so every caller states it (F9).
+  - **The form shows the complete trust policy document (F12)** with the generated
+    external ID, and warns that recreating the task role breaks every client's trust.
+
+  The re-verification of those fixes raised five smaller items, also in this release:
+  - **A skipped account is reported, not dropped (R1).** An account discovery does not
+    enter because its role could not be used (the appliance's own account, a denied role) is
+    recorded as `AWSTopology.skipped_accounts` (account id and reason category, e.g.
+    `own_account_refused`, `assume_role_denied`; never AWS's error text) and listed in the
+    job's progress log. Topology schema **1.4.0 → 1.5.0** for that additive field; records
+    exported at 1.4.0 still import (the field defaults to an empty list). **The AWS account
+    hosting the appliance is never assessed in appliance-identity mode**; the form, the
+    job log and the refusal message say so. If that account is in scope, add an
+    access-key credential for it.
+  - **A wildcard external-ID condition is refused (R2).** After the probe without an
+    external ID, a second probe presents a fresh, well-formed but wrong `cna-…` external
+    ID and must also get `AccessDenied`; a trust policy such as `StringLike` on
+    `sts:ExternalId` `"*"` passes the first probe and fails this one.
+  - **The stricter validator now applies to existing `ACCESS_KEY` credentials when
+    discovery starts (R3).** A stored role ARN or external ID that does not meet the
+    rules above is refused with 422, and the message now begins "Re-save this AWS
+    credential on Cloud Credentials:" and says which field to fix; the web tier shows it
+    on the start action and on the failed job.
+  - **"Discover all" names the credentials it skipped (R4).** It returns and logs the
+    labels of appliance-identity credentials that have not passed "Test and save", and
+    the connections panel lists them.
+  - **The trust probes are visible to the client (R5).** Before each `AssumeRole` the
+    appliance makes in appliance-identity mode (the management-account role and each member-account role, once per
+    discovery run or connection test, and again at each credential refresh in a long run) the client's CloudTrail shows **two expected `AccessDenied`
+    `AssumeRole` events under the same session name as the real assumption
+    (`CNA-TestConnection` or `CNA-Discovery`)**: one without an external ID and
+    one with a wrong one. They are the check working, not an attack; the form says so.
+
+  The PR review of that cut raised the following, also in this release:
+  - **The wrong-external-ID probe looks like a real one.** It keeps the credential's
+    `cna-<engagement id>-` prefix with a fresh random part (never equal to the real ID),
+    so a trust policy with `StringLike` `cna-<engagement id>-*` (or any shorter prefix)
+    is refused, not only `"*"`.
+  - **The probes use the real request's session name and duration**, so a trust policy
+    that restricts `sts:RoleSessionName` is not mistaken for external-ID enforcement.
+  - **The trust policy is re-checked before every credential refresh** during a long
+    discovery, so loosening it mid-run stops the run instead of being used. After the
+    independent security review:
+    - Refresh happens only in the last 10 minutes before the credentials expire. Botocore's
+      earlier advisory window (15 to 10 minutes) is disabled for these sessions: in that
+      window botocore logs and swallows a refresh error and retries on every SDK call, so a
+      refusal re-ran both probes on every call for up to about 5 minutes.
+    - A refusal is sticky. The probes run once; every later refresh of that session
+      re-raises the same refusal without calling STS again.
+    - A refusal raised inside the metrics, flow-log, Transit Gateway route, Network
+      Firewall, WAF or cost collectors is no longer swallowed by their degrade-on-error
+      handling; it fails the discovery job instead of completing it with gaps.
+  - **The external-ID condition must be exact.** The form and the refusal's remediation say
+    the trust condition must be `StringEquals` on `sts:ExternalId` with exactly the one
+    generated external ID: no `StringLike`, no wildcard, no list of values. The probes are
+    a heuristic: they cannot detect every partial wildcard (such as `cna-*-0*`) or a
+    multi-value list.
+  - **The appliance-identity cloud gate is a direct comparison in the web tier.**
+    `applianceCloudIsAws` and `serverApplianceCloud` compare `CNA_APPLIANCE_CLOUD`, trimmed,
+    with `aws` case-sensitively instead of going through the general AI-engine normaliser,
+    and the Connections page uses the same rule to decide whether the form offers appliance
+    identity. `AWS` and `Aws` were already refused; this keeps it so if that normaliser
+    changes. The help dialog now says to copy the generated, read-only external ID into the
+    trust policy's `StringEquals` condition, not to enter one.
+  - **Saving a credential cannot change its mode in a race.** Saving an access key no longer
+    checks the mode and then upserts. It updates only an existing AWS access-key row, in one
+    conditional statement, or else inserts. An insert that loses to a concurrent save of the
+    same label hits the label's unique index and is refused as a conflict, so a row that
+    became appliance identity meanwhile is never given a key. In the other direction,
+    generating an external ID only ever inserts: if an access-key row took the label
+    meanwhile, it is refused as a conflict and the key row is left as it is. If a concurrent
+    generation took the label, the action returns that generation's ID. Test and save writes
+    only to the row it tested, still appliance identity with the same external ID; if that
+    row changed during the probe, nothing is saved.
+  - **IAM role paths follow IAM's rule** (printable ASCII, `/`-delimited, at most 512
+    characters; `*` and `?` still refused) in both tiers, pinned by new shared vectors.
+  - **Access-key and CLI configurations keep their member-role behaviour.** With a pathed
+    management role ARN, discovery still assumes the member role at the root path first
+    and falls back to the management role's path only if that is denied; appliance
+    identity uses the management role's path. The discovery job's progress log names the
+    member role ARN actually assumed in each account.
+  - **A refusal keeps its category and remediation** in the discovery job's error and
+    progress log, including a management role that may not call
+    `organizations:ListAccounts` (new category `list_accounts_denied`); other errors are
+    still sanitised.
+  - **The form locks the connection label while it generates the external ID** and drops
+    a response for a label that changed since; **"Discover all" / "Re-sync all" count only
+    connections discovery would run**, so an unverified draft no longer blocks them.
+  - Deferred: persisting `skipped_accounts` for CLI and offline runs (today they are in
+    the job log and the in-memory topology only).
+
+  **What the AWS appliance must do:**
+  1. Grant the API container's ECS task role `sts:AssumeRole` on the client scanner role
+     ARNs only, and always deny it on the appliance's own account. A policy of this shape
+     (placeholders in angle brackets; take the real values from the appliance's own
+     deployment, never from this file):
+
+     ```json
+     {
+       "Version": "2012-10-17",
+       "Statement": [
+         {
+           "Sid": "AssumeClientScannerRoles",
+           "Effect": "Allow",
+           "Action": "sts:AssumeRole",
+           "Resource": "arn:<partition>:iam::*:role/<scanner role path and name>"
+         },
+         {
+           "Sid": "NeverAssumeIntoOwnAccount",
+           "Effect": "Deny",
+           "Action": "sts:AssumeRole",
+           "Resource": "*",
+           "Condition": { "StringEquals": { "aws:ResourceAccount": "${aws:PrincipalAccount}" } }
+         },
+         {
+           "Sid": "NeverAssumeIntoOwnOrganization",
+           "Effect": "Deny",
+           "Action": "sts:AssumeRole",
+           "Resource": "*",
+           "Condition": { "StringEquals": { "aws:ResourceOrgID": "<appliance organization id>" } }
+         }
+       ]
+     }
+     ```
+
+     The first two statements always apply. **The third statement
+     (`NeverAssumeIntoOwnOrganization`) is conditional.** Add it only when the appliance
+     runs in an AWS Organization that is *not* the assessed client's, for example an
+     appliance hosted in a vendor account. **Leave it out when the appliance is deployed
+     inside the client's own organisation** (the usual customer-hosted case): there it
+     would deny every client account, and discovery would assess nothing. Also leave it out
+     when the appliance account is not in an AWS Organization at all. In the
+     customer-hosted case the own-account statement still keeps the appliance out of its
+     hosting account, which is never assessed in this mode.
+  2. Do not delete and recreate the task role: a client trust policy names the role's
+     unique principal, so a recreated role (even with the same name) is no longer trusted
+     and every client must re-save its trust policy.
+  3. Have the client create or update the scanner role (management account and every
+     member account) with the task role ARN as the trusted principal and the
+     `sts:ExternalId` condition set to the value the appliance generated for that
+     credential — the form shows the complete document. The role script's
+     `-ScannerPrincipalArn` already accepts a role ARN. Add `organizations:ListAccounts` to
+     the management-account role, which the scanner user held before.
+  4. Treat the setup script's scanner-user key as optional: it is needed only by an
+     Azure-hosted appliance assessing AWS, or to use the access-key fallback (including,
+     on an AWS appliance, assessing the appliance's own hosting account).
+  5. Tell the client to expect two `AccessDenied` `AssumeRole` events (same session name as
+     the successful one) before each successful assumption and each hourly refresh (R5),
+     so their monitoring does
+     not treat them as an incident.
+
+  **Operator note (R3):** after upgrading, an existing AWS access-key credential whose
+  role ARN or external ID does not meet the stricter rules is refused when discovery
+  starts. Re-save it on Cloud Credentials with a valid value; the error says which.
+
+  Per `CLAUDE.md` both appliance repositories and the board must be notified of this
+  change in what the AWS appliance provisions; the product owner is handling that
+  notification (review item F5).
+
+- **Bring-your-own AI: pinned provider endpoints, request budgets, throttling and a data-egress acknowledgement (CORE #179).**
+  Fixes from the BYO AI key path and provider egress review.
+  - **F-07, pinned endpoints.** Every Anthropic and OpenAI client in both tiers (the save-time key probe and completions in `apps/cna-web/lib/ai-provider-clients.ts`, and chat in `cna/ai_engine/chat_agent.py`) now passes a declared base URL (`https://api.anthropic.com`, `https://api.openai.com/v1`). Before this, an `ANTHROPIC_BASE_URL` or `OPENAI_BASE_URL` variable in a container could send an admin-entered key to another host. Tests in each tier set those variables to a hostile host and assert that the constants win.
+  - **F-08, request budgets.** The key probe now has a 10 s timeout and no retries. Web completions have a 300 s timeout and one retry, where the SDK default was 10 minutes and two retries. All of these are declared constants. The Python chat path already had a deadline-bounded timeout and `max_retries=0`, and tests now assert both.
+  - **F-05, per-user rate limits.** The existing `checkRateLimit` helper now runs on:
+    - the copilot chat route, at 20 per minute, returning 429 before `cna-api` is called;
+    - both analysis actions, at the default 5 per minute;
+    - both compliance-check actions and the interactive assessment, at the default 5 per minute;
+    - the BYO key save, at 5 per 15 minutes, checked before the provider probe.
+  - **F-01, data-egress acknowledgement.** Admins now record an acknowledgement on the AI Engine page through a server-enforced, audited action that sets or clears it. It is stored in the AppSetting `ai.byo.dataEgressAck` as actor id, email, timestamp and the sorted provider set it covers, with the audit actions `ai.byo-egress-ack.set` and `ai.byo-egress-ack.clear`. No migration is needed. Until the acknowledgement exists, BYO engines are refused in the web tier (`generateAiCompletion`) and in `cna-api` chat (`_load_byo_credentials`), before any key is decrypted, with a message that tells the admin what to do. The byo-api copy now states plainly what is sent (tenant and subscription ids, network ranges, public IPs, firewall rules, findings, document excerpts) and to whom. saas mode never reads the acknowledgement.
+    - The acknowledgement is bound to the provider set. Both tiers refuse it unless its providers equal the configured `CNA_BYO_AI_PROVIDERS` once sorted, so adding a provider needs a fresh acknowledgement. Saving or clearing a key also withdraws it, and that withdrawal is audited as `ai.byo-egress-ack.clear` with reason `key-change`.
+    - Analysis checks that the engine is ready before it writes anything: for BYO, the acknowledgement and a stored key. `runAllAnalysis` replaces AI findings and updates the engagement in one transaction, and only once at least one focus succeeds. If the engine is not ready or every focus fails, findings and engagement status stay as they were.
+    - The interactive assessment and AI deliverable generation run the same check before deleting or creating any deliverable row. A run without the acknowledgement no longer replaces the published interactive assessment with an all-placeholder report. Encyclopedia editions, which make no AI call, are unaffected.
+  - **F-06, revocation guidance.** The Replace and Clear UI now tells the admin that the old key must be revoked in the provider's console.
+  - **F-09, key hints.** The last-four key hint is shown to admins only. Callers must opt in with `includeKeyHints: true`; hints are redacted by default.
+  - **F-11, prompt injection.**
+    - Customer-controlled prompt content is wrapped in delimited `<untrusted_customer_data_<nonce>>` blocks, and the model is told to treat them as data. The nonce is random per request in both tiers, so data cannot forge its own closing tag. Content is NFKC-normalised and stripped of Unicode format characters, then tag look-alikes are defanged.
+    - This covers the analysis topology summary, existing findings and uploaded documents; the deliverable prompts; the report section and synthesis prompts (snapshot, engagement data, Microsoft Learn reference, section verdicts); and the chat findings, stats summary and topology rationale.
+    - Copilot answers render links only for same-origin paths and allowlisted documentation hosts, and never load images.
+  - **F-12 and F-13, logging and errors.**
+    - Analysis, compliance-check, interactive-assessment, deliverable and report-orchestrator failures log only the error class and HTTP status.
+    - Non-admins get a generic message when analysis cannot run because of the engine configuration.
+    - `sanitize_downstream_error` masks anything shaped like an Anthropic or OpenAI key in the logged traceback and context.
+    - `cna-api` chat configuration refusals log only the exception class.
+    - Non-admins get a generic message for an engine configuration error. Admins still see the detail.
+  - **Review follow-ups (PR #305).**
+    - The acknowledgement now also records a credential version: a SHA-256 over the sorted `provider:<encrypted key blob>` lines. Both tiers recompute it on every read and refuse a mismatch, so an acknowledgement written while a key save was in flight never validates against the new key. The web tier reads the acknowledgement and the key blob in one query and decrypts exactly that blob. Acknowledgements written before this change carry no version, so an admin must acknowledge again once after deploy. Each tier builds the hash input in one canonical-string function (`byoCredentialVersionInput` and `_byo_credential_version_input`). Both test suites pin the same canonical strings, which fix the sort order, de-duplication, trimming and the empty value for a missing key, and check each version against the language's standard SHA-256 of that string.
+    - The admin form submits the provider set and credential version it displayed. The server refuses the acknowledgement, and writes no audit row, if the configuration changed after the page loaded. The form's feedback follows the button pressed last, so a failed clear is no longer hidden by an earlier successful set.
+    - `runAllAnalysis` deletes only the AI findings that existed before the provider calls, so findings written by a concurrent run survive. When some focuses fail and none return findings, the existing AI findings are kept and the analyst is told so.
+    - Both compliance-check actions run the engine readiness check, so an unacknowledged BYO engine reports the refusal rather than a provider connectivity failure.
+    - The report orchestrator fails the job when the engine refuses, rather than retrying and completing with placeholder sections. A stored BYO key that no longer decrypts is now such a refusal (`Stored <provider> API key cannot be decrypted…`, with no key material), where before the decrypt error was retried into placeholders. Keeping the published interactive assessment until its replacement completes is tracked in CORE #310.
+    - Non-admins see "Configured" for a stored BYO key rather than "Not configured".
+    - The admin page builds key presence, hints, the recorded acknowledgement and the acknowledgement binding from one read, so the hint an admin reviews and the credential version they acknowledge describe the same keys. The set-acknowledgement audit row records the credential version as `ackBinding`; it is a SHA-256 of random-IV ciphertext, so it is safe to log, and the name keeps it clear of the audit secret-key filter.
+    - `getDecryptedByoApiKey` is removed; completions decrypt only the blob read together with the acknowledgement.
+    - The key masking in `sanitize_downstream_error` masks a key-length `sk-…` or `sk-ant-…` run (32+ characters) whatever precedes it, including word characters, escaped `\n`/`\t` in repr text and URL-encoded separators. Shorter runs are masked only after a non-word character, so identifiers such as `disk-encryption-set-prod-01` or `task-ant-…` stay readable. Deliberately, a run of 32+ characters after `sk-` is masked even inside a long resource name (for example `disk-replication-target-westeurope-production-cluster-0001` logs as `disk-***REDACTED***`): the scrubber errs on the side of masking.
+    - Microsoft Learn enrichment in report generation (`fetchMsLearnContext`) sends only the fixed keyword query mapped to each known finding category. A category without a mapped query may be customer-derived text, so it is dropped instead of being interpolated into the search URL. The BYO egress notice on the AI Engine page now names Microsoft Learn as a recipient of those category keywords only; the acknowledgement itself is unchanged.
+    - A key save racing an acknowledgement is covered by the credential version. A test replays the interleaving: the save's delete finds no acknowledgement, the acknowledgement is inserted with the old version, then the new key commits. Every read then refuses that acknowledgement.
+    - `safeErrorFields` logs the constructor name for an `Error` subclass that does not assign `name`, such as `AiEngineUnavailableError`, and keeps an explicitly assigned name.
+    - The data-egress acknowledgement form hides a "recorded" success once a key change withdraws the acknowledgement, and a "withdrawn" success once the page shows an acknowledgement again. Errors from the last action always show.
+    - An engine refusal raised mid-completion, such as an unreadable stored key, now follows the preflight's admin-only disclosure rule in the compliance checks (single and all, including settled rejections), deliverable generation and analysis. A deliverable that fails for any other reason reports that the error class and status were logged, not "check the server logs".
+    - `AiEngineConfigurationError` (an invalid `CNA_BYO_AI_PROVIDERS` or an incompatible default engine) follows the same admin-only rule as `AiEngineUnavailableError` in the AI generation preflight and in analysis.
+    - The chat route fails closed for non-admins. Every 503 is replaced by "contact an administrator" unless it carries `Retry-After`, as the busy database pool does; that 503 keeps its retry detail and header. A 503 the chat API marks with `X-CNA-Refusal: engine-configuration` is always replaced, so an older API or a proxy that strips the marker cannot expose configuration detail. The chat API's "DATABASE_URL not configured" 503 now carries the marker too.
+    - A provider refusal now fails the completion instead of returning empty text: Anthropic `stop_reason: "refusal"`, OpenAI and Azure OpenAI `refusal` or `finish_reason: "content_filter"`, and Bedrock `content_filtered` / `guardrail_intervened`. Before, a refused focus parsed as "no findings", so a run in which every focus was refused counted as a success and "Run all analyses" deleted the existing AI findings. Refused focuses now count as failures, so the existing guard keeps the findings, and the compliance checks report a failure rather than a run with zero findings. The error names the provider and the stop reason only.
+    - A blank completion now fails too. A missing choice, null content, or text that is empty after trimming raises `AiEmptyCompletionError` in `generateAiCompletion`, for every provider. It extends `AiProviderRefusalError`, so callers handle it the same way, and its message names only the provider. A run where every analysis focus or compliance check comes back empty now counts as failed and keeps the existing AI findings, and a deliverable is no longer saved from an empty answer.
+    - A malformed findings response now fails as well. `analyzeEngagement` validates the JSON before using it: invalid JSON, a value that is not an object, or a missing or non-array `findings` raises `AiMalformedCompletionError`, a fixed-message subclass of `AiProviderRefusalError` that never quotes the response. Previously `{}` counted as "no findings", so a run where every focus returned it deleted the existing AI findings. Compliance checks share the same parser. `{"findings": []}` is still a valid empty answer. A single surrounding Markdown code fence (` ```json ` or a bare ` ``` `) is removed before parsing. Any unusable item (wrong severity, or a missing, blank or non-string title, category or description) rejects the whole response, so a partly malformed answer is a failed focus rather than a partial success that a replace-style run would act on. The recommendation is optional, matching the nullable `Finding.recommendation` column: a missing or blank one is stored as null and the item is kept.
+    - An engine refusal in any parallel call now stops the run. If one analysis focus or compliance check is refused (for example, the acknowledgement was withdrawn while the calls ran), `runAllAnalysis` and `runAllComplianceChecks` return the admin-only refusal message and write nothing, even when other calls succeeded. Previously a mixed run replaced every AI finding with the partial set and reported success. A partial analysis run that fails for any other reason also keeps the existing AI findings when there are any, because the findings are not tagged by focus and replacing them would delete the failed foci's findings. Its message and log line name the failed foci by their fixed labels (`FOCUS_LABELS`), never the error text. With no prior AI findings, the partial set is still written. Compliance checks only add findings, so a non-refusal partial failure still adds the findings that succeeded.
+    - The credential re-encryption job keeps a valid BYO data-egress acknowledgement valid. When it rewrites an `ai.byo.<provider>.apiKey` row, it rebinds the acknowledgement to the rewritten ciphertext in the same transaction. The key itself is unchanged, so the consent still means the same thing. An acknowledgement that was already stale stays stale. If the acknowledgement changes during the rewrite, the rewrite rolls back and counts as a conflict for the next run. The `.env.example` rotation runbook says so.
+    - The "stored key cannot be decrypted" refusal tells admins to check `CREDENTIAL_ENCRYPTION_KEY` and `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` first, set the same on web and api, before saving the provider key again.
+    - The data-egress notice on the AI Engine page and the acknowledgement-required message, on web and api, list the customer organisation and engagement names, which the deliverable and report prompts carry.
+    - A change to `CNA_BYO_AI_PROVIDERS` now withdraws the acknowledgement for good. Before, an acknowledgement for a different provider set was only ignored, so going from Anthropic to Anthropic+OpenAI and back made the original acknowledgement valid again. Now the first tier that sees an acknowledgement recorded for another provider set deletes it. That happens on every read in web and api, and at web and api startup, where leaving byo-api counts as an empty set. The delete is guarded by the value and `updatedAt` that were read, so an acknowledgement recorded in between is never removed. Both tiers pin the same provider-change vectors. A provider-list or mode change during a rolling deploy can withdraw the acknowledgement from either side; that only ever fails closed. The AI Engine page, `.env.example` and README say a reverted list does not restore it.
+    - An automatic withdrawal is now audited. When the web tier's guarded delete removes the acknowledgement, it writes an `ai.byo-egress-ack.clear` audit row with a system actor (`actorRole: "system"`, no actor id). The row records the reason (`provider-change`, or `byo-disabled` when byo-api is off) and the old and new provider lists. The api tier has no audit-trail writer, so it logs the withdrawal with its cause. The web startup check is bounded by `BYO_ACK_STARTUP_TIMEOUT_MS` (5 s) and never throws, so an unreachable database cannot delay boot. The README and `.env.example` now say `CNA_AI_MODE` and `CNA_BYO_AI_PROVIDERS` must be identical on web and api, because a mismatch makes each service withdraw the acknowledgement again on every startup and read.
+    - The automatic withdrawal can no longer hang or be skipped by a race. In both tiers the guarded delete runs in one transaction under local `lock_timeout` and `statement_timeout` of 5 s (`BYO_ACK_LOCK_TIMEOUT_MS`, `BYO_ACK_STATEMENT_TIMEOUT_MS`), so a held row lock fails the withdrawal (the ack is still refused) instead of blocking a request. The api startup check now runs off the event loop under a 10 s overall bound (`BYO_ACK_STARTUP_TIMEOUT_SECONDS`), so api startup always proceeds. A guarded delete that matched nothing, for example because the re-encrypt job rebound the ack in between, now re-reads the ack and retries while it still names another provider set, up to `BYO_ACK_WITHDRAW_ATTEMPTS` (3) attempts.
+    - Recording the data-egress acknowledgement is now a compare-and-set against the acknowledgement row that the confirmation's snapshot read. With no row it only creates one, and a concurrent insert (P2002) is a conflict. With a row it only updates that exact value and `updatedAt`, and zero rows updated is a conflict. A withdrawal, another acknowledgement or a re-encrypt rebind that lands after the snapshot therefore returns "changed since this page loaded, review and acknowledge again" and writes no audit success row. Before, the upsert could recreate an acknowledgement an admin had just withdrawn.
+    - The copilot chat route's missing-backend 503 (`CNA_API_INTERNAL_URL` unset) follows the admin-only disclosure rule. Non-admins get the generic "contact an administrator" message, and admins keep the detail.
+    - Tests: the missing-key preflight test keeps the provider configured and asserts the provider-specific refusal. The executive-summary refusal test lets every section complete and refuses only the synthesis. The re-encryption tests cover two keys rewritten in one run, an acknowledgement that does not cover the rewritten provider, an unparsable acknowledgement, and a dry run that opens no transaction.
+
+  **Owner and appliance work that remains:**
+  - the F-01 customer data-handling sign-off;
+  - the F-02 AWS egress control;
+  - the F-03 separation of the BYO key from the shared credential encryption key, together with the keyring and AAD binding (F-04/F-10), which belong to CORE #165;
+  - the R-021 deploy flag in the appliances;
+  - purging stored `ai.byo.*` settings (keys, hints, acknowledgement) when the mode is switched away from byo-api, as an audited admin action. Today the stored keys stay encrypted at rest and are unused outside byo-api;
+  - the analyst-entered client organisation and engagement name, which still appear outside the untrusted blocks in some system prompts.
+
+  Not verified: no live provider call was made.
 - **CI secret scanning now reads git history and the two key shapes this platform actually handles (#230).** `pre-commit run detect-secrets --all-files` scans the **working tree only**, so a credential committed and deleted again was caught by nothing; the gitleaks job that nominally covered that gap was removed in #161 for reporting "0 commits scanned", "no leaks found" and exit 0 over a repository it had never read. `scripts/ci/scan_git_history_secrets.py` replaces it with no container, no bind mount and no uid: it materialises every file version reachable from `HEAD` and runs `detect_secrets.scan_file` over it, so history gets exactly the semantics the working-tree gate has. It cannot report a clean result it has not earned — it compares what it read against `git rev-list`, and it plants a fabricated key in its own temp tree and fails if it cannot find it, which is the one thing the gitleaks job got wrong. It takes its plugin set from `.secrets.baseline` and its path scope from the `.pre-commit-config.yaml` `exclude:` regex, so the two gates cannot drift apart. The new `detect-secrets-history` job in `300-test-codebase` runs it with `fetch-depth: 0` and gates; nothing about it is `continue-on-error`.
 
   On formats, `.secrets.baseline` now arms `Base64HighEntropyString`, the `OpenAIDetector` that detect-secrets 1.5.0 already ships, and a custom `AnthropicKeyDetector` for `sk-ant-api03-` and `sk-ant-admin01-` (1.5.0 has no Anthropic rule; the two patterns are gitleaks', transcribed with their source). Per `CLAUDE.md` the admin-entered Anthropic and OpenAI keys are the only secrets this platform takes through its own UI, and an `sk-ant-…` string is not hex, so until now detection rested on `KeywordDetector` happening to see a keyword on the same line. Arming `Base64HighEntropyString` fired on 757 npm Subresource-Integrity hashes in `apps/cna-web/package-lock.json`; rather than exclude the file the baseline carries a line filter for its `"integrity": "sha…"` rows only, so the file stays in scope. The audited working-tree findings are unchanged at 19 — nothing was added to silence anything.

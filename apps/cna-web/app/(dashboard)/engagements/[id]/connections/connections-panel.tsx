@@ -3,13 +3,15 @@
 import { useActionState, useEffect, useRef, useState, useTransition } from "react";
 import { z } from "zod";
 import { useRouter } from "next/navigation";
-import { startDiscovery, startAllDiscovery } from "../discovery/actions";
+import { cancelDiscovery, startDiscovery, startAllDiscovery } from "../discovery/actions";
 import { deleteCloudCredential } from "../cloud-credentials/actions";
 import { StatusBadge } from "@/components/ui/status-badge";
 import { SubmitButton } from "@/components/ui/submit-button";
 import { summarizeErrorText } from "@/lib/summarize-error";
+import { cancelButtonLabel } from "@/lib/discovery-cancel-label";
 import type { ApplianceCloud } from "@/lib/ai-engine-rules";
 import { useCoarseNow } from "@/lib/use-clock";
+import { bulkDiscoveryReadiness } from "@/lib/discovery-readiness";
 import type { CloudCredential, DiscoveryJob } from "@prisma/client";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -39,6 +41,7 @@ type JobSummary = Pick<
   | "errorMessage"
   | "progressLog"
   | "credentialId"
+  | "cancelRequestedAt"
 > & {
   topologySummary?: TopologySummary | null;
   findingsBySeverity?: SeverityCount[];
@@ -62,6 +65,56 @@ const SEVERITY_STYLE: Record<string, string> = {
   LOW: "bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400",
   INFORMATIONAL: "bg-navy-100/60 dark:bg-navy-700/40 text-navy-400 dark:text-navy-300",
 };
+
+// ─── Cancel an active discovery job (CORE #164) ──────────────────────────────
+
+export function CancelDiscoveryButton({
+  job,
+  onUpdate,
+}: {
+  job: JobSummary;
+  onUpdate?: (job: JobSummary) => void;
+}) {
+  const router = useRouter();
+  const [isPending, startTransition] = useTransition();
+  const [error, setError] = useState<string | null>(null);
+
+  if (!ACTIVE_STATUSES.has(job.status)) return null;
+  const cancelRequested = Boolean(job.cancelRequestedAt);
+
+  function handleClick() {
+    setError(null);
+    startTransition(async () => {
+      const result = await cancelDiscovery(job.id);
+      if (result.error) {
+        setError(result.error);
+        return;
+      }
+      onUpdate?.(
+        result.status === "CANCELLED"
+          ? { ...job, status: "CANCELLED" }
+          : { ...job, cancelRequestedAt: new Date() },
+      );
+      router.refresh();
+    });
+  }
+
+  return (
+    <span className="inline-flex items-center gap-2">
+      {error && <span className="text-xs text-red-600 dark:text-red-400">{error}</span>}
+      {/* CORE #164: never disabled — a hung cancel request must stay retryable. */}
+      <button
+        type="button"
+        onClick={handleClick}
+        aria-busy={isPending}
+        title={cancelRequested ? "Cancellation requested — click to ask again" : undefined}
+        className="rounded px-2 py-0.5 text-xs font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-900/20 focus:outline-none focus:ring-2 focus:ring-red-500 aria-busy:opacity-60"
+      >
+        {cancelButtonLabel(cancelRequested, isPending)}
+      </button>
+    </span>
+  );
+}
 
 // ─── Inline job entry (inside collapsible) ────────────────────────────────────
 
@@ -152,12 +205,21 @@ function JobEntry({
             </span>
           )}
         </div>
-        <p className="text-xs text-navy-400">
-          {job.startedAt
-            ? new Date(job.startedAt).toLocaleString()
-            : "Queued"}
-          {job.completedAt && ` → ${new Date(job.completedAt).toLocaleString()}`}
-        </p>
+        <div className="flex items-center gap-2">
+          <CancelDiscoveryButton
+            job={job}
+            onUpdate={(updated) => {
+              setJob(updated);
+              onUpdate?.(updated);
+            }}
+          />
+          <p className="text-xs text-navy-400">
+            {job.startedAt
+              ? new Date(job.startedAt).toLocaleString()
+              : "Queued"}
+            {job.completedAt && ` → ${new Date(job.completedAt).toLocaleString()}`}
+          </p>
+        </div>
       </div>
 
       {/* Error */}
@@ -409,10 +471,13 @@ function DeleteCredentialButton({
 interface ConnectionsPanelProps {
   cloud: ApplianceCloud;
   engagementId: string;
-  credentials: Pick<
+  credentials: (Pick<
     CloudCredential,
     "id" | "label" | "platform" | "tenantId" | "subscriptionIds" | "awsRoleArn" | "awsRegions"
-  >[];
+  > & {
+    // Whether discovery would run it now (lib/discovery-readiness).
+    runnable: boolean;
+  })[];
   jobs: JobSummary[];
 }
 
@@ -528,7 +593,10 @@ function CredentialCard({
               <div className="mt-2 space-y-1">
                 <div className="flex items-center justify-between gap-2">
                   <p className="truncate text-xs text-navy-400">{lastStep}</p>
-                  <span className="shrink-0 text-xs font-semibold text-navy-400">{pct}%</span>
+                  <span className="flex shrink-0 items-center gap-2">
+                    {activeJob && <CancelDiscoveryButton job={activeJob} onUpdate={handleJobUpdate} />}
+                    <span className="text-xs font-semibold text-navy-400">{pct}%</span>
+                  </span>
                 </div>
                 {/* WAI-11: progressbar role and values */}
                 <div
@@ -623,7 +691,7 @@ function CredentialCard({
 
 // ─── Bulk discover / re-sync button ──────────────────────────────────────────
 
-function BulkDiscoverButton({
+export function BulkDiscoverButton({
   engagementId,
   allHaveRun,
   noneHaveRun,
@@ -637,6 +705,8 @@ function BulkDiscoverButton({
   const router = useRouter();
   const [isPending, startTransition] = useTransition();
   const [error, setError] = useState<string | null>(null);
+  const [skippedNotice, setSkippedNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const canRun = allHaveRun || noneHaveRun;
   const label = allHaveRun ? "↺ Re-sync all data" : "▶ Discover all";
@@ -650,11 +720,22 @@ function BulkDiscoverButton({
 
   function handleClick() {
     setError(null);
+    setSkippedNotice(null);
+    setNotice(null);
     startTransition(async () => {
       const result = await startAllDiscovery(engagementId);
+      // Review R4: say which credentials were left out because they have not
+      // passed Test and save, instead of skipping them silently.
+      const skipped = result.skippedUnverified ?? [];
+      if (skipped.length && !result.error) {
+        setSkippedNotice(`Skipped (not yet verified with Test and save): ${skipped.join(", ")}`);
+      }
       if (result.error) {
         setError(result.error);
       } else {
+        // CORE #164: always show the summary — it also carries partial failures
+        // (credentials that could not be queued), not only already-running ones.
+        setNotice(result.message || null);
         router.refresh();
       }
     });
@@ -663,6 +744,10 @@ function BulkDiscoverButton({
   return (
     <div className="flex flex-col items-end gap-1 pt-1">
       {error && <span className="text-xs text-red-600 dark:text-red-400">{error}</span>}
+      {skippedNotice && (
+        <span className="text-xs text-amber-700 dark:text-amber-400">{skippedNotice}</span>
+      )}
+      {notice && <span className="text-xs text-navy-400" aria-live="polite">{notice}</span>}
       <button
         type="button"
         onClick={handleClick}
@@ -708,10 +793,9 @@ export function ConnectionsPanel({
   }
 
   const credentialsWithJobs = new Set(jobs.map((j) => j.credentialId).filter(Boolean));
-  const allHaveRun =
-    credentials.length > 0 && credentials.every((c) => credentialsWithJobs.has(c.id));
-  const noneHaveRun =
-    credentials.length > 0 && credentials.every((c) => !credentialsWithJobs.has(c.id));
+  // Counted over the credentials startAllDiscovery would run: an unverified
+  // draft never blocks bulk discovery or re-sync of the verified ones.
+  const { allHaveRun, noneHaveRun } = bulkDiscoveryReadiness(credentials, credentialsWithJobs);
   const anyActive = jobs.some((j) => ACTIVE_STATUSES.has(j.status));
 
   return (

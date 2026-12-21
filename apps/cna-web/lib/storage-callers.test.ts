@@ -144,7 +144,8 @@ describe.each(["aws", "azure"])("%s authorized storage callers", (cloud) => {
     const document = kind === "document";
     expect(document ? mocks.document : mocks.deliverable).toHaveBeenCalledWith({
       where: { id: document ? "document-a" : "report-a", engagementId: "eng-a" },
-      select: { blobPath: true },
+      // CORE #164: deliverable deletes also read the lease, to refuse a live generation.
+      select: document ? { blobPath: true } : { blobPath: true, status: true, heartbeatAt: true, updatedAt: true },
     });
     expect(mocks.deleteBlob).toHaveBeenCalledWith(
       document ? "raw-artifacts/eng-a/file.txt" : "deliverables/eng-a/report.md", "eng-a",

@@ -748,7 +748,8 @@ class TestDiscoverSubscription:
             topo = discovery._discover_subscription("sub-0001", "Prod")
 
         assert topo.discovery_blocked is True
-        assert "403 on ARM" in topo.block_reason
+        assert topo.block_reason.startswith("other: ")
+        assert "403 on ARM" not in topo.block_reason
 
     def test_one_failing_collector_does_not_block_the_others(self, discovery):
         """A missing permission on one resource type must not lose the subscription."""
@@ -764,7 +765,7 @@ class TestDiscoverSubscription:
         assert "firewalls:" in topo.block_reason
         assert patched["_collect_er_circuits"].called, "later collectors still ran"
 
-    def test_http_response_errors_are_reported_with_their_status(self, discovery):
+    def test_http_response_errors_are_reported_by_category(self, discovery):
         err = HttpResponseError(message="Forbidden")
         err.status_code = 403
         with _all_collectors_stubbed(
@@ -774,7 +775,9 @@ class TestDiscoverSubscription:
         ):
             topo = discovery._discover_subscription("sub-0001", "Prod")
 
-        assert "HTTP 403" in topo.block_reason
+        assert topo.block_reason.startswith("access_denied: ")
+        assert "vnets: access_denied" in topo.block_reason
+        assert "Forbidden" not in topo.block_reason
 
     def test_every_collector_failing_marks_the_subscription_blocked(self, discovery):
         raises = {method: RuntimeError("403") for _a, method in _PHASE1_COLLECTORS}
@@ -2028,7 +2031,7 @@ class TestFirewallMetrics:
             "sub-1", [_Arm(id="fw-1", name="afw-1")], monitor, "ts", metrics
         )
 
-        assert "no Microsoft.Insights read" in metrics.firewall_metrics[0].collection_error
+        assert metrics.firewall_metrics[0].collection_error == "access_denied"
 
 
 class TestLoadBalancerMetrics:
@@ -2254,7 +2257,7 @@ class TestAppgwMetrics:
             "sub-1", [_Arm(id="a", name="agw-1")], monitor, "ts", metrics
         )
 
-        assert "TooManyRequests" in metrics.appgw_metrics[0].collection_error
+        assert metrics.appgw_metrics[0].collection_error == "throttled"
 
 
 class TestCollectNetworkMetrics:
@@ -2282,7 +2285,7 @@ class TestCollectNetworkMetrics:
         with patch("azure.mgmt.monitor.MonitorManagementClient", side_effect=_forbidden()):
             metrics = discovery._collect_network_metrics(ctx)
 
-        assert "AuthorizationFailed" in metrics.collection_error
+        assert metrics.collection_error == "access_denied"
         assert metrics.vnet_utilization["vnet-1"] == 0.4
 
 

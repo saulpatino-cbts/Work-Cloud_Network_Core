@@ -1,4 +1,5 @@
 import { prisma } from "@/lib/prisma";
+import { reapStaleDeliverables } from "@/lib/job-lease";
 import { requireEngagement } from "@/lib/engagement-authz";
 import { PresentationNavBar } from "./_components/nav-bar";
 import { CreateInteractiveAssessmentButton } from "./_components/create-assessment-button";
@@ -19,6 +20,8 @@ export default async function PresentationLayout({ children, params }: LayoutPro
   // generating — a RUNNING or FAILED row is not a usable assessment.
   let existing: { id: string; status: string } | null = null;
   try {
+    // CORE #164: reap an interrupted generation so the gate does not spin forever.
+    await reapStaleDeliverables({ engagementId: id, type: "INTERACTIVE_ASSESSMENT" }).catch(() => 0);
     existing = await prisma.deliverable.findFirst({
       where: { engagementId: id, type: "INTERACTIVE_ASSESSMENT" },
       orderBy: { createdAt: "desc" },

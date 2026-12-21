@@ -84,11 +84,11 @@ MAX_MESSAGE_CHARS = 4000
 router = APIRouter(prefix="/chat", tags=["chat"])
 
 
-def _config_refusal(exc: Exception) -> HTTPException:
+def _config_refusal(reason: Exception | str) -> HTTPException:
     """503 for an operator configuration problem, explicitly marked as one."""
     return HTTPException(
         status_code=status_for(Outcome.NOT_CONFIGURED),
-        detail=str(exc),
+        detail=str(reason),
         headers={CHAT_REFUSAL_HEADER: CHAT_CONFIG_REFUSAL},
     )
 
@@ -293,10 +293,7 @@ def _load_byo_credentials(
 def chat(engagement_id: str, request: ChatRequest) -> dict:
     """Grounded Q&A over the engagement's findings + metrics + topology."""
     if not DATABASE_URL:
-        raise HTTPException(
-            status_code=status_for(Outcome.NOT_CONFIGURED),
-            detail="DATABASE_URL not configured",
-        )
+        raise _config_refusal("DATABASE_URL not configured")
     if not request.messages:
         raise HTTPException(
             status_code=status_for(Outcome.INVALID_REQUEST),

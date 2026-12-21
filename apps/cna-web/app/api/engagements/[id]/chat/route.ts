@@ -19,12 +19,13 @@ type ChatMessage = { role: "user" | "assistant"; content: string };
 const CHAT_RATE_LIMIT = { limit: 20, windowMs: 60_000 } as const;
 
 /**
- * cna-api marks an engine configuration refusal (no key, no acknowledgement,
- * bad encryption key) with this header. Its detail is for admins; everyone
- * else gets CHAT_UNAVAILABLE_MESSAGE (CORE #179, F-13). Other 503s, such as a
- * busy database pool with Retry-After, keep their retry guidance (PR #305
- * review). Must match CHAT_REFUSAL_HEADER / CHAT_CONFIG_REFUSAL in
- * apps/cna-api/routers/chat.py.
+ * A 503 detail from cna-api is for admins; non-admins get
+ * CHAT_UNAVAILABLE_MESSAGE (CORE #179, F-13). This fails closed: every 503 is
+ * generalized unless it is retryable (carries Retry-After, like the busy
+ * database pool), and a 503 marked as a configuration refusal is generalized
+ * even then. An older api or a header-stripping proxy therefore cannot expose
+ * configuration detail (PR #305 review). Must match CHAT_REFUSAL_HEADER /
+ * CHAT_CONFIG_REFUSAL in apps/cna-api/routers/chat.py.
  */
 const CHAT_REFUSAL_HEADER = "X-CNA-Refusal";
 const CHAT_CONFIG_REFUSAL = "engine-configuration";
@@ -94,9 +95,14 @@ export async function POST(
 
     const data: unknown = await res.json().catch(() => null);
     if (!res.ok) {
+      const retryAfter = res.headers.get("Retry-After");
       const isConfigRefusal = res.headers.get(CHAT_REFUSAL_HEADER) === CHAT_CONFIG_REFUSAL;
-      if (isConfigRefusal && caller.platformRole !== "ADMIN") {
-        return NextResponse.json({ error: CHAT_UNAVAILABLE_MESSAGE }, { status: res.status });
+      const generalize = isConfigRefusal || (res.status === 503 && retryAfter === null);
+      if (generalize && caller.platformRole !== "ADMIN") {
+        return NextResponse.json(
+          { error: CHAT_UNAVAILABLE_MESSAGE },
+          { status: res.status, headers: retryAfter ? { "Retry-After": retryAfter } : undefined },
+        );
       }
       const rawDetail =
         data && typeof data === "object" && "detail" in data
@@ -104,7 +110,6 @@ export async function POST(
           : null;
       // Never forward raw backend detail verbatim: bound it to a single line.
       const detail = sanitizeBackendDetail(rawDetail, `Copilot request failed (${res.status}).`);
-      const retryAfter = res.headers.get("Retry-After");
       return NextResponse.json(
         { error: detail },
         { status: res.status, headers: retryAfter ? { "Retry-After": retryAfter } : undefined },

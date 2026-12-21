@@ -145,6 +145,30 @@ describe("chat route throttling and error detail", () => {
     expect(body.error).toBe("database busy; retry shortly");
     expect(body.error).not.toContain("Contact an administrator");
   });
+
+  it("fails closed: an unmarked 503 without Retry-After is generic for non-admins (PR #305 review)", async () => {
+    // An older api, or a proxy that strips X-CNA-Refusal, must not expose detail.
+    mocks.fetch.mockResolvedValue(new Response(JSON.stringify({ detail: CONFIG_DETAIL }), { status: 503 }));
+
+    const res = await POST(chatRequest(), params);
+    const body = (await res.json()) as { error: string };
+
+    expect(res.status).toBe(503);
+    expect(body.error).toBe("The AI copilot is not available right now. Contact an administrator.");
+  });
+
+  it("never shows the DATABASE_URL refusal to non-admins, marked or not", async () => {
+    for (const headers of [{ "X-CNA-Refusal": "engine-configuration" }, {}] as HeadersInit[]) {
+      mocks.fetch.mockResolvedValue(
+        new Response(JSON.stringify({ detail: "DATABASE_URL not configured" }), { status: 503, headers }),
+      );
+
+      const body = (await (await POST(chatRequest(), params)).json()) as { error: string };
+
+      expect(body.error).not.toContain("DATABASE_URL");
+      expect(body.error).toContain("Contact an administrator");
+    }
+  });
 });
 
 describe("analysis actions throttling", () => {
@@ -274,6 +298,18 @@ describe("runAnalysis engine-unavailable detail (CORE #179, L-3)", () => {
 });
 describe("analysis discloses an engine configuration error to admins only (PR #305 review)", () => {
   const CONFIG = "CNA_BYO_AI_PROVIDERS must be a JSON array of enabled BYO providers.";
+
+  it("runAllAnalysis applies the rule to a settled AiEngineConfigurationError rejection", async () => {
+    mocks.analyzeEngagement.mockRejectedValue(new AiEngineConfigurationError(CONFIG));
+
+    expect((await runAllAnalysis(null, form())).error).toBe(
+      "AI analysis is not available right now. Contact an administrator.",
+    );
+    mocks.requireSession.mockResolvedValue({ id: "a1", email: "a1@example.test", platformRole: "ADMIN" });
+    expect((await runAllAnalysis(null, form())).error).toBe(`AI analysis is unavailable: ${CONFIG}`);
+    expect(mocks.analyzeEngagement).toHaveBeenCalled();
+    expect(mocks.transaction).not.toHaveBeenCalled();
+  });
 
   it("runAnalysis gives non-admins the generic refusal and admins the detail", async () => {
     mocks.assertAiEngineReady.mockRejectedValue(new AiEngineConfigurationError(CONFIG));

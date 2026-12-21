@@ -367,6 +367,19 @@ def test_chat_without_ack_is_503_and_logs_only_the_error_class(monkeypatch, capl
     assert "admin acknowledges" not in logged
 
 
+def test_chat_without_database_url_is_a_marked_config_refusal(monkeypatch):
+    # PR #305 review: the env var name is operator detail, so this 503 carries
+    # the refusal marker like every other configuration refusal.
+    monkeypatch.setattr(chat_router, "DATABASE_URL", "")
+    request = chat_router.ChatRequest(messages=[chat_router.ChatMessage(role="user", content="?")])
+
+    with pytest.raises(chat_router.HTTPException) as excinfo:
+        chat_router.chat("eng-1", request)
+
+    assert excinfo.value.status_code == 503
+    assert excinfo.value.headers == {"X-CNA-Refusal": "engine-configuration"}
+
+
 def test_saas_chat_is_not_gated_by_ack(monkeypatch):
     monkeypatch.setenv("CNA_AI_MODE", "saas")
     monkeypatch.setenv("CNA_APPLIANCE_CLOUD", "azure")

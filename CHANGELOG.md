@@ -1376,7 +1376,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - The data-egress acknowledgement form hides a "recorded" success once a key change withdraws the acknowledgement, and a "withdrawn" success once the page shows an acknowledgement again. Errors from the last action always show.
     - An engine refusal raised mid-completion, such as an unreadable stored key, now follows the preflight's admin-only disclosure rule in the compliance checks (single and all, including settled rejections), deliverable generation and analysis. A deliverable that fails for any other reason reports that the error class and status were logged, not "check the server logs".
     - `AiEngineConfigurationError` (an invalid `CNA_BYO_AI_PROVIDERS` or an incompatible default engine) follows the same admin-only rule as `AiEngineUnavailableError` in the AI generation preflight and in analysis.
-    - The chat API marks an engine configuration refusal with `X-CNA-Refusal: engine-configuration`. Only that refusal becomes "contact an administrator" for non-admins; any other 503, such as a busy database pool, keeps its detail and `Retry-After`.
+    - The chat route fails closed for non-admins. Every 503 is replaced by "contact an administrator" unless it carries `Retry-After`, as the busy database pool does; that 503 keeps its retry detail and header. A 503 the chat API marks with `X-CNA-Refusal: engine-configuration` is always replaced, so an older API or a proxy that strips the marker cannot expose configuration detail. The chat API's "DATABASE_URL not configured" 503 now carries the marker too.
 
   **Owner and appliance work that remains:**
   - the F-01 customer data-handling sign-off;

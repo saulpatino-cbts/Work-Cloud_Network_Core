@@ -1,13 +1,8 @@
 /* Encyclopedia report — WeasyPrint paged media (Phase D).
    CBTS palette: navy #012638, dark teal #004E3D, warm gray #F2F1ED,
-   bright teal #00E9BB, orange #FFAC00. */
-
-@font-face {
-  font-family: "Aeonik";
-  src: url("assets/fonts/Aeonik-Regular.ttf") format("truetype");
-  font-weight: normal;
-  font-style: normal;
-}
+   bright teal #00E9BB, orange #FFAC00.
+   Aeonik is named, never bundled (board CORE #184): its redistribution right is
+   unverified, so no @font-face ships it and each stack falls back to an installed font. */
 
 @page {
   size: A4;

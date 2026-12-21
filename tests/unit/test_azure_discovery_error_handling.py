@@ -153,8 +153,9 @@ class TestCollectorErrorDiscrimination:
             topo = discovery._discover_subscription("sub-0001", "Prod")
 
         assert topo.discovery_blocked is False
-        assert "HTTP 403" in topo.block_reason
-        assert "firewalls:" in topo.block_reason
+        assert topo.block_reason.startswith("access_denied: ")
+        assert "firewalls: access_denied" in topo.block_reason
+        assert "AuthorizationFailed" not in topo.block_reason
 
     def test_a_missing_resource_degrades_that_collector_only(self, discovery):
         with _stub_subscription(
@@ -175,7 +176,8 @@ class TestCollectorErrorDiscrimination:
         ):
             topo = discovery._discover_subscription("sub-0001", "Prod")
 
-        assert "HTTP 429" in topo.block_reason
+        assert "vnets: throttled" in topo.block_reason
+        assert "TooManyRequests" not in topo.block_reason
 
     def test_a_transport_failure_degrades_that_collector_only(self, discovery):
         with _stub_subscription(
@@ -186,7 +188,8 @@ class TestCollectorErrorDiscrimination:
             topo = discovery._discover_subscription("sub-0001", "Prod")
 
         assert topo.discovery_blocked is False
-        assert "connection reset" in topo.block_reason
+        assert "vnets: other" in topo.block_reason
+        assert "connection reset" not in topo.block_reason
 
     def test_a_rejected_credential_aborts_discovery(self, discovery):
         """BEHAVIOUR CHANGE (T-404).
@@ -213,7 +216,8 @@ class TestCollectorErrorDiscrimination:
             topo = discovery._discover_subscription("sub-0001", "Prod")
 
         assert topo.discovery_blocked is False
-        assert "unsupported operand" in topo.block_reason
+        assert "vnets: other" in topo.block_reason
+        assert "unsupported operand" not in topo.block_reason
 
 
 class TestSubscriptionClientConstruction:
@@ -226,7 +230,8 @@ class TestSubscriptionClientConstruction:
             topo = discovery._discover_subscription("sub-0001", "Prod")
 
         assert topo.discovery_blocked is True
-        assert "DNS failure" in topo.block_reason
+        assert topo.block_reason.startswith("other: ")
+        assert "DNS failure" not in topo.block_reason
 
     def test_a_rejected_credential_aborts_discovery(self, discovery):
         """BEHAVIOUR CHANGE (T-404).
@@ -403,7 +408,7 @@ class TestDegradingCollectors:
             "sub-1", [_Arm(id="fw-1", name="afw-1")], monitor, "ts", metrics
         )
 
-        assert "no Microsoft.Insights read" in metrics.firewall_metrics[0].collection_error
+        assert metrics.firewall_metrics[0].collection_error == "access_denied"
 
     def test_monitor_client_failure_is_recorded_and_vnet_math_still_runs(self, discovery):
         discovery._credential = MagicMock()

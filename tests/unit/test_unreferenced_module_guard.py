@@ -164,6 +164,8 @@ ALLOWED_UNREACHABLE_COUNT = 6
 # one is wired or deleted; never add one to make a red build green.
 #
 # Measured and classified for CORE #244: twelve modules, eleven listed here.
+# CORE #193 replaced `cna.core.auth`'s unwired Phase-A stubs with the AWS
+# credential-source rules discovery and the API now import; ten remain.
 # Every one was read; none is reached dynamically — the package has no
 # `importlib.import_module` (only `importlib.metadata` version lookups), no
 # `__import__`, no `pkgutil`, no entry-point group beyond
@@ -173,13 +175,6 @@ ALLOWED_UNREACHABLE_COUNT = 6
 # `cna.core.topology_schema`, which 21 production modules import.
 ALLOWED_TEST_ONLY = frozenset(
     {
-        # Designed-but-unwired. Implements the Phase-A credential model
-        # (AWSCredentials, AzureCredentials, KeyVaultCredentialProvider) and
-        # its docstring promises `cna auth login`; `cna/cli/main.py` registers
-        # no `auth` command, and both discovery paths build their own boto3 /
-        # azure-identity sessions. Wiring it changes how credentials are
-        # obtained, so #244 left the decision to a human.
-        "cna.core.auth",
         # Superseded design, pending a decision to delete. DD-013 staleness
         # ships in `cna/delivery_portal/portal_generator.py` (`is_stale`) and
         # `cna/cli/publish.py` (a findings checksum against the last analysis
@@ -232,7 +227,7 @@ ALLOWED_TEST_ONLY = frozenset(
         "cna.modules.security.discovery.aws_security",
     }
 )
-ALLOWED_TEST_ONLY_COUNT = 11
+ALLOWED_TEST_ONLY_COUNT = 10
 
 
 def _is_searchable(path: Path) -> bool:

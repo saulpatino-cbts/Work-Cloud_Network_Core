@@ -18,6 +18,7 @@ from cna.api_errors import (
     SanitizedError,
     classify_downstream_error,
     sanitize_downstream_error,
+    scrub_provider_keys,
 )
 from cna.api_status import Outcome, OutcomeClass, class_for
 
@@ -149,3 +150,113 @@ def test_context_is_never_returned_to_client():
         context="test-connection for tenant super-secret-tenant-id",
     )
     assert "super-secret-tenant-id" not in sanitized.client_message
+
+
+# ── provider-key scrubbing (CORE #179, L-2) ──────────────────────────────────
+# Fake keys are assembled at runtime so no key-shaped literal sits in source.
+_FAKE_ANTHROPIC_KEY = "sk-ant-" + "a1" * 20
+_FAKE_OPENAI_KEY = "sk-" + "proj-" + "b2" * 20
+
+
+@pytest.mark.parametrize("key", [_FAKE_ANTHROPIC_KEY, _FAKE_OPENAI_KEY])
+def test_scrub_provider_keys_masks_key_shapes(key: str):
+    out = scrub_provider_keys(f"Authorization: Bearer {key} rejected")
+    assert key not in out
+    assert "sk-***REDACTED***" in out
+    assert out.startswith("Authorization: Bearer ")
+
+
+def test_scrub_provider_keys_leaves_ordinary_text_alone():
+    text = "risk-assessment sk-test task-1234 desk-lamp"
+    assert scrub_provider_keys(text) == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "disk-encryption-set-prod-01 not found",
+        "/subscriptions/x/resourceGroups/rg/providers/Microsoft.Compute/diskEncryptionSets/"
+        "disk-encryption-set-prod-01",
+        "task-ant-scheduler-component-01 failed",
+    ],
+)
+def test_scrub_provider_keys_keeps_sk_inside_resource_names(text: str):
+    assert scrub_provider_keys(text) == text
+
+
+@pytest.mark.parametrize("prefix", ["", " ", "=", ":", '"', "'", "(", "\n"])
+def test_scrub_provider_keys_masks_key_after_non_word_boundary(prefix: str):
+    out = scrub_provider_keys(f"{prefix}{_FAKE_OPENAI_KEY}")
+    assert _FAKE_OPENAI_KEY not in out
+    assert out == f"{prefix}sk-***REDACTED***"
+
+
+@pytest.mark.parametrize("key", [_FAKE_ANTHROPIC_KEY, _FAKE_OPENAI_KEY])
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "KEY_",  # word character before the key
+        "-",  # hyphen before the key
+        "x",  # bare letter: ``xsk-…``
+        "'error\\n",  # escaped newline in repr text
+        "x\\t",  # escaped tab in repr text
+        "Bearer%20",  # URL-encoded space
+        "api_key%3D",  # URL-encoded ``=``
+    ],
+)
+def test_scrub_provider_keys_masks_long_key_whatever_precedes_it(prefix: str, key: str):
+    """CORE #179 review: the left boundary must not let a full-length key leak."""
+    out = scrub_provider_keys(f"{prefix}{key} rejected")
+    assert key not in out
+    assert out == f"{prefix}sk-***REDACTED*** rejected"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "disk-encryption-set-prod-01",
+        "KEY_disk-encryption-set-prod-01",
+        "risk-register-westeurope-2026",
+        "task-ant-scheduler-component-01",
+        "x\\tdesk-lamp-inventory-42",
+    ],
+)
+def test_scrub_provider_keys_short_runs_after_word_chars_stay_unmasked(text: str):
+    assert scrub_provider_keys(text) == text
+
+
+def test_scrub_provider_keys_masks_key_length_run_inside_long_resource_name():
+    # Deliberate trade-off (CORE #179): a run of 32+ key characters after
+    # ``sk-`` is masked even inside a resource name, erring on the safe side.
+    name = "disk-replication-target-westeurope-production-cluster-0001"
+    scrubbed = scrub_provider_keys(f"resource {name} not found")
+    assert "replication-target-westeurope-production-cluster-0001" not in scrubbed
+    assert scrubbed == "resource disk-***REDACTED*** not found"
+
+
+def test_key_in_exception_is_scrubbed_from_server_log(caplog: pytest.LogCaptureFixture):
+    logger = logging.getLogger("cna-api.test.scrub")
+    with caplog.at_level(logging.ERROR, logger="cna-api.test.scrub"):
+        try:
+            raise RuntimeError(f"401 invalid x-api-key {_FAKE_ANTHROPIC_KEY}")
+        except RuntimeError as exc:
+            sanitized = sanitize_downstream_error(exc, logger=logger, context="chat answer")
+    record = next(r for r in caplog.records if r.levelno == logging.ERROR)
+    assert record.exc_info is None
+    assert _FAKE_ANTHROPIC_KEY not in record.getMessage()
+    assert _FAKE_ANTHROPIC_KEY not in caplog.text
+    assert "sk-***REDACTED***" in record.getMessage()
+    assert "chat answer" in record.getMessage()
+    assert "RuntimeError" in record.getMessage()
+    assert _FAKE_ANTHROPIC_KEY not in sanitized.client_message
+
+
+def test_key_in_context_is_scrubbed_from_server_log(caplog: pytest.LogCaptureFixture):
+    logger = logging.getLogger("cna-api.test.scrub-ctx")
+    with caplog.at_level(logging.ERROR, logger="cna-api.test.scrub-ctx"):
+        try:
+            raise RuntimeError("boom")
+        except RuntimeError as exc:
+            sanitize_downstream_error(exc, logger=logger, context=f"probe {_FAKE_OPENAI_KEY}")
+    assert _FAKE_OPENAI_KEY not in caplog.text
+    assert "sk-***REDACTED***" in caplog.text

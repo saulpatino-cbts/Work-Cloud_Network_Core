@@ -93,10 +93,17 @@ or leave linked board issues open naming them — never leave one side implied.
    in `byo-api`: a nonempty JSON array of unique `anthropic` / `openai` ids,
    with a compatible default; ignored in `saas`), the SaaS engine variables
    (`AZURE_OPENAI_*` on Azure, `CNA_BEDROCK_*` on AWS), and
-   `CREDENTIAL_ENCRYPTION_KEY` (web always; api in `byo-api`), and the image-update
+   `CREDENTIAL_ENCRYPTION_KEY` and the optional decrypt-only keyring
+   `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` (both: web always; api in `byo-api`;
+   change web and api together, and roll a new key out decrypt-only to every
+   replica of both tiers before making it current, or a replica cannot read what
+   another wrote; a rotation is finished only when every old-key replica is
+   drained and a re-encrypt dry run started after that exits 0 with `stale=0`
+   and `failed=0`; runbook in `.env.example`), and the image-update
    check inputs the web tier reads (`CNA_WEB_IMAGE`, `CNA_IMAGE_REGISTRY_USERNAME`,
    `CNA_IMAGE_REGISTRY_TOKEN`, `CNA_APPLIANCE_REPO`, optional
-   `CNA_IMAGE_UPDATE_CHECK_INTERVAL_MINUTES`). `CNA_BUILD_SHA` is baked into every
+   `CNA_IMAGE_UPDATE_CHECK_INTERVAL_MINUTES`), and the web tier's opt-in
+   `CNA_WEB_TLS_MODE` (`off` default | `self-signed`; CORE #251). `CNA_BUILD_SHA` is baked into every
    image by `200-build-images.yml`, never injected. The authoritative inventory is
    `.env.example`.
 5. **Image signatures and provenance.** `200-build-images.yml` signs every
@@ -138,8 +145,13 @@ or leave linked board issues open naming them — never leave one side implied.
    repository guards its own pins — `tests/unit/test_scan_workflow.py` here,
    `scripts/ci/test_workflow_regressions.py` in both appliances — asserting
    that its files agree with one another and that this file still names the
-   right number. Nothing compares the three repositories against each other,
-   so a bump is a human job in all three. Count **files**, not workflows and
+   right number. Nothing in CI compares the three repositories against each
+   other, so a bump is a human job in all three.
+   `scripts/ci/cosign_pin_manifest.py` (board CORE #257) records the agreed
+   release and all eight files: a core bump is red until its `COSIGN_RELEASE`
+   moves too, and `--sibling <appliance checkout>` (twice) checks every
+   workflow at each appliance's last-fetched `origin/main` locally. That is
+   reviewability plus a one-command local parity check, not CI proof. Count **files**, not workflows and
    not repositories: the count was once documented as four (each appliance
    counted once), and the AWS appliance's `320` pin then sat unnoticed in a
    job's `env` and drifted a release behind while every guard stayed green.

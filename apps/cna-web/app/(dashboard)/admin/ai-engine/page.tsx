@@ -2,7 +2,8 @@ import Link from "next/link";
 
 import { setAiEngineAction } from "@/app/(dashboard)/admin/ai-engine/actions";
 import { ByoKeyForm } from "@/app/(dashboard)/admin/ai-engine/byo-key-form";
-import { getAiEngineDashboardState, type AiEngineStatus } from "@/lib/ai-engine";
+import { EgressAckForm } from "@/app/(dashboard)/admin/ai-engine/egress-ack-form";
+import { BYO_EGRESS_DATA, getAiEngineDashboardState, type AiEngineStatus } from "@/lib/ai-engine";
 import { BYO_ENGINES } from "@/lib/ai-engine-rules";
 import { auth } from "@/lib/auth";
 
@@ -72,15 +73,35 @@ const MODE_COPY = {
   "byo-api": {
     title: "Bring-your-own API",
     blurb:
-      "This appliance was deployed with ai_mode = byo-api: no cloud AI service is provisioned. Only providers enabled by the appliance configuration are shown. Their API keys are the only provider secrets entered in the app and are stored encrypted in the database.",
+      "This appliance was deployed with ai_mode = byo-api: no cloud AI service is provisioned. Only providers enabled by the appliance configuration are shown. Their API keys are the only provider secrets entered in the app and are stored encrypted in the database. AI analysis, deliverables, and the copilot chat send customer assessment data over the public internet to the selected third-party provider (Anthropic and/or OpenAI), under the provider account whose key is entered here.",
   },
 } as const;
 
+/**
+ * The one other recipient report generation contacts (CORE #179). Only fixed
+ * per-category keyword queries are sent; see fetchMsLearnContext in lib/openai.ts.
+ */
+const MS_LEARN_EGRESS_NOTE =
+  "Report generation also searches Microsoft Learn, Microsoft's public documentation site, " +
+  "using fixed keyword queries for the finding categories only (for example \"azure network " +
+  "security firewall best practices\"). The categories present in the findings determine which " +
+  "of these fixed queries are sent. No customer names, identifiers, addresses or finding text " +
+  "are sent to Microsoft Learn.";
+
+function formatAckTime(iso: string): string {
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime()) ? iso : date.toUTCString();
+}
+
 export default async function AiEnginePage() {
-  const [session, state] = await Promise.all([auth(), getAiEngineDashboardState()]);
+  const session = await auth();
   const isAdmin = session?.user.role === "ADMIN";
+  // Key hints are for the admins who manage keys only (CORE #179, F-09).
+  const state = await getAiEngineDashboardState({ includeKeyHints: isAdmin });
   const isByo = state.mode === "byo-api";
   const copy = MODE_COPY[state.mode];
+  const ack = state.byoDataEgressAck;
+  const providerNames = state.engines.map((engine) => engine.label).join(" and ");
 
   return (
     <div className="space-y-6">
@@ -115,6 +136,46 @@ export default async function AiEnginePage() {
 
       {isByo ? (
         <>
+          <section
+            aria-labelledby="byo-egress-heading"
+            className={`rounded-2xl border p-6 shadow-sm ${
+              ack
+                ? "border-white/70 bg-white dark:border-navy-700 dark:bg-navy-900"
+                : "border-amber-200 bg-amber-50 dark:border-amber-900/50 dark:bg-amber-950/30"
+            }`}
+          >
+            <h2 id="byo-egress-heading" className="text-xl font-bold text-navy-900 dark:text-white">
+              Data sent to the AI provider
+            </h2>
+            <p className="mt-2 text-sm text-navy-700 dark:text-navy-200">
+              When bring-your-own AI runs, the appliance sends the following to{" "}
+              {providerNames || "the enabled provider"} over the public internet, under the
+              provider account whose API key is entered below. The provider&apos;s own data
+              retention and usage terms apply.
+            </p>
+            <ul className="mt-3 list-disc space-y-1 pl-5 text-sm text-navy-700 dark:text-navy-200">
+              {BYO_EGRESS_DATA.map((item) => (
+                <li key={item}>{item}</li>
+              ))}
+            </ul>
+            <p className="mt-3 text-sm text-navy-700 dark:text-navy-200">{MS_LEARN_EGRESS_NOTE}</p>
+            {ack ? (
+              <p className="mt-4 text-sm font-semibold text-teal-800 dark:text-teal-300">
+                {isAdmin
+                  ? `Acknowledged by ${ack.actorEmail ?? ack.actorId} on ${formatAckTime(ack.acknowledgedAt)} for ${ack.providers.join(" and ")}.`
+                  : "Acknowledged by an admin."}
+              </p>
+            ) : (
+              <p className="mt-4 text-sm font-semibold text-amber-900 dark:text-amber-100">
+                Bring-your-own AI is blocked until an admin records that the customer accepts this.
+                Saving or clearing a provider key withdraws the acknowledgement. Changing the enabled
+                providers withdraws it too, as soon as the app restarts or next uses it with the new
+                set; changing them back does not restore it.
+              </p>
+            )}
+            <EgressAckForm acknowledged={Boolean(ack)} isAdmin={isAdmin} binding={state.byoAckBinding} />
+          </section>
+
           <section className="rounded-2xl border border-white/70 bg-white p-6 shadow-sm dark:border-navy-700 dark:bg-navy-900">
             <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
               <div>

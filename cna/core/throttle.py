@@ -88,6 +88,9 @@ _BOTO_REJECTED_CODES = frozenset(
         "EC2ThrottledException",
     }
 )
+#: Public name for the throttle codes, so classifiers elsewhere (discovery's
+#: region ``block_reason``, CORE #312) share this one list instead of a copy.
+BOTO_THROTTLE_CODES = _BOTO_REJECTED_CODES
 
 # botocore `Error.Code` values where the service may already have acted.
 # `LimitExceededException` and `TransactionInProgressException` are absent on

@@ -1,17 +1,23 @@
-"""Every published image states one licence, and it agrees with the repository (board CORE #184).
+"""Every published image states one licence, the repository's own (board CORE #184).
 
 The CLI image was labelled `Proprietary` while `LICENSE` is Apache-2.0, and the API, web
 and migrator images carried no label at all, so a scanner reading the OCI label and a
-reader of the repository were told different things. Each shipped stage now carries an
-SPDX expression: Apache-2.0 for the code, plus `LicenseRef-CBTS-Aeonik` in every image
-that also carries the CBTS-licensed Aeonik font, which Apache-2.0 does not cover.
+reader of the repository were told different things. Each shipped stage now carries
+`org.opencontainers.image.licenses="Apache-2.0"`.
 
-This pins the labels, the licence file and the font's presence together. It reads the
-Dockerfiles; it does not prove what `docker inspect` reports on a published image.
+That statement is true only while nothing else ships. The CLI, API and web images used to
+carry the CBTS Aeonik font, whose right to be redistributed from a public repository and
+its images could not be verified, so the font files were removed and the stacks fall back
+to installed fonts. A font file, `@font-face` rule or `next/font/local` import coming back
+fails here: add it only with its licence verified, and its own SPDX term on the labels.
+
+This reads the Dockerfiles and the tree; it does not prove what `docker inspect` reports
+on a published image.
 """
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -21,18 +27,31 @@ from tests.unit.test_image_security_upgrade import SHIPPED_STAGES
 
 ROOT = Path(__file__).resolve().parents[2]
 CODE = "Apache-2.0"
-WITH_FONT = f"{CODE} AND LicenseRef-CBTS-Aeonik"
-CLI_FONT = ROOT / "cna" / "report_engine" / "templates" / "assets" / "fonts" / "Aeonik-Regular.ttf"
-WEB_FONT = ROOT / "apps" / "cna-web" / "app" / "fonts" / "Aeonik-Regular.ttf"
-
-# (Dockerfile, shipped stage) -> the licence statement, and the font file that justifies it.
-EXPECTED: dict[tuple[str, str], tuple[str, Path | None]] = {
-    ("Dockerfile", "final"): (WITH_FONT, CLI_FONT),
-    ("apps/cna-api/Dockerfile", "final"): (WITH_FONT, CLI_FONT),
-    ("apps/cna-web/Dockerfile", "runner"): (WITH_FONT, WEB_FONT),
-    ("apps/cna-web/Dockerfile", "migrator"): (CODE, None),
-}
+EXPECTED = {(path, stage): CODE for path, stages in SHIPPED_STAGES.items() for stage in stages}
 LABEL = re.compile(r"org\.opencontainers\.image\.licenses=(\"[^\"]*\"|'[^']*'|\S+)")
+FONT_SUFFIXES = {".ttf", ".otf", ".woff", ".woff2", ".eot", ".ttc"}
+# Generated, vendored or tool directories: none of them is copied from this tree into an image.
+NOT_SOURCE = {
+    ".git",
+    "node_modules",
+    ".next",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".ruff_cache",
+}
+# The sources whose content is built into an image.
+SHIPPED_SOURCES = (ROOT / "cna", ROOT / "apps")
+FONT_LOADER = re.compile(r"@font-face\s*\{|from\s+[\"']next/font/local[\"']")
+
+
+def source_files(*roots: Path):
+    for root in roots:
+        for directory, subdirectories, files in os.walk(root):
+            subdirectories[:] = [d for d in subdirectories if d not in NOT_SOURCE]
+            for name in files:
+                yield Path(directory, name)
 
 
 def stage_labels(dockerfile: str) -> dict[str, list[str]]:
@@ -49,14 +68,18 @@ def stage_labels(dockerfile: str) -> dict[str, list[str]]:
     return labels
 
 
-def test_every_shipped_stage_is_covered() -> None:
-    shipped = {(path, stage) for path, stages in SHIPPED_STAGES.items() for stage in stages}
-    assert set(EXPECTED) == shipped
+def test_every_shipped_stage_is_labelled() -> None:
+    assert EXPECTED, "SHIPPED_STAGES is empty"
+    assert {path for path, _ in EXPECTED} == {
+        "Dockerfile",
+        "apps/cna-api/Dockerfile",
+        "apps/cna-web/Dockerfile",
+    }
 
 
 @pytest.mark.parametrize(("dockerfile", "stage"), sorted(EXPECTED))
 def test_each_shipped_stage_states_its_licence_once(dockerfile: str, stage: str) -> None:
-    assert stage_labels(dockerfile)[stage] == [EXPECTED[(dockerfile, stage)][0]]
+    assert stage_labels(dockerfile)[stage] == [EXPECTED[(dockerfile, stage)]]
 
 
 @pytest.mark.parametrize("dockerfile", sorted({path for path, _ in EXPECTED}))
@@ -70,21 +93,25 @@ def test_no_other_stage_carries_a_licence_label(dockerfile: str) -> None:
     assert not stray
 
 
-def test_the_code_licence_is_the_one_the_repository_grants() -> None:
+def test_the_label_is_the_licence_the_repository_grants() -> None:
     licence = (ROOT / "LICENSE").read_text(encoding="utf-8")
     assert "Apache License" in licence and "Version 2.0, January 2004" in licence
-    assert all(value.split(" AND ")[0] == CODE for value, _ in EXPECTED.values())
 
 
-@pytest.mark.parametrize(
-    "font",
-    sorted({font for _, font in EXPECTED.values() if font}),
-    ids=lambda p: p.parent.parent.name,
-)
-def test_each_font_the_labels_carve_out_is_still_shipped(font: Path) -> None:
-    # If the font leaves the tree, the LicenseRef should leave the label with it.
-    assert font.is_file()
-    for ignore in (ROOT / ".dockerignore", ROOT / "apps" / "cna-web" / ".dockerignore"):
-        if ignore.is_file():
-            patterns = ignore.read_text(encoding="utf-8").splitlines()
-            assert not [p for p in patterns if "ttf" in p or "fonts" in p], ignore
+def test_no_font_file_is_in_the_tree() -> None:
+    fonts = sorted(
+        str(path.relative_to(ROOT))
+        for path in source_files(ROOT)
+        if path.suffix.lower() in FONT_SUFFIXES
+    )
+    assert fonts == [], f"font files whose licence the image label does not state: {fonts}"
+
+
+def test_no_shipped_source_loads_a_bundled_font() -> None:
+    loaders = sorted(
+        str(path.relative_to(ROOT))
+        for path in source_files(*SHIPPED_SOURCES)
+        if path.suffix in {".css", ".ts", ".tsx", ".js", ".mjs", ".html", ".j2"}
+        and FONT_LOADER.search(path.read_text(encoding="utf-8", errors="ignore"))
+    )
+    assert loaders == [], f"these load a font file the label does not cover: {loaders}"

@@ -11,16 +11,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Every published image states one licence, matching `LICENSE` (#184).** The CLI
-  image was labelled `Proprietary` while the repository is Apache-2.0. The API, web and
-  migrator images had no label. Each shipped stage now carries an
-  `org.opencontainers.image.licenses` SPDX expression:
-  - CLI, API and web: `Apache-2.0 AND LicenseRef-CBTS-Aeonik`. These images also carry
-    the CBTS-licensed Aeonik font, which Apache-2.0 does not cover.
-  - Migrator: plain `Apache-2.0`, because it has no font.
+- **Every published image states one licence, matching `LICENSE`, and no longer ships
+  the Aeonik font (#184).** The CLI image was labelled `Proprietary` while the
+  repository is Apache-2.0, and the API, web and migrator images had no label. The CLI,
+  API and web images also carried the CBTS Aeonik font, and nothing available shows
+  that its licence allows redistributing it from a public repository or from these
+  images. So the safe option is taken:
+  - Both `Aeonik-Regular.ttf` files are removed.
+  - The web app no longer loads the font through `next/font/local`, and the report CSS
+    has no `@font-face`.
+  - The existing font stacks still name Aeonik first, so it renders only where a device
+    already has it installed. Everywhere else they fall back to Inter or the system
+    sans-serif.
+  - Every shipped stage is labelled `org.opencontainers.image.licenses="Apache-2.0"`.
 
-  `LICENSE` is unchanged. `tests/unit/test_image_licence_label.py` pins the labels, the
-  licence and the font files together. Pending the owner's confirmation on #184.
+  `LICENSE` is unchanged. `tests/unit/test_image_licence_label.py` pins the labels and
+  fails if a font file, an `@font-face` rule or a `next/font/local` import returns. The
+  font file remains in git history. Restoring the font needs the owner's confirmation
+  of the redistribution right on #184.
 
 - **A release tag must match the tree before anything is built (`310-release-version`).**
   310 used to build and push an image for any `v*.*.*` tag on any commit. A new

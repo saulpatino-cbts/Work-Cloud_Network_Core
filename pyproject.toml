@@ -58,7 +58,7 @@ dependencies = [
     # Reads the AES-256-GCM credential blobs the web tier writes (BYO AI keys).
     # Was only ever a transitive dependency of azure-identity; declared so a
     # future azure-identity bump cannot silently drop it.
-    "cryptography>=50.0.2",
+    "cryptography>=51.0.1",
     # `diagrams` (mingrammer) was dropped with cna/diagram_engine/diagrams_generator.py
     # (CORE T-714): that module was the only importer and nothing ever called it.
     # The shipping diagram formats are draw.io (drawio_generator) and Mermaid

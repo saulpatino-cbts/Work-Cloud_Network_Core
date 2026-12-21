@@ -20,6 +20,25 @@ const POLL_MS = 3_000;
 // Shown for a FAILED generation whose progress log records no reason.
 const FAILED_FALLBACK = "Generation failed — delete and regenerate";
 
+/** What one poll returned: the progress (null = no such row, or not visible), or a request error. */
+export type ProgressPoll =
+  | { ok: true; progress: { status: string; steps: unknown[] } | null }
+  | { ok: false };
+
+/**
+ * Pure: what the poller does after one tick.
+ * - "retry": the request itself failed (network, server action error) — keep polling.
+ * - "gone": the row no longer exists (a failed inline run deletes its own claim,
+ *   or it was deleted) — stop polling and refresh the list, never spin forever.
+ * - "terminal": COMPLETED/FAILED — show it, stop polling, refresh.
+ * - "continue": still generating — show it and keep polling.
+ */
+export function progressPollOutcome(poll: ProgressPoll): "retry" | "gone" | "terminal" | "continue" {
+  if (!poll.ok) return "retry";
+  if (!poll.progress) return "gone";
+  return poll.progress.status === "COMPLETED" || poll.progress.status === "FAILED" ? "terminal" : "continue";
+}
+
 export function DeliverableProgress({ deliverableId }: { deliverableId: string }) {
   const router = useRouter();
   const [steps, setSteps] = useState<Step[]>([]);
@@ -33,11 +52,24 @@ export function DeliverableProgress({ deliverableId }: { deliverableId: string }
     let timer: ReturnType<typeof setInterval> | null = null;
 
     async function tick() {
-      const progress = await getDeliverableProgress(deliverableId).catch(() => null);
-      if (cancelled || !progress) return;
-      setSteps(progress.steps as Step[]);
-      setStatus(progress.status);
-      if (progress.status === "COMPLETED" || progress.status === "FAILED") {
+      const poll: ProgressPoll = await getDeliverableProgress(deliverableId).then(
+        (progress) => ({ ok: true as const, progress }),
+        () => ({ ok: false as const }),
+      );
+      if (cancelled) return;
+      const outcome = progressPollOutcome(poll);
+      if (outcome === "retry") return; // transient: the next tick tries again
+      if (outcome === "gone") {
+        // CORE #164: the row is gone (e.g. a failed run removed its own claim);
+        // stop polling and let the refreshed list drop this chip.
+        if (timer) clearInterval(timer);
+        router.refresh();
+        return;
+      }
+      if (!poll.ok || !poll.progress) return; // narrowed above; keeps TypeScript exact
+      setSteps(poll.progress.steps as Step[]);
+      setStatus(poll.progress.status);
+      if (outcome === "terminal") {
         if (timer) clearInterval(timer);
         router.refresh();
       }

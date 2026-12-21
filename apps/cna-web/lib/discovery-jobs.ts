@@ -183,24 +183,40 @@ export function isFailedClaim(claim: DiscoveryClaimResult): claim is FailedDisco
  * that credential only — earlier and later claims are still returned so the
  * caller dispatches them rather than stranding them QUEUED. Returns results in
  * the order of `credentialIds`.
+ *
+ * `onClaimed` runs as soon as each credential's claim commits, before the next
+ * credential is claimed, so a caller can dispatch incrementally instead of
+ * letting early QUEUED jobs age towards the queued-reap cutoff while the rest of
+ * the batch is claimed. It should start async work and return (keep the
+ * promise); a synchronous throw is logged and never turns the committed claim
+ * into a claim failure.
  */
 export async function claimDiscoveryJobs(
   engagementId: string,
   credentialIds: readonly string[],
+  onClaimed?: (claim: ClaimedDiscoveryJob) => void,
 ): Promise<DiscoveryClaimResult[]> {
   const byId = new Map<string, DiscoveryClaimResult>();
   for (const credentialId of [...new Set(credentialIds)].sort()) {
+    let claim: ClaimedDiscoveryJob;
     try {
-      byId.set(
-        credentialId,
-        await prisma.$transaction((tx) => claimInTx(tx, engagementId, credentialId), CLAIM_TX_OPTIONS),
-      );
+      claim = await prisma.$transaction((tx) => claimInTx(tx, engagementId, credentialId), CLAIM_TX_OPTIONS);
     } catch (err) {
       console.error(
         `[claimDiscoveryJobs] credential ${credentialId}: claim failed:`,
         err instanceof Error ? err.message : String(err),
       );
       byId.set(credentialId, { credentialId, error: DISCOVERY_CLAIM_FAILED_MESSAGE });
+      continue;
+    }
+    byId.set(credentialId, claim);
+    try {
+      onClaimed?.(claim);
+    } catch (err) {
+      console.error(
+        `[claimDiscoveryJobs] credential ${credentialId}: onClaimed failed:`,
+        err instanceof Error ? err.message : String(err),
+      );
     }
   }
   return credentialIds.map((id) => byId.get(id) ?? { credentialId: id, error: DISCOVERY_CLAIM_FAILED_MESSAGE });

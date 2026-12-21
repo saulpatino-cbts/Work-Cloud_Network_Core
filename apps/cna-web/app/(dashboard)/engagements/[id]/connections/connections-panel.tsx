@@ -691,7 +691,7 @@ function CredentialCard({
 
 // ─── Bulk discover / re-sync button ──────────────────────────────────────────
 
-function BulkDiscoverButton({
+export function BulkDiscoverButton({
   engagementId,
   allHaveRun,
   noneHaveRun,
@@ -733,7 +733,9 @@ function BulkDiscoverButton({
       if (result.error) {
         setError(result.error);
       } else {
-        setNotice(result.alreadyRunning ? (result.message ?? null) : null);
+        // CORE #164: always show the summary — it also carries partial failures
+        // (credentials that could not be queued), not only already-running ones.
+        setNotice(result.message || null);
         router.refresh();
       }
     });

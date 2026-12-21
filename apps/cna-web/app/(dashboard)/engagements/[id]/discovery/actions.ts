@@ -23,6 +23,7 @@ import {
   isAlreadyClaimedResponse,
   isFailedClaim,
   reapStaleDiscoveryJobs,
+  type ClaimedDiscoveryJob,
 } from "@/lib/discovery-jobs";
 
 // Board CORE #193 (security review F1/F2): an appliance-identity credential is
@@ -108,6 +109,33 @@ function startFailureMessage(status: number, body: string, cred: CloudCredential
   return sanitizeBackendDetail(body, `Discovery failed to start (API error ${status}).`, applianceCloudFor(cred));
 }
 
+/**
+ * POST one claimed job to /discovery/start for startAllDiscovery. Resolves
+ * "already-running" on a 409 (the API already claimed it — not a failure) and
+ * throws the sanitised start-failure message on any other non-2xx.
+ */
+async function postDiscoveryStart(
+  apiUrl: string,
+  cred: CloudCredential,
+  jobId: string,
+  engagementId: string,
+): Promise<"started" | "already-running"> {
+  const res = await fetch(`${apiUrl}/discovery/start`, {
+    method: "POST",
+    headers: apiHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify(buildStartPayload(cred, jobId, engagementId)),
+  });
+  if (isAlreadyClaimedResponse(res.status)) return "already-running";
+  if (!res.ok) {
+    // Same rule as startDiscovery: the raw body stays in the server log;
+    // the job row gets the sanitised detail (failQueuedJob, in the caller).
+    const body = await res.text();
+    console.error(`[startAllDiscovery] job ${jobId} API ${res.status}:`, body.slice(0, 500));
+    throw new Error(startFailureMessage(res.status, body, cred));
+  }
+  return "started";
+}
+
 export async function startAllDiscovery(engagementId: string): Promise<StartAllDiscoveryResult> {
   const gate = await authorizeEngagement(engagementId, "discovery:run");
   if (!gate.ok) return { error: denialMessage(gate) };
@@ -148,36 +176,30 @@ export async function startAllDiscovery(engagementId: string): Promise<StartAllD
   // CORE #164: claim one job per credential (each in its own short transaction
   // under a per-credential advisory lock), reusing any job already
   // QUEUED/RUNNING. A credential whose claim failed is reported and skipped;
-  // the others are still dispatched. The UI can display the rows immediately.
-  const claimResults = await claimDiscoveryJobs(engagementId, credentials.map((c) => c.id));
-  const claimFailures = claimResults.filter(isFailedClaim);
-  const claimed = credentials.flatMap((cred, i) => {
-    const claim = claimResults[i];
-    return isFailedClaim(claim) ? [] : [{ cred, claim }];
+  // the others are still dispatched. Each new claim is POSTed as soon as it
+  // commits (onClaimed), not after the whole batch, so an early QUEUED job
+  // cannot age past the queued-reap cutoff while later credentials are claimed.
+  const credById = new Map(credentials.map((cred) => [cred.id, cred]));
+  const toDispatch: { cred: CloudCredential; claim: ClaimedDiscoveryJob }[] = [];
+  const dispatches: Promise<"started" | "already-running">[] = [];
+  let alreadyRunning = 0;
+  const claimResults = await claimDiscoveryJobs(engagementId, credentials.map((c) => c.id), (claim) => {
+    if (claim.reused) {
+      alreadyRunning += 1;
+      return;
+    }
+    const cred = credById.get(claim.credentialId);
+    if (!cred) return; // unreachable: every claimed id comes from credentials
+    toDispatch.push({ cred, claim });
+    // Not awaited here: the next credential is claimed while this POST runs.
+    // The no-op catch marks a rejection handled until allSettled reads it below,
+    // so a fast failure is not reported as an unhandled rejection meanwhile.
+    const dispatch = postDiscoveryStart(apiUrl, cred, claim.job.id, engagementId);
+    dispatch.catch(() => {});
+    dispatches.push(dispatch);
   });
-  const toDispatch = claimed.filter(({ claim }) => !claim.reused);
-  let alreadyRunning = claimed.length - toDispatch.length;
-
-  // Fan out all API calls concurrently.
-  const results = await Promise.allSettled(
-    toDispatch.map(async ({ cred, claim }) => {
-      const res = await fetch(`${apiUrl}/discovery/start`, {
-        method: "POST",
-        headers: apiHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify(buildStartPayload(cred, claim.job.id, engagementId)),
-      });
-      // 409: the API already claimed this job (it is no longer QUEUED) — not a failure.
-      if (isAlreadyClaimedResponse(res.status)) return "already-running" as const;
-      if (!res.ok) {
-        // Same rule as startDiscovery: the raw body stays in the server log;
-        // the job row gets the sanitised detail (failQueuedJob, below).
-        const body = await res.text();
-        console.error(`[startAllDiscovery] job ${claim.job.id} API ${res.status}:`, body.slice(0, 500));
-        throw new Error(startFailureMessage(res.status, body, cred));
-      }
-      return "started" as const;
-    }),
-  );
+  const claimFailures = claimResults.filter(isFailedClaim);
+  const results = await Promise.allSettled(dispatches);
 
   let started = 0;
   let failed = claimFailures.length;

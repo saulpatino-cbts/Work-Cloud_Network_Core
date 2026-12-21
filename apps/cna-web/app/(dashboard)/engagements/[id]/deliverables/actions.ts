@@ -40,9 +40,6 @@ const GENERATION_INTERRUPTED_MESSAGE = "This generation was interrupted before i
 const COMPLETION_FAILED_MESSAGE =
   "The assessment was generated but could not be saved. Generate it again, or contact your administrator if it persists.";
 
-// Upper bound for the report API's encyclopedia render.
-const ENCYCLOPEDIA_TIMEOUT_MS = 90_000;
-
 // Engagement update applied when a generated assessment completes.
 const ENGAGEMENT_REVIEW_UPDATE = { status: "REVIEW" } as const;
 
@@ -408,7 +405,7 @@ export async function generateDeliverable(
             generated_at: new Date().toISOString(),
           }),
           cache: "no-store",
-          signal: AbortSignal.timeout(ENCYCLOPEDIA_TIMEOUT_MS),
+          signal: AbortSignal.timeout(90_000),
         });
         if (!res.ok) {
           const body = await res.text();

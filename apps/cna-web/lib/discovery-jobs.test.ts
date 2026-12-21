@@ -385,3 +385,49 @@ describe("a failed claim does not strand the others (PRRT_kwDOUbVS1c7HH4EB)", ()
     expect(mocks.fetch).not.toHaveBeenCalled();
   });
 });
+
+describe("bulk start dispatches each claim as soon as it commits (PRRT_kwDOUbVS1c7HKPAo)", () => {
+  const credB = { ...CRED, id: "cred-b" };
+
+  it("POSTs the first credential's job before the next credential is claimed", async () => {
+    const events: string[] = [];
+    mocks.credFindMany.mockResolvedValue([CRED, credB]);
+    mocks.executeRaw.mockImplementation(async (_s: unknown, id: string) => { events.push(`lock:${id}`); return 1; });
+    mocks.jobCreate.mockImplementation(async ({ data }: { data: { credentialId: string } }) =>
+      ({ id: `job-${data.credentialId}`, status: "QUEUED" }));
+    mocks.fetch.mockImplementation(async (_url: string, init: { body: string }) => {
+      events.push(`post:${JSON.parse(init.body).job_id}`);
+      return response(200);
+    });
+
+    const result = await startAllDiscovery(ENG);
+
+    expect(events).toEqual(["lock:cred-a", "post:job-cred-a", "lock:cred-b", "post:job-cred-b"]);
+    expect(result).toMatchObject({ started: 2, alreadyRunning: 0 });
+  });
+
+  it("keeps per-credential failure handling: a failed POST fails only its own QUEUED job", async () => {
+    mocks.credFindMany.mockResolvedValue([CRED, credB]);
+    mocks.jobCreate.mockImplementation(async ({ data }: { data: { credentialId: string } }) =>
+      ({ id: `job-${data.credentialId}`, status: "QUEUED" }));
+    mocks.fetch.mockImplementation(async (_url: string, init: { body: string }) =>
+      response(JSON.parse(init.body).job_id === "job-cred-a" ? 500 : 200));
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const result = await startAllDiscovery(ENG);
+
+    expect(result).toMatchObject({ started: 1 });
+    expect(jobWrites().map(([a]) => (a as { where: unknown }).where)).toEqual([{ id: "job-cred-a", status: "QUEUED" }]);
+  });
+
+  it("claimDiscoveryJobs calls onClaimed per committed claim; a throwing callback is not a claim failure", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const seen: string[] = [];
+    const results = await claimDiscoveryJobs(ENG, ["cred-b", "cred-a"], (claim) => {
+      seen.push(claim.credentialId);
+      throw new Error("callback bug");
+    });
+    expect(seen).toEqual(["cred-a", "cred-b"]);
+    expect(results.every((r) => !("error" in r))).toBe(true);
+  });
+});

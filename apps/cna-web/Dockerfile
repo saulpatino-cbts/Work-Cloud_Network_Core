@@ -76,6 +76,8 @@ RUN npm run build
 # deployment (via workflow 210). Keeping CLI deps out of the runtime image avoids
 # chasing Prisma's transitive dep tree (effect, fast-check, etc.) across upgrades.
 FROM node:26.15.0-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS migrator
+# Licence statement (board CORE #184; tests/unit/test_image_licence_label.py): Apache-2.0, the repository LICENSE.
+LABEL org.opencontainers.image.licenses="Apache-2.0"
 WORKDIR /app
 
 # Alpine's security updates first (`apk upgrade`, deliberate: TODO.md T-727, which reverses T-702's "no upgrade"
@@ -139,6 +141,8 @@ CMD ["./prisma/migrate.sh"]
 
 # ── Stage 5: runner ──────────────────────────────────────────────────────────
 FROM node:26.15.0-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS runner
+# Licence statement (board CORE #184; tests/unit/test_image_licence_label.py): Apache-2.0, the repository LICENSE; no font file ships.
+LABEL org.opencontainers.image.licenses="Apache-2.0"
 WORKDIR /app
 
 ENV NODE_ENV=production
@@ -181,6 +185,12 @@ COPY --from=builder --chown=nextjs:nodejs /app/.next/static    ./app/.next/stati
 COPY --from=builder /app/node_modules/.prisma ./node_modules/.prisma
 COPY --from=builder /app/node_modules/@prisma ./node_modules/@prisma
 
+# Entrypoint, opt-in TLS and health probe (CORE #251). Owned by root and not
+# writable by the nextjs user: the process that serves requests cannot rewrite
+# the code that decides whether it speaks TLS. No certificate or key is baked
+# in; one is generated at container start when CNA_WEB_TLS_MODE=self-signed.
+COPY --from=builder /app/runtime/start.mjs /app/runtime/tls.mjs /app/runtime/healthcheck.mjs ./runtime/
+
 RUN chown -R nextjs:nodejs ./node_modules/.prisma ./node_modules/@prisma
 
 # Commit the image was built from (200-build-images passes github.sha). The web
@@ -197,9 +207,13 @@ EXPOSE 3000
 # /api/health endpoint rather than "/", which triggers a full auth() DB session
 # lookup and RSC render on every check (IMG-009). Pass on status < 500 so a 503
 # (DB down) still counts as "process alive" for liveness. Uses node (no curl in
-# the runtime image).
+# the runtime image), over HTTP — or HTTPS when CNA_WEB_TLS_MODE=self-signed, so
+# the probe exercises the listener the ingress uses (CORE #251).
 HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
-    CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/api/health').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))"
+    CMD ["node", "runtime/healthcheck.mjs"]
 
-# server.js lives at /app/app/server.js due to outputFileTracingRoot path mirroring.
-CMD ["node", "app/server.js"]
+# runtime/start.mjs loads the standalone server (/app/app/server.js, due to
+# outputFileTracingRoot path mirroring) unchanged when CNA_WEB_TLS_MODE is unset
+# or `off`; with `self-signed` it generates a per-start certificate in memory and
+# terminates TLS on PORT in front of it (design note in runtime/tls.mjs, CORE #251).
+CMD ["node", "runtime/start.mjs"]

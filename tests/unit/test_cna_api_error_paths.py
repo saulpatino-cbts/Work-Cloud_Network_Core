@@ -592,6 +592,26 @@ def test_discovery_start_names_the_fix_for_a_legacy_access_key_external_id(
     assert _FAKE_KEY_MATERIAL not in resp.text
 
 
+def _record_job_writes(api_main, monkeypatch) -> list[dict]:
+    """Record a worker's job-row writes in order, as the fields each one sets.
+
+    Progress goes through ``_update_job``; the terminal FAILED write goes through
+    the owner-guarded ``_fail_job`` (CORE #164), recorded here with the fields it
+    sets so a test reads the final write the same way either path took.
+    """
+    writes: list[dict] = []
+
+    def _fail(_job_id: str, message: str, progress: list[str]) -> bool:
+        writes.append(
+            {"status": "FAILED", "errorMessage": message, "progressLog": json.dumps(progress)}
+        )
+        return True
+
+    monkeypatch.setattr(api_main, "_update_job", lambda _job_id, **fields: writes.append(fields))
+    monkeypatch.setattr(api_main, "_fail_job", _fail)
+    return writes
+
+
 @pytest.mark.parametrize("mode", ["ACCESS_KEY", "APPLIANCE_IDENTITY"])
 def test_run_aws_discovery_always_states_the_credential_source(api_main, monkeypatch, mode):
     """Review F9: the API never relies on a DiscoveryOptions default for the source."""
@@ -604,7 +624,7 @@ def test_run_aws_discovery_always_states_the_credential_source(api_main, monkeyp
     class _Stop(Exception):
         pass
 
-    def _capture(_store, options):
+    def _capture(_store, options, progress_callback=None):
         captured.append(options)
         raise _Stop
 
@@ -633,10 +653,7 @@ def test_run_aws_discovery_reports_skipped_accounts_in_the_progress_log(api_main
     from cna.modules.network.discovery import aws_discovery
 
     monkeypatch.setattr(api_main, "DATABASE_URL", "", raising=False)
-    job_updates: list[dict] = []
-    monkeypatch.setattr(
-        api_main, "_update_job", lambda _job_id, **fields: job_updates.append(fields)
-    )
+    job_updates = _record_job_writes(api_main, monkeypatch)
     topology = AWSTopology(
         engagement_id="e-1",
         skipped_accounts=[
@@ -653,7 +670,7 @@ def test_run_aws_discovery_reports_skipped_accounts_in_the_progress_log(api_main
             "444444444444": "arn:aws:iam::444444444444:role/scanners/CNA-ReadOnly",
         }
 
-        def __init__(self, _store, _options):
+        def __init__(self, _store, _options, progress_callback=None):
             pass
 
         def run(self):
@@ -710,14 +727,11 @@ def test_run_aws_discovery_keeps_a_refusals_category_and_remediation(
     from cna.modules.network.discovery import aws_discovery
 
     monkeypatch.setattr(api_main, "DATABASE_URL", "", raising=False)
-    job_updates: list[dict] = []
-    monkeypatch.setattr(
-        api_main, "_update_job", lambda _job_id, **fields: job_updates.append(fields)
-    )
+    job_updates = _record_job_writes(api_main, monkeypatch)
     raw = "User: arn:aws:sts::999999999999:assumed-role/task/i-0abc is not authorized"
 
     class _Discovery:
-        def __init__(self, _store, _options):
+        def __init__(self, _store, _options, progress_callback=None):
             pass
 
         def run(self):
@@ -758,13 +772,10 @@ def test_run_aws_discovery_still_sanitizes_other_auth_errors(api_main, monkeypat
     from cna.modules.network.discovery import aws_discovery
 
     monkeypatch.setattr(api_main, "DATABASE_URL", "", raising=False)
-    job_updates: list[dict] = []
-    monkeypatch.setattr(
-        api_main, "_update_job", lambda _job_id, **fields: job_updates.append(fields)
-    )
+    job_updates = _record_job_writes(api_main, monkeypatch)
 
     class _Discovery:
-        def __init__(self, _store, _options):
+        def __init__(self, _store, _options, progress_callback=None):
             pass
 
         def run(self):

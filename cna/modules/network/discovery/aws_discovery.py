@@ -487,9 +487,19 @@ class DiscoveryOptions:
 class AWSDiscovery:
     """Orchestrates cross-account, cross-region AWS network discovery."""
 
-    def __init__(self, store: EngagementStore, options: DiscoveryOptions):
+    def __init__(
+        self,
+        store: EngagementStore,
+        options: DiscoveryOptions,
+        progress_callback: Callable[[str], None] | None = None,
+    ):
         self.store = store
         self.opts = options
+        # Called with a short progress line before each account and each
+        # region (mirrors AzureDiscovery). The API's job runner passes its
+        # progress writer here, which is also its lease/cancel checkpoint: an
+        # exception it raises propagates and stops discovery between regions.
+        self._progress = progress_callback or (lambda _msg: None)
         self._mgmt_session: boto3.Session | None = None
         # The identity every per-account scanner role trusts. The management
         # session in AMBIENT / ACCESS_KEY mode; the container's own chain in
@@ -1448,6 +1458,7 @@ class AWSDiscovery:
 
         for region in regions:
             logger.info("[%s] %s / %s", engagement_id, account_id, region)
+            self._progress(f"Account {account_id}: region {region}")
             region_topo = self._discover_region(acct_session, account_id, region)
             topology.regions.append(region_topo)
 
@@ -1515,6 +1526,10 @@ class AWSDiscovery:
 
         # 3. Discover each account
         for account in accounts:
+            self._progress(
+                f"Discovering account {account.account_id}"
+                + (f" ({account.account_name})" if account.account_name else "")
+            )
             self._discover_account(account, topology, engagement_id)
 
         logger.info(

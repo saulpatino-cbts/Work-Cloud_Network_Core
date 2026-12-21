@@ -344,6 +344,11 @@ model DiscoveryJob {
   findingsCount Int?
   progressLog   String?            @db.Text // JSON array of status messages
   topologyJson  String?            @db.Text // Full AzureTopology JSON for inventory page
+  // Heartbeat lease (CORE #164 / T-706): the claiming process id and its last
+  // heartbeat. A RUNNING row whose lease has expired has no live owner.
+  leaseOwner        String?
+  heartbeatAt       DateTime?
+  cancelRequestedAt DateTime?
   createdAt     DateTime           @default(now())
   updatedAt     DateTime           @updatedAt
 
@@ -396,6 +401,9 @@ model Deliverable {
   // generation exceeds edge timeouts); status + progressLog drive the polling UI.
   status          DeliverableStatus @default(COMPLETED)
   progressLog     String?           @db.Text // JSON array of {stepId,label,status}
+  // Heartbeat lease for background generation (CORE #164 / T-706).
+  leaseOwner      String?
+  heartbeatAt     DateTime?
   publishedAt     DateTime?
   publishedBy     String?
   createdAt       DateTime          @default(now())

@@ -2481,3 +2481,78 @@ class TestCostCollectionWiring:
 
         assert topology.network_costs == []
         assert len(topology.regions) == 1
+
+
+# ── progress / checkpoint callback (CORE #164) ─────────────────────────────
+
+
+class TestProgressCallback:
+    """``progress_callback`` runs before each account and each region.
+
+    The API's job runner passes its progress writer, which is also its lease
+    and cancel checkpoint; before CORE #164 AWS discovery had no such hook, so
+    a cancel or a lost lease could not stop it until every region was done.
+    """
+
+    def _run(self, discovery, events, callback):
+        discovery._progress = callback
+        accounts = [
+            AWSAccount(account_id="111111111111", account_name="prod"),
+            AWSAccount(account_id="222222222222"),
+        ]
+
+        def region(_session, account_id, region_name):
+            events.append(f"discover {account_id}/{region_name}")
+            return AWSRegionTopology(account_id=account_id, region=region_name)
+
+        mgmt = MagicMock()
+        mgmt.client.return_value.get_caller_identity.return_value = {"Account": "999999999999"}
+        discovery.opts.account_ids = []
+        with (
+            patch(f"{MODULE}.boto3.Session", return_value=mgmt),
+            patch.object(discovery, "_list_org_accounts", return_value=accounts),
+            patch.object(discovery, "_assume_role", return_value=MagicMock()),
+            patch.object(
+                discovery, "_get_enabled_regions", return_value=["us-east-1", "eu-west-1"]
+            ),
+            patch.object(discovery, "_discover_region", side_effect=region),
+        ):
+            return discovery.run()
+
+    def test_called_before_every_account_and_region(self, discovery):
+        events: list[str] = []
+        topology = self._run(discovery, events, lambda msg: events.append(f"progress {msg}"))
+        assert events == [
+            "progress Discovering account 111111111111 (prod)",
+            "progress Account 111111111111: region us-east-1",
+            "discover 111111111111/us-east-1",
+            "progress Account 111111111111: region eu-west-1",
+            "discover 111111111111/eu-west-1",
+            "progress Discovering account 222222222222",
+            "progress Account 222222222222: region us-east-1",
+            "discover 222222222222/us-east-1",
+            "progress Account 222222222222: region eu-west-1",
+            "discover 222222222222/eu-west-1",
+        ]
+        assert len(topology.regions) == 4
+
+    def test_an_exception_from_the_callback_stops_discovery(self, discovery):
+        events: list[str] = []
+
+        class Stop(Exception):
+            pass
+
+        def checkpoint(msg: str) -> None:
+            events.append(f"progress {msg}")
+            if msg.endswith("region eu-west-1"):
+                raise Stop
+
+        with pytest.raises(Stop):
+            self._run(discovery, events, checkpoint)
+        assert [e for e in events if e.startswith("discover")] == [
+            "discover 111111111111/us-east-1"
+        ]
+
+    def test_no_callback_is_a_no_op(self, store, opts):
+        AWSDiscovery(store=store, options=opts)._progress("ignored")
+        AWSDiscovery(store, opts, progress_callback=None)._progress("ignored")

@@ -419,13 +419,15 @@ class _JobInterrupted(Exception):
         self.reason = reason
 
 
-def _update_job(job_id: str, **kwargs: Any) -> bool:
+def _update_job(job_id: str, *, lease: job_lease.JobLease | None = None, **kwargs: Any) -> bool:
     """Write columns of a job this process owns; ``False`` if it no longer does.
 
     Owner-guarded (CORE #164): the write applies only while the row is RUNNING
     and leased to this process, so a worker whose job was reaped, cancelled or
-    released can never overwrite the state another actor wrote. Local dev (no
-    database) has nothing to guard and reports success.
+    released can never overwrite the state another actor wrote. Given the
+    job's ``lease``, a cancellation already committed on the row interrupts it
+    at once, without waiting for the next heartbeat. Local dev (no database)
+    has nothing to guard and reports success.
     """
     if not DATABASE_URL:
         return True
@@ -435,12 +437,17 @@ def _update_job(job_id: str, **kwargs: Any) -> bool:
         with conn.cursor() as cur:
             cur.execute(
                 f'UPDATE "DiscoveryJob" SET {sets}, "updatedAt" = NOW() '  # noqa: S608
-                "WHERE id = %s AND status = 'RUNNING' AND \"leaseOwner\" = %s",
+                "WHERE id = %s AND status = 'RUNNING' AND \"leaseOwner\" = %s "
+                'RETURNING "cancelRequestedAt"',
                 values,
             )
-            updated = cur.rowcount
+            row = cur.fetchone()
         conn.commit()
-    return updated > 0
+    if row is None:
+        return False
+    if lease is not None and row["cancelRequestedAt"] is not None:
+        lease.interrupt(job_lease.CANCEL_REQUESTED)
+    return True
 
 
 def _claim_job(job_id: str) -> str | None:
@@ -513,12 +520,15 @@ def _record_progress(job_id: str, lease: job_lease.JobLease | None, progress: li
     """A worker's progress line: checkpoint, then an owner-guarded progress write.
 
     A write that matches no row means this process no longer owns the job (it
-    was reaped or released), so the worker stops here instead of running on.
+    was reaped or released), so the worker stops here instead of running on. A
+    cancel already committed on the row is read back by the same write, so the
+    worker stops before its next account or region rather than a heartbeat later.
     """
     _checkpoint(lease)
-    if not _update_job(job_id, progressLog=json.dumps(progress)) and lease is not None:
+    if not _update_job(job_id, lease=lease, progressLog=json.dumps(progress)) and lease is not None:
         lease.interrupt(job_lease.LEASE_LOST)
         raise _JobInterrupted(lease.reason or job_lease.LEASE_LOST)
+    _checkpoint(lease)
 
 
 def _lease_verdict(row: Mapping[str, Any] | None) -> str | None:
@@ -962,6 +972,11 @@ def _on_worker_done(job_id: str, lease: job_lease.JobLease | None, future: Futur
     """
     try:
         if future.cancelled():
+            if lease is not None and lease.reason == job_lease.LEASE_LOST:
+                # Abandoned before any worker started (start deadline passed):
+                # the lease already stopped; lease expiry ends the row.
+                logger.warning("[job:%s] queued discovery dropped: no worker started", job_id)
+                return
             logger.warning("[job:%s] queued discovery cancelled by shutdown — releasing", job_id)
             if lease is not None:
                 lease.stop()
@@ -2852,6 +2867,8 @@ def _submit_worker(
             status_code=status_for(Outcome.UNAVAILABLE), detail=_RESTARTING_JOB_ERROR
         ) from None
     future.add_done_callback(partial(_on_worker_done, job_id, lease))
+    if lease is not None:
+        lease.on_abandon = future.cancel
 
 
 def _claim_or_raise(job_id: str) -> job_lease.JobLease | None:

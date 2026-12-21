@@ -261,7 +261,7 @@ def test_local_dev_without_database_runs_without_a_lease(api_main, monkeypatch):
 
 
 def test_update_job_is_guarded_by_running_and_lease_owner(api_main, job_lease, fake_db):
-    fake_db.script = [(None, 1)]
+    fake_db.script = [({"cancelRequestedAt": None}, 1)]
     assert api_main._update_job("job-1", status="FAILED", errorMessage="x") is True
     sql, params = fake_db.executed[0]
     assert "WHERE id = %s AND status = 'RUNNING' AND \"leaseOwner\" = %s" in sql
@@ -1540,7 +1540,7 @@ def test_aws_refusal_is_written_by_the_owner_guarded_failure(
 
     monkeypatch.setattr(aws_discovery, "AWSDiscovery", _Refused)
     monkeypatch.setattr(api_main, "EngagementStore", lambda **_k: object())
-    fake_db.script = [(None, 1)] * 20  # every progress write still owns the job
+    fake_db.script = [({"cancelRequestedAt": None}, 1)] * 20  # every progress write owns the job
     lease = job_lease.JobLease("job-a", lambda _j: job_lease.LEASE_HELD, interval=3600)
     request = api_main.DiscoveryStartRequest(
         job_id="job-a",
@@ -1766,3 +1766,50 @@ def test_an_idle_discovery_worker_keeps_no_reference_to_its_last_job(api_main):
             break
         time.sleep(0.02)
     assert ref() is None, "the idle worker still references the finished job's arguments"
+
+
+def test_a_progress_write_reads_back_a_committed_cancel(api_main, job_lease, fake_db):
+    """A cancel committed after the last heartbeat stops the worker at its next checkpoint."""
+    lease = job_lease.JobLease("job-c", lambda _j: job_lease.LEASE_HELD, interval=3600)
+    fake_db.script = [({"cancelRequestedAt": "2026-12-21T00:00:00Z"}, 1)]
+    with pytest.raises(api_main._JobInterrupted) as stopped:
+        api_main._record_progress("job-c", lease, ["Scanning account 2 of 5"])
+    assert stopped.value.reason == job_lease.CANCEL_REQUESTED
+    assert 'RETURNING "cancelRequestedAt"' in fake_db.executed[0][0]
+
+
+def test_an_abandoned_queued_job_frees_its_admission_slot(api_main, job_lease, monkeypatch):
+    monkeypatch.setattr(api_main, "DISCOVERY_MAX_WORKERS", 1)
+    noted: list[str] = []
+    monkeypatch.setattr(api_main._discovery_pool, "note_cancelled", noted.append)
+    busy = threading.Event()
+    unblock = threading.Event()
+    ran: list[str] = []
+
+    def blocking(request, _lease=None):
+        busy.set()
+        unblock.wait(10)
+
+    def queued(request, _lease=None):
+        ran.append(request.job_id)
+
+    assert api_main._discovery_pool.reserve_slot()
+    api_main._submit_worker(blocking, _request(api_main, "job-busy"), None)
+    assert busy.wait(5)
+    assert api_main._discovery_pool.reserve_slot()
+    lease = job_lease.JobLease(
+        "job-stuck", lambda _j: job_lease.LEASE_HELD, interval=0.05, worker_start_timeout=0.1
+    )
+    lease.start()
+    try:
+        api_main._submit_worker(queued, _request(api_main, "job-stuck"), lease)
+        deadline = time.monotonic() + 5
+        while api_main._discovery_pool.pending > 1 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert api_main._discovery_pool.pending == 1, "the abandoned job's slot is freed at once"
+        assert lease.reason == job_lease.LEASE_LOST
+        assert noted == [], "an abandoned job is not queued for the shutdown release"
+    finally:
+        unblock.set()
+        _drain_pool(api_main)
+    assert ran == [], "abandoned queued work never runs"

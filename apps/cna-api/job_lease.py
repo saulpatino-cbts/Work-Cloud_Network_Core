@@ -97,6 +97,9 @@ class JobLease:
         self._lock = threading.Lock()
         self._reason: str | None = None
         self._started_at = 0.0
+        # Called once if no worker attaches before the start deadline (set by the
+        # API to cancel the queued future, which frees its admission slot).
+        self.on_abandon: Callable[[], object] | None = None
         self._thread = threading.Thread(
             target=self._beat, name=f"job-heartbeat-{job_id}", daemon=True
         )
@@ -164,6 +167,17 @@ class JobLease:
                 # Nobody will call stop() for an abandoned start: unregister here
                 # so abandoned leases do not accumulate in ``_active``.
                 self.stop()
+                # Drop the still-queued work too, so its admission slot is freed
+                # now rather than when a worker finally picks it up.
+                if self.on_abandon is not None:
+                    try:
+                        self.on_abandon()
+                    except Exception:  # noqa: BLE001 — best effort; lease expiry still ends the row
+                        logger.warning(
+                            "[job:%s] dropping abandoned queued work failed",
+                            self.job_id,
+                            exc_info=True,
+                        )
                 return
             try:
                 state = self._renew(self.job_id)

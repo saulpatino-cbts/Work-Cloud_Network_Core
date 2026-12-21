@@ -16,6 +16,7 @@ leave this process and are never logged.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -197,11 +198,25 @@ def _load_ai_settings(byo_providers: tuple[str, ...] = ()) -> dict[str, str]:
         return {}
 
 
+def _byo_credential_version(settings: dict[str, str], providers: tuple[str, ...]) -> str:
+    """Fingerprint of the stored key blobs an ack covers — sha256 over
+    ``<provider>:<encrypted blob>`` lines for the sorted providers (missing key
+    = empty blob). Must match apps/cna-web/lib/ai-byo-credentials.ts
+    byoCredentialVersion(); both sides pin the same test vector."""
+    lines = [
+        f"{provider}:{(settings.get(_byo_setting_key(provider, 'apiKey')) or '').strip()}"
+        for provider in sorted(set(providers))
+    ]
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+
+
 def _byo_data_egress_acknowledged(settings: dict[str, str], providers: tuple[str, ...]) -> bool:
     """True when the ack row holds what the web tier writes: a JSON object
-    with a non-empty actorId and acknowledgedAt, and a provider list equal to
+    with a non-empty actorId and acknowledgedAt, a provider list equal to
     the configured CNA_BYO_AI_PROVIDERS (CORE #179, M-2) — an ack recorded for
-    another provider set does not cover this one. Anything else fails closed."""
+    another provider set does not cover this one — and a credentialVersion
+    equal to the key blobs read in the same query, so an ack never covers a
+    key saved after it. Anything else fails closed."""
     raw = settings.get(BYO_DATA_EGRESS_ACK_KEY)
     if not raw:
         return False
@@ -218,7 +233,9 @@ def _byo_data_egress_acknowledged(settings: dict[str, str], providers: tuple[str
     acked = ack.get("providers")
     if not isinstance(acked, list) or not all(isinstance(item, str) for item in acked):
         return False
-    return sorted(acked) == sorted(set(providers))
+    if sorted(acked) != sorted(set(providers)):
+        return False
+    return ack.get("credentialVersion") == _byo_credential_version(settings, providers)
 
 
 def _load_byo_credentials(

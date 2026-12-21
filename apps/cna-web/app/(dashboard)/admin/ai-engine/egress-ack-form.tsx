@@ -1,11 +1,13 @@
 "use client";
 
-import { useActionState } from "react";
+import { useActionState, useState } from "react";
 
 import {
   clearByoDataEgressAckAction,
   setByoDataEgressAckAction,
 } from "@/app/(dashboard)/admin/ai-engine/actions";
+import { egressAckFeedback, type EgressAckIntent } from "@/app/(dashboard)/admin/ai-engine/egress-ack-feedback";
+import type { ByoAckBinding } from "@/lib/ai-byo-credentials";
 
 const buttonClass =
   "rounded-lg px-4 py-2 text-sm font-semibold transition disabled:cursor-not-allowed disabled:bg-navy-200 disabled:text-navy-500 dark:disabled:bg-navy-700 dark:disabled:text-navy-400";
@@ -13,22 +15,32 @@ const buttonClass =
 /**
  * Record or withdraw the BYO data-egress acknowledgement (CORE #179, F-01).
  * Disabled for non-admins; the server actions re-check the role regardless.
+ * The record form submits the providers and key version this page displayed,
+ * so the server refuses if the configuration changed after the page loaded.
  */
 export function EgressAckForm({
   acknowledged,
   isAdmin,
+  binding,
 }: {
   acknowledged: boolean;
   isAdmin: boolean;
+  binding: ByoAckBinding | null;
 }) {
   const [setState, setAction, setting] = useActionState(setByoDataEgressAckAction, null);
   const [clearState, clearAction, clearing] = useActionState(clearByoDataEgressAckAction, null);
-  const state = acknowledged ? clearState : setState;
+  const [lastIntent, setLastIntent] = useState<EgressAckIntent | null>(null);
+  const state = egressAckFeedback(lastIntent, setState, clearState);
 
   return (
     <div className="mt-5 space-y-3">
       {acknowledged ? (
-        <form action={clearAction}>
+        <form
+          action={() => {
+            setLastIntent("clear");
+            clearAction();
+          }}
+        >
           <button
             type="submit"
             disabled={!isAdmin || clearing}
@@ -38,7 +50,19 @@ export function EgressAckForm({
           </button>
         </form>
       ) : (
-        <form action={setAction} className="space-y-3">
+        <form
+          action={(formData) => {
+            setLastIntent("set");
+            setAction(formData);
+          }}
+          className="space-y-3"
+        >
+          {binding && (
+            <>
+              <input type="hidden" name="providers" value={binding.providers.join(",")} />
+              <input type="hidden" name="credentialVersion" value={binding.credentialVersion} />
+            </>
+          )}
           <label className="flex items-start gap-3 text-sm text-navy-800 dark:text-navy-100">
             <input
               type="checkbox"

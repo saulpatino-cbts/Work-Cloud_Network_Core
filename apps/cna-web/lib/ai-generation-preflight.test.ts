@@ -21,6 +21,7 @@ const mocks = vi.hoisted(() => ({
   generateComprehensiveReport: vi.fn(),
   generateDeliverableContent: vi.fn(),
   uploadDeliverable: vi.fn(),
+  analyzeEngagement: vi.fn(),
 }));
 
 vi.mock("@/lib/engagement-authz", () => ({
@@ -54,8 +55,15 @@ vi.mock("@/lib/storage", () => ({
   STORAGE_UNAVAILABLE_MESSAGE: "storage unavailable",
   PORTAL_UNAVAILABLE_MESSAGE: "portal unavailable",
 }));
-vi.mock("@/lib/blob", () => ({ deleteBlob: vi.fn(), uploadDeliverable: mocks.uploadDeliverable }));
-vi.mock("@/lib/openai", () => ({ generateDeliverableContent: mocks.generateDeliverableContent }));
+vi.mock("@/lib/blob", () => ({
+  deleteBlob: vi.fn(),
+  uploadDeliverable: mocks.uploadDeliverable,
+  uploadEngagementFile: vi.fn(),
+}));
+vi.mock("@/lib/openai", () => ({
+  generateDeliverableContent: mocks.generateDeliverableContent,
+  analyzeEngagement: mocks.analyzeEngagement,
+}));
 vi.mock("@/lib/report-orchestrator", () => ({ generateComprehensiveReport: mocks.generateComprehensiveReport }));
 vi.mock("@/lib/api-client", () => ({ apiHeaders: (h: Record<string, string>) => h }));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
@@ -67,6 +75,10 @@ import {
   generateDeliverable,
 } from "../app/(dashboard)/engagements/[id]/deliverables/actions";
 import { AiEngineUnavailableError } from "@/lib/ai-engine-rules";
+import {
+  runAllComplianceChecks,
+  runComplianceCheck,
+} from "../app/(dashboard)/engagements/[id]/documents/actions";
 
 const ACK_DETAIL = "Bring-your-own AI is blocked until an admin records the data-egress acknowledgement.";
 
@@ -162,5 +174,43 @@ describe("AI generation preflight (CORE #179, R-1)", () => {
     expect(mocks.deliverableDeleteMany).toHaveBeenCalledTimes(1);
     expect(mocks.deliverableCreate).toHaveBeenCalledTimes(1);
     expect(mocks.after).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("compliance checks report the engine refusal, not a connectivity failure (CORE #179)", () => {
+  it.each([
+    ["runComplianceCheck", runComplianceCheck],
+    ["runAllComplianceChecks", runAllComplianceChecks],
+  ] as const)("%s gives non-admins the generic refusal before any AI call", async (_name, action) => {
+    const result = await action(null, form());
+
+    expect(result.error).toBe("AI generation is not available right now. Contact an administrator.");
+    expect(result.error).not.toMatch(/connectivity|reachable/);
+    expect(mocks.analyzeEngagement).not.toHaveBeenCalled();
+    expect(mocks.findingFindMany).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["runComplianceCheck", runComplianceCheck],
+    ["runAllComplianceChecks", runAllComplianceChecks],
+  ] as const)("%s gives admins the configuration detail", async (_name, action) => {
+    mocks.requireSession.mockResolvedValue({ id: "a1", email: "a1@example.test", platformRole: "ADMIN" });
+
+    const result = await action(null, form());
+
+    expect(result.error).toBe(`AI generation is unavailable: ${ACK_DETAIL}`);
+    expect(mocks.analyzeEngagement).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["runComplianceCheck", runComplianceCheck],
+    ["runAllComplianceChecks", runAllComplianceChecks],
+  ] as const)("%s checks the throttle before the engine preflight", async (_name, action) => {
+    mocks.checkRateLimit.mockResolvedValue(false);
+
+    const result = await action(null, form());
+
+    expect(result.error).toMatch(/Too many compliance checks/);
+    expect(mocks.assertAiEngineReady).not.toHaveBeenCalled();
   });
 });

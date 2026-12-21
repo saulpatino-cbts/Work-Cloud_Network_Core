@@ -7,6 +7,7 @@ import { isBlobStorageAvailable, STORAGE_UNAVAILABLE_MESSAGE } from "@/lib/stora
 import { analyzeEngagement, type AnalysisFocus } from "@/lib/openai";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { safeErrorFields } from "@/lib/safe-error-log";
+import { aiGenerationNotReadyMessage } from "@/lib/ai-engine-preflight";
 import { revalidatePath } from "next/cache";
 import type { DocumentType } from "@prisma/client";
 
@@ -52,6 +53,12 @@ export async function runComplianceCheck(
   if (!(await checkRateLimit(gate.userId, "runComplianceCheck"))) {
     return { error: COMPLIANCE_RATE_LIMITED_MESSAGE };
   }
+
+  // CORE #179: refuse before any read or provider call when the engine cannot
+  // run (e.g. BYO without its data-egress acknowledgement) — admins get the
+  // configuration detail, everyone else the generic refusal.
+  const notReady = await aiGenerationNotReadyMessage("runComplianceCheck");
+  if (notReady) return { error: notReady };
 
   const [documents, existingFindings, latestJob] = await Promise.all([
     prisma.ingestedDocument.findMany({
@@ -127,6 +134,10 @@ export async function runAllComplianceChecks(
   if (!(await checkRateLimit(gate.userId, "runAllComplianceChecks"))) {
     return { error: COMPLIANCE_RATE_LIMITED_MESSAGE };
   }
+
+  // CORE #179: same preflight as runComplianceCheck.
+  const notReady = await aiGenerationNotReadyMessage("runAllComplianceChecks");
+  if (notReady) return { error: notReady };
 
   const [documents, existingFindings, latestJob] = await Promise.all([
     prisma.ingestedDocument.findMany({

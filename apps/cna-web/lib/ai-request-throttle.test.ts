@@ -202,7 +202,33 @@ describe("runAllAnalysis changes nothing unless a focus succeeds (CORE #179, M-1
       expect.objectContaining({ where: { engagementId: "e1", aiGenerated: false } }),
     );
     expect(mocks.transaction).toHaveBeenCalledWith(["delete-op", "create-op", "update-op"]);
-    expect(mocks.findingDeleteMany).toHaveBeenCalledWith({ where: { engagementId: "e1", aiGenerated: true } });
+  });
+
+  it("a partially failed run that yields no findings keeps the existing AI findings", async () => {
+    mocks.analyzeEngagement.mockRejectedValue(new Error("boom"));
+    mocks.analyzeEngagement.mockResolvedValueOnce([]);
+
+    const result = await runAllAnalysis(null, form());
+
+    expect(result.success).toBeUndefined();
+    expect(result.error).toMatch(/existing AI findings were kept/);
+    expectNoWrites();
+  });
+
+  it("deletes only the AI findings that existed before the provider calls", async () => {
+    mocks.findingFindMany.mockImplementation(async (args: { where: { aiGenerated?: boolean } }) =>
+      args.where.aiGenerated === true ? [{ id: "old-1" }, { id: "old-2" }] : [],
+    );
+    mocks.analyzeEngagement.mockResolvedValue([
+      { title: "T1", severity: "HIGH", category: "c", description: "d", recommendation: "r" },
+    ]);
+
+    const result = await runAllAnalysis(null, form());
+
+    expect(result).toEqual({ success: true, count: 1 });
+    expect(mocks.findingDeleteMany).toHaveBeenCalledWith({
+      where: { engagementId: "e1", aiGenerated: true, id: { in: ["old-1", "old-2"] } },
+    });
   });
 });
 

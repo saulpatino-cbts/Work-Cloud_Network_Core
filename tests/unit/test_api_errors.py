@@ -171,6 +171,26 @@ def test_scrub_provider_keys_leaves_ordinary_text_alone():
     assert scrub_provider_keys(text) == text
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "disk-encryption-set-prod-01 not found",
+        "/subscriptions/x/resourceGroups/rg/providers/Microsoft.Compute/diskEncryptionSets/"
+        "disk-encryption-set-prod-01",
+        "task-ant-scheduler-component-01 failed",
+    ],
+)
+def test_scrub_provider_keys_keeps_sk_inside_resource_names(text: str):
+    assert scrub_provider_keys(text) == text
+
+
+@pytest.mark.parametrize("prefix", ["", " ", "=", ":", '"', "'", "(", "\n"])
+def test_scrub_provider_keys_masks_key_after_non_word_boundary(prefix: str):
+    out = scrub_provider_keys(f"{prefix}{_FAKE_OPENAI_KEY}")
+    assert _FAKE_OPENAI_KEY not in out
+    assert out == f"{prefix}sk-***REDACTED***"
+
+
 def test_key_in_exception_is_scrubbed_from_server_log(caplog: pytest.LogCaptureFixture):
     logger = logging.getLogger("cna-api.test.scrub")
     with caplog.at_level(logging.ERROR, logger="cna-api.test.scrub"):

@@ -1360,6 +1360,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - `sanitize_downstream_error` masks anything shaped like an Anthropic or OpenAI key in the logged traceback and context.
     - `cna-api` chat configuration refusals log only the exception class.
     - Non-admins get a generic message for an engine configuration error. Admins still see the detail.
+  - **Review follow-ups (PR #305).**
+    - The acknowledgement now also records a credential version: a SHA-256 over the sorted `provider:<encrypted key blob>` lines. Both tiers recompute it on every read and refuse a mismatch, so an acknowledgement written while a key save was in flight never validates against the new key. The web tier reads the acknowledgement and the key blob in one query and decrypts exactly that blob. Acknowledgements written before this change carry no version, so an admin must acknowledge again once after deploy.
+    - The admin form submits the provider set and credential version it displayed. The server refuses the acknowledgement, and writes no audit row, if the configuration changed after the page loaded. The form's feedback follows the button pressed last, so a failed clear is no longer hidden by an earlier successful set.
+    - `runAllAnalysis` deletes only the AI findings that existed before the provider calls, so findings written by a concurrent run survive. When some focuses fail and none return findings, the existing AI findings are kept and the analyst is told so.
+    - Both compliance-check actions run the engine readiness check, so an unacknowledged BYO engine reports the refusal rather than a provider connectivity failure.
+    - The report orchestrator fails the job when the engine refuses, rather than retrying and completing with placeholder sections.
+    - Non-admins see "Configured" for a stored BYO key rather than "Not configured".
+    - The key masking in `sanitize_downstream_error` now needs a non-word character before `sk-`, so identifiers such as `disk-…` or `task-…` are no longer masked.
 
   **Owner and appliance work that remains:**
   - the F-01 customer data-handling sign-off;

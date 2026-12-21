@@ -93,10 +93,12 @@ _MODULE_PREFIXES: tuple[tuple[str, DownstreamCategory], ...] = (
 # message; the raw traceback is logged server-side, so it must not carry a key.
 # Anthropic keys start ``sk-ant-``; OpenAI keys start ``sk-`` (including
 # ``sk-proj-``). The minimum lengths keep ordinary words such as "sk-test" or
-# hyphenated identifiers from being masked.
+# hyphenated identifiers from being masked, and the left boundary keeps an
+# ``sk-`` inside a resource name (``disk-encryption-set-prod-01``) intact.
+_KEY_LEFT_BOUNDARY = r"(?<![A-Za-z0-9_\-])"
 _PROVIDER_KEY_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"sk-ant-[A-Za-z0-9_\-]{8,}"),
-    re.compile(r"sk-[A-Za-z0-9_\-]{16,}"),
+    re.compile(_KEY_LEFT_BOUNDARY + r"sk-ant-[A-Za-z0-9_\-]{8,}"),
+    re.compile(_KEY_LEFT_BOUNDARY + r"sk-[A-Za-z0-9_\-]{16,}"),
 )
 _PROVIDER_KEY_MASK = "sk-***REDACTED***"
 

@@ -170,7 +170,7 @@ export default async function AiEnginePage() {
                 acknowledgement.
               </p>
             )}
-            <EgressAckForm acknowledged={Boolean(ack)} isAdmin={isAdmin} />
+            <EgressAckForm acknowledged={Boolean(ack)} isAdmin={isAdmin} binding={state.byoAckBinding} />
           </section>
 
           <section className="rounded-2xl border border-white/70 bg-white p-6 shadow-sm dark:border-navy-700 dark:bg-navy-900">

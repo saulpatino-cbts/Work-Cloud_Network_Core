@@ -4,6 +4,8 @@ import { revalidatePath } from "next/cache";
 
 import { type AuditAction, recordAuditEvent, recordRefusedAttempt } from "@/lib/audit";
 import {
+  BYO_ACK_STALE_MESSAGE,
+  ByoAckStaleError,
   ByoKeyRejectedError,
   clearByoApiKey,
   clearByoDataEgressAck,
@@ -224,7 +226,27 @@ export async function setByoDataEgressAckAction(
     return { error: "Tick the confirmation box first." };
   }
 
-  const ack = await setByoDataEgressAck(session.user.id, session.user.email ?? null);
+  // Bind the ack to the providers and key version the page displayed
+  // (CORE #179): a configuration that changed after load is not approved.
+  const providers = (formData.get("providers")?.toString() ?? "")
+    .split(",")
+    .map((value) => value.trim())
+    .filter(Boolean);
+  const credentialVersion = formData.get("credentialVersion")?.toString() ?? "";
+  if (!credentialVersion || !providers.every(isByoProvider)) {
+    return { error: BYO_ACK_STALE_MESSAGE };
+  }
+
+  let ack;
+  try {
+    ack = await setByoDataEgressAck(session.user.id, session.user.email ?? null, {
+      providers: providers.filter(isByoProvider),
+      credentialVersion,
+    });
+  } catch (error) {
+    if (error instanceof ByoAckStaleError) return { error: error.message };
+    throw error;
+  }
   await recordAuditEvent({
     action: "ai.byo-egress-ack.set",
     actorId: session.user.id,

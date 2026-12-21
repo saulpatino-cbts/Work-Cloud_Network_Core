@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("./crypto", () => ({
@@ -36,9 +38,14 @@ import { prisma } from "./prisma";
 import { BYO_PROBE_BUDGET } from "./ai-provider-clients";
 
 import {
+  BYO_ACK_STALE_MESSAGE,
   BYO_DATA_EGRESS_ACK_KEY,
+  ByoAckStaleError,
+  byoCredentialVersion,
   clearByoApiKey,
   clearByoDataEgressAck,
+  getAcknowledgedByoKeyBlob,
+  getByoAckBinding,
   getByoCredentialPresence,
   getByoDataEgressAck,
   getDecryptedByoApiKey,
@@ -173,21 +180,72 @@ describe("BYO key probe uses the pinned, time-bounded client (CORE #179, F-07/F-
 });
 
 describe("BYO data-egress acknowledgement store (CORE #179, F-01)", () => {
+  // Shared credential-version vector: tests/unit/test_chat_byo_credentials.py
+  // pins the same canonical input for the cna-api side.
+  const VERSION_INPUT_ANTHROPIC = "anthropic:anthropic-ciphertext";
+  const ANTHROPIC_BLOB = "anthropic-ciphertext";
+  const sha256 = (value: string) => createHash("sha256").update(value, "utf8").digest("hex");
+  const ANTHROPIC_VERSION = sha256(VERSION_INPUT_ANTHROPIC);
+
+  function ackJson(providers: unknown, credentialVersion?: string, extra: Record<string, unknown> = {}) {
+    return JSON.stringify({
+      actorId: "admin-1",
+      actorEmail: null,
+      acknowledgedAt: "2026-01-02T03:04:05.000Z",
+      providers,
+      ...(credentialVersion === undefined ? {} : { credentialVersion }),
+      ...extra,
+    });
+  }
+
+  /** Rows returned by the single snapshot query. */
+  function stored(ack: string | null, blobs: Record<string, string> = { anthropic: ANTHROPIC_BLOB }) {
+    const rows = Object.entries(blobs).map(([provider, value]) => ({ key: `ai.byo.${provider}.apiKey`, value }));
+    if (ack !== null) rows.push({ key: "ai.byo.dataEgressAck", value: ack });
+    appSetting.findMany.mockResolvedValue(rows as never);
+  }
+
   beforeEach(() => {
     vi.clearAllMocks();
     process.env.CNA_AI_MODE = "byo-api";
     process.env.CNA_BYO_AI_PROVIDERS = '["anthropic"]';
   });
 
-  it("records the acting admin and timestamp under the shared key", async () => {
+  it("matches the shared credential-version vector", () => {
+    expect(byoCredentialVersion(["anthropic"], new Map([["ai.byo.anthropic.apiKey", ANTHROPIC_BLOB]]))).toBe(
+      ANTHROPIC_VERSION,
+    );
+    expect(byoCredentialVersion(["openai", "anthropic"], new Map())).toBe(sha256("anthropic:\nopenai:"));
+  });
+
+  it("reads the ack and every allowed key blob in one query", async () => {
+    stored(null);
+    await getByoDataEgressAck();
+    expect(appSetting.findMany).toHaveBeenCalledTimes(1);
+    expect(appSetting.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { key: { in: ["ai.byo.dataEgressAck", "ai.byo.anthropic.apiKey"] } },
+      }),
+    );
+    expect(appSetting.findUnique).not.toHaveBeenCalled();
+  });
+
+  it("records the acting admin, timestamp and credential version under the shared key", async () => {
+    stored(null);
     const now = new Date("2026-01-02T03:04:05.000Z");
-    const ack = await setByoDataEgressAck("admin-1", "admin@example.test", now);
+    const ack = await setByoDataEgressAck(
+      "admin-1",
+      "admin@example.test",
+      { providers: ["anthropic"], credentialVersion: ANTHROPIC_VERSION },
+      now,
+    );
 
     expect(ack).toEqual({
       actorId: "admin-1",
       actorEmail: "admin@example.test",
       acknowledgedAt: "2026-01-02T03:04:05.000Z",
       providers: ["anthropic"],
+      credentialVersion: ANTHROPIC_VERSION,
     });
     const value = JSON.stringify(ack);
     expect(appSetting.upsert).toHaveBeenCalledWith({
@@ -199,46 +257,69 @@ describe("BYO data-egress acknowledgement store (CORE #179, F-01)", () => {
   });
 
   it("requires an actor", async () => {
-    await expect(setByoDataEgressAck(" ", null)).rejects.toThrow("acknowledging admin");
+    stored(null);
+    await expect(
+      setByoDataEgressAck(" ", null, { providers: ["anthropic"], credentialVersion: ANTHROPIC_VERSION }),
+    ).rejects.toThrow("acknowledging admin");
     expect(appSetting.upsert).not.toHaveBeenCalled();
   });
 
+  it("refuses an ack for a key that changed after the page loaded", async () => {
+    stored(null, { anthropic: "replacement-ciphertext" });
+    await expect(
+      setByoDataEgressAck("admin-1", null, { providers: ["anthropic"], credentialVersion: ANTHROPIC_VERSION }),
+    ).rejects.toBeInstanceOf(ByoAckStaleError);
+    expect(appSetting.upsert).not.toHaveBeenCalled();
+  });
+
+  it("refuses an ack for a provider set other than the one displayed", async () => {
+    process.env.CNA_BYO_AI_PROVIDERS = '["anthropic","openai"]';
+    stored(null);
+    const current = await getByoAckBinding();
+    await expect(
+      setByoDataEgressAck("admin-1", null, { providers: ["anthropic"], credentialVersion: current.credentialVersion }),
+    ).rejects.toThrow(BYO_ACK_STALE_MESSAGE);
+    expect(appSetting.upsert).not.toHaveBeenCalled();
+  });
+
+  it("returns the binding the admin page displays", async () => {
+    process.env.CNA_BYO_AI_PROVIDERS = '["openai","anthropic"]';
+    stored(null, {});
+    await expect(getByoAckBinding()).resolves.toEqual({
+      providers: ["anthropic", "openai"],
+      credentialVersion: sha256("anthropic:\nopenai:"),
+    });
+  });
+
   it("reads a valid acknowledgement", async () => {
-    appSetting.findUnique.mockResolvedValue({
-      value: '{"actorId":"admin-1","actorEmail":null,"acknowledgedAt":"2026-01-02T03:04:05.000Z","providers":["anthropic"]}',
-    } as never);
+    stored(ackJson(["anthropic"], ANTHROPIC_VERSION));
     await expect(getByoDataEgressAck()).resolves.toEqual({
       actorId: "admin-1",
       actorEmail: null,
       acknowledgedAt: "2026-01-02T03:04:05.000Z",
       providers: ["anthropic"],
+      credentialVersion: ANTHROPIC_VERSION,
     });
   });
 
-  it("stores the sorted provider set it covers", async () => {
-    process.env.CNA_BYO_AI_PROVIDERS = '["openai","anthropic"]';
-    const ack = await setByoDataEgressAck("admin-1", null, new Date("2026-01-02T03:04:05.000Z"));
-    expect(ack.providers).toEqual(["anthropic", "openai"]);
+  it("voids an acknowledgement once the stored key blob changes", async () => {
+    stored(ackJson(["anthropic"], ANTHROPIC_VERSION), { anthropic: "replacement-ciphertext" });
+    await expect(getByoDataEgressAck()).resolves.toBeNull();
   });
 
   it("voids an acknowledgement recorded for a different provider set (CORE #179, M-2)", async () => {
     process.env.CNA_BYO_AI_PROVIDERS = '["anthropic","openai"]';
-    appSetting.findUnique.mockResolvedValue({
-      value: '{"actorId":"admin-1","actorEmail":null,"acknowledgedAt":"2026-01-02T03:04:05.000Z","providers":["anthropic"]}',
-    } as never);
+    stored(ackJson(["anthropic"], ANTHROPIC_VERSION));
     await expect(getByoDataEgressAck()).resolves.toBeNull();
   });
 
   it("accepts the same provider set in any stored order", async () => {
     process.env.CNA_BYO_AI_PROVIDERS = '["openai","anthropic"]';
-    appSetting.findUnique.mockResolvedValue({
-      value: '{"actorId":"admin-1","acknowledgedAt":"2026-01-02T03:04:05.000Z","providers":["openai","anthropic"]}',
-    } as never);
+    stored(ackJson(["openai", "anthropic"], sha256("anthropic:\nopenai:")), {});
     await expect(getByoDataEgressAck()).resolves.toMatchObject({ providers: ["anthropic", "openai"] });
   });
 
   it.each([
-    null,
     "",
     "yes",
     "[]",
@@ -248,13 +329,28 @@ describe("BYO data-egress acknowledgement store (CORE #179, F-01)", () => {
     '{"actorId":"a","acknowledgedAt":"2026-01-02T03:04:05.000Z"}',
     '{"actorId":"a","acknowledgedAt":"2026-01-02T03:04:05.000Z","providers":"anthropic"}',
     '{"actorId":"a","acknowledgedAt":"2026-01-02T03:04:05.000Z","providers":[1]}',
-  ])(
-    "treats a missing or malformed row as not acknowledged: %s",
-    async (value) => {
-      appSetting.findUnique.mockResolvedValue(value === null ? null : ({ value } as never));
-      await expect(getByoDataEgressAck()).resolves.toBeNull();
-    },
-  );
+    // Ack rows without a credential version (pre-binding) no longer count.
+    '{"actorId":"a","acknowledgedAt":"2026-01-02T03:04:05.000Z","providers":["anthropic"]}',
+  ])("treats a missing or malformed row as not acknowledged: %s", async (value) => {
+    stored(value);
+    await expect(getByoDataEgressAck()).resolves.toBeNull();
+  });
+
+  it("treats a missing row as not acknowledged", async () => {
+    stored(null);
+    await expect(getByoDataEgressAck()).resolves.toBeNull();
+  });
+
+  it("returns the key blob only from the snapshot whose ack covers it", async () => {
+    stored(ackJson(["anthropic"], ANTHROPIC_VERSION));
+    await expect(getAcknowledgedByoKeyBlob("anthropic")).resolves.toMatchObject({
+      encryptedKey: ANTHROPIC_BLOB,
+    });
+
+    stored(ackJson(["anthropic"], ANTHROPIC_VERSION), { anthropic: "replacement-ciphertext" });
+    await expect(getAcknowledgedByoKeyBlob("anthropic")).resolves.toEqual({ ack: null, encryptedKey: null });
+    expect(appSetting.findUnique).not.toHaveBeenCalled();
+  });
 
   it("clears the acknowledgement", async () => {
     appSetting.deleteMany.mockResolvedValue({ count: 1 });
@@ -264,10 +360,11 @@ describe("BYO data-egress acknowledgement store (CORE #179, F-01)", () => {
 
   it("is unavailable in saas mode", async () => {
     process.env.CNA_AI_MODE = "saas";
+    const binding = { providers: ["anthropic" as const], credentialVersion: ANTHROPIC_VERSION };
     await expect(getByoDataEgressAck()).rejects.toThrow("unavailable in saas mode");
-    await expect(setByoDataEgressAck("admin-1", null)).rejects.toThrow("unavailable in saas mode");
+    await expect(setByoDataEgressAck("admin-1", null, binding)).rejects.toThrow("unavailable in saas mode");
     await expect(clearByoDataEgressAck()).rejects.toThrow("unavailable in saas mode");
-    expect(appSetting.findUnique).not.toHaveBeenCalled();
+    expect(appSetting.findMany).not.toHaveBeenCalled();
     expect(appSetting.upsert).not.toHaveBeenCalled();
     expect(appSetting.deleteMany).not.toHaveBeenCalled();
   });

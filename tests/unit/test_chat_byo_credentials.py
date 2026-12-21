@@ -1,5 +1,7 @@
 """BYO chat settings are fetched and decrypted only for explicitly allowed providers."""
 
+import hashlib
+import json
 import sys
 from pathlib import Path
 
@@ -12,10 +14,26 @@ sys.path.insert(0, str(API_ROOT))
 
 from routers import chat as chat_router  # noqa: E402
 
-ACK_VALUE = (
-    '{"actorId":"admin-1","actorEmail":null,'
-    '"acknowledgedAt":"2026-01-02T03:04:05.000Z","providers":["anthropic"]}'
-)
+# Shared credential-version vector (CORE #179): the web tier's
+# lib/ai-byo-credentials.test.ts pins the same canonical input.
+STORED_CIPHERTEXT = "anthropic-ciphertext"
+REPLACEMENT_CIPHERTEXT = "replacement-ciphertext"
+VERSION_INPUT_ANTHROPIC = f"anthropic:{STORED_CIPHERTEXT}".encode()
+
+
+def _ack(providers: list[str], credential_version: str | None) -> str:
+    ack: dict = {
+        "actorId": "admin-1",
+        "actorEmail": None,
+        "acknowledgedAt": "2026-01-02T03:04:05.000Z",
+        "providers": providers,
+    }
+    if credential_version is not None:
+        ack["credentialVersion"] = credential_version
+    return json.dumps(ack)
+
+
+ACK_VALUE = _ack(["anthropic"], hashlib.sha256(VERSION_INPUT_ANTHROPIC).hexdigest())
 
 
 def test_chat_settings_fetch_only_allowlisted_provider_keys(monkeypatch):
@@ -209,16 +227,53 @@ def test_ack_for_the_same_provider_set_in_any_order_is_accepted(monkeypatch):
     monkeypatch.setenv("CNA_AI_MODE", "byo-api")
     monkeypatch.setenv("CNA_BYO_AI_PROVIDERS", '["openai","anthropic"]')
     monkeypatch.setattr(chat_router, "decrypt", lambda _blob: "plain")
-    settings = {
-        chat_router.BYO_DATA_EGRESS_ACK_KEY: (
-            '{"actorId":"admin-1","acknowledgedAt":"2026-01-02T03:04:05.000Z",'
-            '"providers":["openai","anthropic"]}'
-        ),
-    }
+    version = hashlib.sha256(b"anthropic:\nopenai:").hexdigest()
+    settings = {chat_router.BYO_DATA_EGRESS_ACK_KEY: _ack(["openai", "anthropic"], version)}
 
     keys, _models = chat_router._load_byo_credentials(settings, ("openai", "anthropic"))
 
     assert keys == {"openai": None, "anthropic": None}
+
+
+def test_credential_version_matches_the_shared_vector():
+    settings = {"ai.byo.anthropic.apiKey": STORED_CIPHERTEXT}
+    assert (
+        chat_router._byo_credential_version(settings, ("anthropic",))
+        == hashlib.sha256(VERSION_INPUT_ANTHROPIC).hexdigest()
+    )
+
+
+@pytest.mark.parametrize("credential_version", [None, "", "stale-version"])
+def test_ack_not_bound_to_the_stored_key_is_refused(monkeypatch, credential_version):
+    """CORE #179: an ack recorded before a key was saved (or without a
+    credentialVersion) must not authorise sending data with the new key."""
+    monkeypatch.setenv("CNA_AI_MODE", "byo-api")
+    monkeypatch.setenv("CNA_BYO_AI_PROVIDERS", '["anthropic"]')
+    monkeypatch.setattr(
+        chat_router, "decrypt", lambda _blob: pytest.fail("decrypt must not run for a stale ack")
+    )
+    settings = {
+        "ai.byo.anthropic.apiKey": STORED_CIPHERTEXT,
+        chat_router.BYO_DATA_EGRESS_ACK_KEY: _ack(["anthropic"], credential_version),
+    }
+
+    with pytest.raises(chat_router.ChatConfigError, match="admin acknowledges"):
+        chat_router._load_byo_credentials(settings, ("anthropic",))
+
+
+def test_ack_is_void_once_the_key_blob_changes(monkeypatch):
+    monkeypatch.setenv("CNA_AI_MODE", "byo-api")
+    monkeypatch.setenv("CNA_BYO_AI_PROVIDERS", '["anthropic"]')
+    monkeypatch.setattr(
+        chat_router, "decrypt", lambda _blob: pytest.fail("decrypt must not run for a stale ack")
+    )
+    settings = {
+        "ai.byo.anthropic.apiKey": REPLACEMENT_CIPHERTEXT,
+        chat_router.BYO_DATA_EGRESS_ACK_KEY: ACK_VALUE,
+    }
+
+    with pytest.raises(chat_router.ChatConfigError, match="admin acknowledges"):
+        chat_router._load_byo_credentials(settings, ("anthropic",))
 
 
 def test_ack_recorded_for_fewer_providers_is_refused(monkeypatch):

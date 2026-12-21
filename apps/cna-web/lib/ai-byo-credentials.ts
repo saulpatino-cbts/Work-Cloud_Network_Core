@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { decrypt, encrypt } from "./crypto";
 import { prisma } from "./prisma";
 import { BYO_PROBE_BUDGET, createAnthropicClient, createOpenAiClient } from "./ai-provider-clients";
@@ -178,35 +180,89 @@ export async function clearByoApiKey(provider: ByoProvider): Promise<ByoKeyChang
  * assessment context leaves the appliance for a third-party provider, so no
  * BYO completion runs until an admin has recorded that the customer accepts
  * it. Stored as one AppSetting row (JSON: actor id, actor email, timestamp,
- * and the sorted provider list it covers); cna-api reads the same key — keep
- * it in sync with apps/cna-api/routers/chat.py BYO_DATA_EGRESS_ACK_KEY.
+ * the sorted provider list it covers, and the credential version it saw);
+ * cna-api reads the same key — keep it in sync with
+ * apps/cna-api/routers/chat.py BYO_DATA_EGRESS_ACK_KEY.
  *
  * The ack is bound to what it approved: it is void when CNA_BYO_AI_PROVIDERS
- * no longer matches its provider list, and it is deleted whenever a BYO key is
- * saved or cleared, so a new provider or a new key needs a fresh decision.
+ * no longer matches its provider list or when any stored key blob no longer
+ * matches its credentialVersion, and it is deleted whenever a BYO key is saved
+ * or cleared, so a new provider or a new key needs a fresh decision. The
+ * version check makes the binding hold even when a key change races the ack
+ * write: an ack written against the old blobs never validates against the new.
  */
 export const BYO_DATA_EGRESS_ACK_KEY = "ai.byo.dataEgressAck";
+
+export const BYO_ACK_STALE_MESSAGE =
+  "The bring-your-own AI providers or keys changed since this page loaded. Reload the page, review the current configuration, and acknowledge again.";
+
+/** The configuration an admin saw when acknowledging; rejected if it moved. */
+export class ByoAckStaleError extends Error {
+  constructor() {
+    super(BYO_ACK_STALE_MESSAGE);
+  }
+}
 
 export type ByoDataEgressAck = {
   actorId: string;
   actorEmail: string | null;
   acknowledgedAt: string;
   providers: ByoProvider[];
+  credentialVersion: string;
 };
 
+/** What the admin page displays and the ack form submits back. */
+export type ByoAckBinding = { providers: ByoProvider[]; credentialVersion: string };
+
 /** Canonical provider list for the ack: unique and sorted. */
-function ackProviders(providers: readonly ByoProvider[]): ByoProvider[] {
-  return [...new Set(providers)].sort();
+function ackProviders(providers: readonly string[]): ByoProvider[] {
+  return [...new Set(providers)].sort() as ByoProvider[];
 }
 
 function sameProviders(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((value, index) => value === b[index]);
 }
 
-function parseByoDataEgressAck(
-  value: string | null | undefined,
-  configured: readonly ByoProvider[],
-): ByoDataEgressAck | null {
+/**
+ * Fingerprint of the stored key blobs the ack covers: sha256 over
+ * `<provider>:<encrypted blob>` lines for the sorted providers (missing key =
+ * empty blob). Encryption uses a random IV, so every save changes it. Must
+ * match apps/cna-api/routers/chat.py _byo_credential_version().
+ */
+export function byoCredentialVersion(
+  providers: readonly ByoProvider[],
+  blobs: ReadonlyMap<string, string | null | undefined>,
+): string {
+  const lines = ackProviders(providers).map(
+    (provider) => `${provider}:${(blobs.get(byoSettingKey(provider, "apiKey")) ?? "").trim()}`,
+  );
+  return createHash("sha256").update(lines.join("\n"), "utf8").digest("hex");
+}
+
+type ByoEgressSnapshot = ByoAckBinding & {
+  ackValue: string | null;
+  blobs: ReadonlyMap<string, string>;
+};
+
+/** Ack row and every allowed key blob in one query, so they agree. */
+async function readByoEgressSnapshot(): Promise<ByoEgressSnapshot> {
+  const providers = ackProviders(allowedProviders());
+  const rows = await prisma.appSetting.findMany({
+    where: {
+      key: { in: [BYO_DATA_EGRESS_ACK_KEY, ...providers.map((provider) => byoSettingKey(provider, "apiKey"))] },
+    },
+    select: { key: true, value: true },
+  });
+  const blobs = new Map(rows.map((row) => [row.key, row.value]));
+  return {
+    providers,
+    credentialVersion: byoCredentialVersion(providers, blobs),
+    ackValue: blobs.get(BYO_DATA_EGRESS_ACK_KEY) ?? null,
+    blobs,
+  };
+}
+
+function parseByoDataEgressAck(value: string | null | undefined, binding: ByoAckBinding): ByoDataEgressAck | null {
   const raw = clean(value);
   if (!raw) return null;
   try {
@@ -216,13 +272,14 @@ function parseByoDataEgressAck(
     if (!Array.isArray(parsed.providers) || !parsed.providers.every((p) => typeof p === "string")) {
       return null;
     }
-    const expected = ackProviders(configured);
-    if (!sameProviders([...(parsed.providers as string[])].sort(), expected)) return null;
+    if (!sameProviders([...(parsed.providers as string[])].sort(), binding.providers)) return null;
+    if (parsed.credentialVersion !== binding.credentialVersion) return null;
     return {
       actorId: parsed.actorId,
       actorEmail: typeof parsed.actorEmail === "string" ? parsed.actorEmail : null,
       acknowledgedAt: parsed.acknowledgedAt,
-      providers: expected,
+      providers: binding.providers,
+      credentialVersion: binding.credentialVersion,
     };
   } catch {
     return null;
@@ -231,28 +288,68 @@ function parseByoDataEgressAck(
 
 /**
  * The recorded acknowledgement, or null when none exists or it no longer
- * covers the configured providers. Refuses in saas mode.
+ * covers the configured providers and stored keys. Refuses in saas mode.
  */
 export async function getByoDataEgressAck(): Promise<ByoDataEgressAck | null> {
-  const providers = allowedProviders();
-  const row = await prisma.appSetting.findUnique({
-    where: { key: BYO_DATA_EGRESS_ACK_KEY },
-    select: { value: true },
-  });
-  return parseByoDataEgressAck(row?.value, providers);
+  const snapshot = await readByoEgressSnapshot();
+  return parseByoDataEgressAck(snapshot.ackValue, snapshot);
 }
 
+/** The providers and credential version the admin page displays. */
+export async function getByoAckBinding(): Promise<ByoAckBinding> {
+  const { providers, credentialVersion } = await readByoEgressSnapshot();
+  return { providers, credentialVersion };
+}
+
+/**
+ * Ack and encrypted key for one provider from the same read (CORE #179): the
+ * key is only returned when the ack covers exactly that blob. Decrypt with
+ * decryptByoApiKey() at the transport call.
+ */
+export async function getAcknowledgedByoKeyBlob(
+  provider: ByoProvider,
+): Promise<{ ack: ByoDataEgressAck | null; encryptedKey: string | null }> {
+  assertProviderAllowed(provider);
+  const snapshot = await readByoEgressSnapshot();
+  const ack = parseByoDataEgressAck(snapshot.ackValue, snapshot);
+  if (!ack) return { ack: null, encryptedKey: null };
+  return { ack, encryptedKey: clean(snapshot.blobs.get(byoSettingKey(provider, "apiKey"))) || null };
+}
+
+/** Server-only: plaintext of a blob read by getAcknowledgedByoKeyBlob(). */
+export function decryptByoApiKey(encryptedKey: string): string {
+  return decrypt(encryptedKey);
+}
+
+/**
+ * Records the ack for the configuration the admin reviewed. `expected` is what
+ * the page displayed; if the providers or keys changed since, this throws
+ * ByoAckStaleError instead of approving a configuration nobody saw.
+ */
 export async function setByoDataEgressAck(
   actorId: string,
   actorEmail: string | null,
+  expected: ByoAckBinding,
   now: Date = new Date(),
 ): Promise<ByoDataEgressAck> {
-  const providers = ackProviders(allowedProviders());
-  if (providers.length === 0) {
+  const snapshot = await readByoEgressSnapshot();
+  if (snapshot.providers.length === 0) {
     throw new AiEngineConfigurationError("No BYO AI providers are configured to acknowledge.");
   }
   if (!clean(actorId)) throw new Error("An acknowledging admin is required.");
-  const ack: ByoDataEgressAck = { actorId, actorEmail, acknowledgedAt: now.toISOString(), providers };
+  if (
+    !sameProviders(ackProviders(expected.providers), snapshot.providers) ||
+    expected.credentialVersion !== snapshot.credentialVersion
+  ) {
+    throw new ByoAckStaleError();
+  }
+  const ack: ByoDataEgressAck = {
+    actorId,
+    actorEmail,
+    acknowledgedAt: now.toISOString(),
+    providers: snapshot.providers,
+    credentialVersion: snapshot.credentialVersion,
+  };
   const value = JSON.stringify(ack);
   await prisma.appSetting.upsert({
     where: { key: BYO_DATA_EGRESS_ACK_KEY },

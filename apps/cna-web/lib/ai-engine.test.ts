@@ -7,8 +7,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   findUnique: vi.fn(),
   getByoCredentialPresence: vi.fn(),
-  getDecryptedByoApiKey: vi.fn(),
+  decryptByoApiKey: vi.fn(),
+  getAcknowledgedByoKeyBlob: vi.fn(),
   getByoDataEgressAck: vi.fn(),
+  getByoAckBinding: vi.fn(),
   anthropicCreate: vi.fn(),
   createAnthropicClient: vi.fn(),
   bedrockSend: vi.fn(),
@@ -21,8 +23,10 @@ vi.mock("@/lib/prisma", () => ({
 vi.mock("./ai-byo-credentials", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./ai-byo-credentials")>()),
   getByoCredentialPresence: mocks.getByoCredentialPresence,
-  getDecryptedByoApiKey: mocks.getDecryptedByoApiKey,
+  decryptByoApiKey: mocks.decryptByoApiKey,
+  getAcknowledgedByoKeyBlob: mocks.getAcknowledgedByoKeyBlob,
   getByoDataEgressAck: mocks.getByoDataEgressAck,
+  getByoAckBinding: mocks.getByoAckBinding,
 }));
 
 vi.mock("./ai-provider-clients", async (importOriginal) => ({
@@ -55,7 +59,10 @@ const ACK = {
   actorEmail: null,
   acknowledgedAt: "2026-01-02T03:04:05.000Z",
   providers: ["anthropic"],
+  credentialVersion: "version-1",
 };
+const BINDING = { providers: ["anthropic"], credentialVersion: "version-1" };
+const KEY_BLOB = "sealed-key-blob";
 
 function presence(hint: string | null = "…abcd") {
   return {
@@ -75,7 +82,9 @@ beforeEach(() => {
   }
   mocks.findUnique.mockResolvedValue(null);
   mocks.getByoCredentialPresence.mockResolvedValue(presence());
-  mocks.getDecryptedByoApiKey.mockResolvedValue("not-a-real-key");
+  mocks.decryptByoApiKey.mockReturnValue("not-a-real-key");
+  mocks.getAcknowledgedByoKeyBlob.mockResolvedValue({ ack: null, encryptedKey: null });
+  mocks.getByoAckBinding.mockResolvedValue(BINDING);
   mocks.anthropicCreate.mockResolvedValue({
     stop_reason: "end_turn",
     content: [{ type: "text", text: "ok" }],
@@ -91,20 +100,32 @@ describe("BYO data-egress acknowledgement gate", () => {
   });
 
   it("refuses a BYO completion before decrypting the key when no ack exists", async () => {
-    mocks.getByoDataEgressAck.mockResolvedValue(null);
+    mocks.getAcknowledgedByoKeyBlob.mockResolvedValue({ ack: null, encryptedKey: null });
 
     const result = generateAiCompletion(OPTIONS);
     await expect(result).rejects.toBeInstanceOf(AiEngineUnavailableError);
     await expect(result).rejects.toThrow(BYO_DATA_EGRESS_ACK_REQUIRED_MESSAGE);
-    expect(mocks.getDecryptedByoApiKey).not.toHaveBeenCalled();
+    expect(mocks.decryptByoApiKey).not.toHaveBeenCalled();
     expect(mocks.createAnthropicClient).not.toHaveBeenCalled();
   });
 
   it("runs the BYO completion on the pinned client once acknowledged", async () => {
-    mocks.getByoDataEgressAck.mockResolvedValue(ACK);
+    mocks.getAcknowledgedByoKeyBlob.mockResolvedValue({ ack: ACK, encryptedKey: KEY_BLOB });
 
     await expect(generateAiCompletion(OPTIONS)).resolves.toBe("ok");
     expect(mocks.createAnthropicClient).toHaveBeenCalledWith("not-a-real-key", BYO_COMPLETION_BUDGET);
+  });
+
+  it("decrypts exactly the key read with the ack, with no second key read (CORE #179)", async () => {
+    mocks.getAcknowledgedByoKeyBlob.mockResolvedValue({ ack: ACK, encryptedKey: KEY_BLOB });
+
+    await generateAiCompletion(OPTIONS);
+
+    expect(mocks.getAcknowledgedByoKeyBlob).toHaveBeenCalledTimes(1);
+    expect(mocks.getAcknowledgedByoKeyBlob).toHaveBeenCalledWith("anthropic");
+    expect(mocks.decryptByoApiKey).toHaveBeenCalledTimes(1);
+    expect(mocks.decryptByoApiKey).toHaveBeenCalledWith(KEY_BLOB);
+    expect(mocks.getByoDataEgressAck).not.toHaveBeenCalled();
   });
 
   it("names the data and the action in the refusal message", () => {
@@ -121,25 +142,25 @@ describe("assertAiEngineReady preflight (CORE #179, M-1)", () => {
   });
 
   it("refuses without an acknowledgement and never decrypts the key", async () => {
-    mocks.getByoDataEgressAck.mockResolvedValue(null);
+    mocks.getAcknowledgedByoKeyBlob.mockResolvedValue({ ack: null, encryptedKey: null });
     await expect(assertAiEngineReady()).rejects.toThrow(BYO_DATA_EGRESS_ACK_REQUIRED_MESSAGE);
-    expect(mocks.getDecryptedByoApiKey).not.toHaveBeenCalled();
+    expect(mocks.decryptByoApiKey).not.toHaveBeenCalled();
   });
 
   it("refuses when the acknowledged provider has no stored key", async () => {
-    mocks.getByoDataEgressAck.mockResolvedValue(ACK);
+    mocks.getAcknowledgedByoKeyBlob.mockResolvedValue({ ack: ACK, encryptedKey: KEY_BLOB });
     mocks.getByoCredentialPresence.mockResolvedValue({
       anthropic: { configured: false, hint: null, model: null },
       openai: { configured: false, hint: null, model: null },
     });
     await expect(assertAiEngineReady()).rejects.toBeInstanceOf(AiEngineUnavailableError);
-    expect(mocks.getDecryptedByoApiKey).not.toHaveBeenCalled();
+    expect(mocks.decryptByoApiKey).not.toHaveBeenCalled();
   });
 
   it("resolves the engine when acknowledged and keyed, without decrypting", async () => {
-    mocks.getByoDataEgressAck.mockResolvedValue(ACK);
+    mocks.getAcknowledgedByoKeyBlob.mockResolvedValue({ ack: ACK, encryptedKey: KEY_BLOB });
     await expect(assertAiEngineReady()).resolves.toBe("anthropic");
-    expect(mocks.getDecryptedByoApiKey).not.toHaveBeenCalled();
+    expect(mocks.decryptByoApiKey).not.toHaveBeenCalled();
   });
 
   it("does not read the ack in saas mode", async () => {
@@ -147,7 +168,7 @@ describe("assertAiEngineReady preflight (CORE #179, M-1)", () => {
     process.env.CNA_APPLIANCE_CLOUD = "aws";
     process.env.CNA_BEDROCK_MODEL_ID = "bedrock-test-model";
     await expect(assertAiEngineReady()).resolves.toBe("bedrock");
-    expect(mocks.getByoDataEgressAck).not.toHaveBeenCalled();
+    expect(mocks.getAcknowledgedByoKeyBlob).not.toHaveBeenCalled();
   });
 });
 
@@ -208,5 +229,32 @@ describe("key hints are admin-only (F-09)", () => {
   it("dashboard returns hints for admins", async () => {
     const state = await getAiEngineDashboardState({ includeKeyHints: true });
     expect(state.byo.anthropic.hint).toBe("…abcd");
+    expect(state.byoAckBinding).toEqual(BINDING);
+  });
+
+  it("dashboard withholds the ack binding from non-admins", async () => {
+    const state = await getAiEngineDashboardState();
+    expect(state.byoAckBinding).toBeNull();
+    expect(mocks.getByoAckBinding).not.toHaveBeenCalled();
+  });
+
+  function apiKeyDetail(state: Awaited<ReturnType<typeof getAiEngineDashboardState>>, id: string) {
+    return state.engines.find((engine) => engine.id === id)?.details.find((d) => d.label === "API key")?.value;
+  }
+
+  it("non-admins see a configured key as Configured, not Not configured", async () => {
+    const state = await getAiEngineDashboardState();
+    expect(apiKeyDetail(state, "anthropic")).toBe("Configured");
+  });
+
+  it("admins see the masked hint and a missing key reads Not configured", async () => {
+    const state = await getAiEngineDashboardState({ includeKeyHints: true });
+    expect(apiKeyDetail(state, "anthropic")).toBe("••••…abcd");
+    mocks.getByoCredentialPresence.mockResolvedValue({
+      anthropic: { configured: false, hint: null, model: null },
+      openai: { configured: false, hint: null, model: null },
+    });
+    const empty = await getAiEngineDashboardState();
+    expect(apiKeyDetail(empty, "anthropic")).toBe("Not configured");
   });
 });

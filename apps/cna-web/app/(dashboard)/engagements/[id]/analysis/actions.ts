@@ -172,7 +172,7 @@ export async function runAllAnalysis(
   const notReady = await engineNotReady("runAllAnalysis");
   if (notReady) return { error: notReady };
 
-  const [documents, existingFindings, latestJob] = await Promise.all([
+  const [documents, existingFindings, priorAiFindings, latestJob] = await Promise.all([
     prisma.ingestedDocument.findMany({
       where: { engagementId, parsedText: { not: null } },
       select: { fileName: true, parsedText: true },
@@ -182,6 +182,13 @@ export async function runAllAnalysis(
     prisma.finding.findMany({
       where: { engagementId, aiGenerated: false },
       select: { title: true, severity: true, category: true, description: true },
+    }),
+    // The AI findings this run replaces, captured before the provider calls:
+    // AI findings another run or compliance check writes while these calls
+    // are in flight are not this run's to delete.
+    prisma.finding.findMany({
+      where: { engagementId, aiGenerated: true },
+      select: { id: true },
     }),
     prisma.discoveryJob
       .findFirst({
@@ -233,10 +240,23 @@ export async function runAllAnalysis(
     return true;
   });
 
+  // A partially failed run that produced nothing new is not a replacement:
+  // keep the existing AI findings and status and report the failure.
+  if (failed > 0 && unique.length === 0) {
+    const first = settled.find((r): r is PromiseRejectedResult => r.status === "rejected");
+    console.error("[runAllAnalysis][error]", safeErrorFields(first?.reason));
+    return {
+      error: `${failed} of ${settled.length} analysis types failed and the rest produced no findings; existing AI findings were kept. Check active AI engine connectivity.`,
+    };
+  }
+
   // Replace semantics, atomically: the stale AI findings go only in the same
-  // transaction that writes their replacements.
+  // transaction that writes their replacements, and only the ones read before
+  // the provider calls.
   await prisma.$transaction([
-    prisma.finding.deleteMany({ where: { engagementId, aiGenerated: true } }),
+    prisma.finding.deleteMany({
+      where: { engagementId, aiGenerated: true, id: { in: priorAiFindings.map((f) => f.id) } },
+    }),
     prisma.finding.createMany({
       data: unique.map((f) => ({
         engagementId,

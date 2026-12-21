@@ -191,6 +191,40 @@ def test_scrub_provider_keys_masks_key_after_non_word_boundary(prefix: str):
     assert out == f"{prefix}sk-***REDACTED***"
 
 
+@pytest.mark.parametrize("key", [_FAKE_ANTHROPIC_KEY, _FAKE_OPENAI_KEY])
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "KEY_",  # word character before the key
+        "-",  # hyphen before the key
+        "x",  # bare letter: ``xsk-…``
+        "'error\\n",  # escaped newline in repr text
+        "x\\t",  # escaped tab in repr text
+        "Bearer%20",  # URL-encoded space
+        "api_key%3D",  # URL-encoded ``=``
+    ],
+)
+def test_scrub_provider_keys_masks_long_key_whatever_precedes_it(prefix: str, key: str):
+    """CORE #179 review: the left boundary must not let a full-length key leak."""
+    out = scrub_provider_keys(f"{prefix}{key} rejected")
+    assert key not in out
+    assert out == f"{prefix}sk-***REDACTED*** rejected"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "disk-encryption-set-prod-01",
+        "KEY_disk-encryption-set-prod-01",
+        "risk-register-westeurope-2026",
+        "task-ant-scheduler-component-01",
+        "x\\tdesk-lamp-inventory-42",
+    ],
+)
+def test_scrub_provider_keys_short_runs_after_word_chars_stay_unmasked(text: str):
+    assert scrub_provider_keys(text) == text
+
+
 def test_key_in_exception_is_scrubbed_from_server_log(caplog: pytest.LogCaptureFixture):
     logger = logging.getLogger("cna-api.test.scrub")
     with caplog.at_level(logging.ERROR, logger="cna-api.test.scrub"):

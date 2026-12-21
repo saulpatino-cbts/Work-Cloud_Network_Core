@@ -9,8 +9,7 @@ const mocks = vi.hoisted(() => ({
   getByoCredentialPresence: vi.fn(),
   decryptByoApiKey: vi.fn(),
   getAcknowledgedByoKeyBlob: vi.fn(),
-  getByoDataEgressAck: vi.fn(),
-  getByoAckBinding: vi.fn(),
+  getByoAdminState: vi.fn(),
   anthropicCreate: vi.fn(),
   createAnthropicClient: vi.fn(),
   bedrockSend: vi.fn(),
@@ -25,8 +24,7 @@ vi.mock("./ai-byo-credentials", async (importOriginal) => ({
   getByoCredentialPresence: mocks.getByoCredentialPresence,
   decryptByoApiKey: mocks.decryptByoApiKey,
   getAcknowledgedByoKeyBlob: mocks.getAcknowledgedByoKeyBlob,
-  getByoDataEgressAck: mocks.getByoDataEgressAck,
-  getByoAckBinding: mocks.getByoAckBinding,
+  getByoAdminState: mocks.getByoAdminState,
 }));
 
 vi.mock("./ai-provider-clients", async (importOriginal) => ({
@@ -43,15 +41,24 @@ vi.mock("@aws-sdk/client-bedrock-runtime", () => ({
   },
 }));
 
+// Only the report orchestrator's helpers; ai-engine itself does not import it.
+vi.mock("@/lib/openai", () => ({
+  fetchMsLearnContext: vi.fn().mockResolvedValue(""),
+  summarizeTopology: vi.fn().mockReturnValue(""),
+}));
+
 import { BYO_COMPLETION_BUDGET } from "./ai-provider-clients";
 import {
   AiEngineUnavailableError,
   assertAiEngineReady,
   BYO_DATA_EGRESS_ACK_REQUIRED_MESSAGE,
+  BYO_KEY_UNREADABLE_MESSAGE,
   generateAiCompletion,
   getAiEngineDashboardState,
   redactByoHints,
 } from "./ai-engine";
+import { generateComprehensiveReport } from "./report-orchestrator";
+import type { DeliverableContext } from "./openai";
 
 const OPTIONS = { messages: [{ role: "user" as const, content: "hi" }], maxCompletionTokens: 10 };
 const ACK = {
@@ -84,7 +91,7 @@ beforeEach(() => {
   mocks.getByoCredentialPresence.mockResolvedValue(presence());
   mocks.decryptByoApiKey.mockReturnValue("not-a-real-key");
   mocks.getAcknowledgedByoKeyBlob.mockResolvedValue({ ack: null, encryptedKey: null });
-  mocks.getByoAckBinding.mockResolvedValue(BINDING);
+  mocks.getByoAdminState.mockResolvedValue({ presence: presence(), ack: null, binding: BINDING });
   mocks.anthropicCreate.mockResolvedValue({
     stop_reason: "end_turn",
     content: [{ type: "text", text: "ok" }],
@@ -125,7 +132,50 @@ describe("BYO data-egress acknowledgement gate", () => {
     expect(mocks.getAcknowledgedByoKeyBlob).toHaveBeenCalledWith("anthropic");
     expect(mocks.decryptByoApiKey).toHaveBeenCalledTimes(1);
     expect(mocks.decryptByoApiKey).toHaveBeenCalledWith(KEY_BLOB);
-    expect(mocks.getByoDataEgressAck).not.toHaveBeenCalled();
+    expect(mocks.getByoAdminState).not.toHaveBeenCalled();
+  });
+
+  describe("a stored key that cannot be decrypted (CORE #179 review)", () => {
+    beforeEach(() => {
+      mocks.getAcknowledgedByoKeyBlob.mockResolvedValue({ ack: ACK, encryptedKey: KEY_BLOB });
+      mocks.decryptByoApiKey.mockImplementation(() => {
+        throw new Error("Invalid ciphertext format");
+      });
+    });
+
+    it("refuses the completion as an engine configuration failure, without key material", async () => {
+      const error = await generateAiCompletion(OPTIONS).catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(AiEngineUnavailableError);
+      expect((error as Error).message).toBe(BYO_KEY_UNREADABLE_MESSAGE.anthropic);
+      expect((error as Error).message).not.toContain(KEY_BLOB);
+      expect((error as Error).message).not.toContain("Invalid ciphertext");
+      expect(mocks.createAnthropicClient).not.toHaveBeenCalled();
+    });
+
+    it("fails the comprehensive report instead of completing it with placeholders", async () => {
+      const ctx = {
+        title: "Assessment",
+        clientOrg: "Contoso",
+        engagementName: "Eng",
+        findings: [
+          {
+            id: "f1",
+            title: "Open NSG rule",
+            severity: "HIGH",
+            category: "Network Security",
+            description: "Inbound any/any",
+            recommendation: "Restrict",
+          },
+        ],
+        topologyJson: null,
+        credentialsInfo: [],
+        documents: [],
+      } as unknown as DeliverableContext;
+
+      await expect(generateComprehensiveReport(ctx)).rejects.toThrow(BYO_KEY_UNREADABLE_MESSAGE.anthropic);
+      expect(mocks.createAnthropicClient).not.toHaveBeenCalled();
+    });
   });
 
   it("names the data and the action in the refusal message", () => {
@@ -182,7 +232,7 @@ describe("saas mode is unaffected by the acknowledgement", () => {
     process.env.CNA_BEDROCK_MODEL_ID = "bedrock-test-model";
 
     await expect(generateAiCompletion(OPTIONS)).resolves.toBe("bedrock-ok");
-    expect(mocks.getByoDataEgressAck).not.toHaveBeenCalled();
+    expect(mocks.getByoAdminState).not.toHaveBeenCalled();
     expect(mocks.getByoCredentialPresence).not.toHaveBeenCalled();
   });
 
@@ -190,14 +240,14 @@ describe("saas mode is unaffected by the acknowledgement", () => {
     process.env.CNA_APPLIANCE_CLOUD = "azure";
 
     await expect(generateAiCompletion(OPTIONS)).rejects.toThrow("Azure OpenAI is not configured");
-    expect(mocks.getByoDataEgressAck).not.toHaveBeenCalled();
+    expect(mocks.getByoAdminState).not.toHaveBeenCalled();
   });
 
   it("dashboard state reports no ack and does not read it", async () => {
     process.env.CNA_APPLIANCE_CLOUD = "azure";
     const state = await getAiEngineDashboardState();
     expect(state.byoDataEgressAck).toBeNull();
-    expect(mocks.getByoDataEgressAck).not.toHaveBeenCalled();
+    expect(mocks.getByoAdminState).not.toHaveBeenCalled();
   });
 });
 
@@ -205,7 +255,7 @@ describe("key hints are admin-only (F-09)", () => {
   beforeEach(() => {
     process.env.CNA_AI_MODE = "byo-api";
     process.env.CNA_BYO_AI_PROVIDERS = '["anthropic"]';
-    mocks.getByoDataEgressAck.mockResolvedValue(ACK);
+    mocks.getByoAdminState.mockResolvedValue({ presence: presence(), ack: ACK, binding: BINDING });
   });
 
   it("redactByoHints keeps configured state and drops the hint", () => {
@@ -235,7 +285,7 @@ describe("key hints are admin-only (F-09)", () => {
   it("dashboard withholds the ack binding from non-admins", async () => {
     const state = await getAiEngineDashboardState();
     expect(state.byoAckBinding).toBeNull();
-    expect(mocks.getByoAckBinding).not.toHaveBeenCalled();
+    expect(mocks.getByoAdminState).toHaveBeenCalledTimes(1);
   });
 
   function apiKeyDetail(state: Awaited<ReturnType<typeof getAiEngineDashboardState>>, id: string) {
@@ -250,9 +300,13 @@ describe("key hints are admin-only (F-09)", () => {
   it("admins see the masked hint and a missing key reads Not configured", async () => {
     const state = await getAiEngineDashboardState({ includeKeyHints: true });
     expect(apiKeyDetail(state, "anthropic")).toBe("••••…abcd");
-    mocks.getByoCredentialPresence.mockResolvedValue({
-      anthropic: { configured: false, hint: null, model: null },
-      openai: { configured: false, hint: null, model: null },
+    mocks.getByoAdminState.mockResolvedValue({
+      presence: {
+        anthropic: { configured: false, hint: null, model: null },
+        openai: { configured: false, hint: null, model: null },
+      },
+      ack: null,
+      binding: BINDING,
     });
     const empty = await getAiEngineDashboardState();
     expect(apiKeyDetail(empty, "anthropic")).toBe("Not configured");

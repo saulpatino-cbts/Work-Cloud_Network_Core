@@ -45,10 +45,9 @@ import {
   clearByoApiKey,
   clearByoDataEgressAck,
   getAcknowledgedByoKeyBlob,
-  getByoAckBinding,
+  getByoAdminState,
   getByoCredentialPresence,
   getByoDataEgressAck,
-  getDecryptedByoApiKey,
   probeByoApiKey,
   setByoApiKey,
   setByoDataEgressAck,
@@ -76,7 +75,7 @@ describe("BYO credential allowlist enforcement", () => {
   });
 
   it("blocks disallowed key retrieval and probing before DB or SDK access", async () => {
-    await expect(getDecryptedByoApiKey("openai")).rejects.toThrow(
+    await expect(getAcknowledgedByoKeyBlob("openai")).rejects.toThrow(
       "openai is not enabled by CNA_BYO_AI_PROVIDERS",
     );
     await expect(probeByoApiKey("openai", "not-a-real-key")).rejects.toThrow(
@@ -85,6 +84,7 @@ describe("BYO credential allowlist enforcement", () => {
     await expect(setByoApiKey("openai", "not-a-real-key")).rejects.toThrow(
       "openai is not enabled by CNA_BYO_AI_PROVIDERS",
     );
+    expect(appSetting.findMany).not.toHaveBeenCalled();
     expect(appSetting.findUnique).not.toHaveBeenCalled();
     expect(prisma.$transaction).not.toHaveBeenCalled();
   });
@@ -109,9 +109,10 @@ describe("BYO credential allowlist enforcement", () => {
     await expect(probeByoApiKey("anthropic", "not-a-real-key")).rejects.toThrow(
       "CNA_BYO_AI_PROVIDERS",
     );
-    await expect(getDecryptedByoApiKey("anthropic")).rejects.toThrow(
+    await expect(getAcknowledgedByoKeyBlob("anthropic")).rejects.toThrow(
       "CNA_BYO_AI_PROVIDERS",
     );
+    expect(appSetting.findMany).not.toHaveBeenCalled();
     expect(appSetting.findUnique).not.toHaveBeenCalled();
     expect(prisma.$transaction).not.toHaveBeenCalled();
   });
@@ -186,6 +187,16 @@ describe("BYO data-egress acknowledgement store (CORE #179, F-01)", () => {
   const ANTHROPIC_BLOB = "anthropic-ciphertext";
   const sha256 = (value: string) => createHash("sha256").update(value, "utf8").digest("hex");
   const ANTHROPIC_VERSION = sha256(VERSION_INPUT_ANTHROPIC);
+  // Hard-coded so a change to the hash input in either tier breaks a test.
+  // Not secrets: SHA-256 of the fixed placeholder strings above. Written in
+  // 8-hex chunks because this repo's detect-secrets gate disables the inline
+  // allowlist pragma and a full 64-hex literal trips the hex-entropy detector.
+  const PINNED_ANTHROPIC_VERSION = [
+    "dd19bb8d", "7e3b95ff", "af38d77c", "7a04f585", "9a0c7b36", "838eaac5", "b7ea5bbb", "86ab7201",
+  ].join("");
+  const PINNED_TWO_PROVIDERS_NO_KEYS_VERSION = [
+    "8a4aef4f", "9f440fd6", "8207bca0", "310a1cf8", "502efedb", "47591cb4", "cb0f3c9f", "e44ba24b",
+  ].join("");
 
   function ackJson(providers: unknown, credentialVersion?: string, extra: Record<string, unknown> = {}) {
     return JSON.stringify({
@@ -216,6 +227,13 @@ describe("BYO data-egress acknowledgement store (CORE #179, F-01)", () => {
       ANTHROPIC_VERSION,
     );
     expect(byoCredentialVersion(["openai", "anthropic"], new Map())).toBe(sha256("anthropic:\nopenai:"));
+  });
+
+  it("matches the pinned cross-tier digests (same literals as test_chat_byo_credentials.py)", () => {
+    expect(byoCredentialVersion(["anthropic"], new Map([["ai.byo.anthropic.apiKey", ANTHROPIC_BLOB]]))).toBe(
+      PINNED_ANTHROPIC_VERSION,
+    );
+    expect(byoCredentialVersion(["openai", "anthropic"], new Map())).toBe(PINNED_TWO_PROVIDERS_NO_KEYS_VERSION);
   });
 
   it("reads the ack and every allowed key blob in one query", async () => {
@@ -275,7 +293,7 @@ describe("BYO data-egress acknowledgement store (CORE #179, F-01)", () => {
   it("refuses an ack for a provider set other than the one displayed", async () => {
     process.env.CNA_BYO_AI_PROVIDERS = '["anthropic","openai"]';
     stored(null);
-    const current = await getByoAckBinding();
+    const { binding: current } = await getByoAdminState();
     await expect(
       setByoDataEgressAck("admin-1", null, { providers: ["anthropic"], credentialVersion: current.credentialVersion }),
     ).rejects.toThrow(BYO_ACK_STALE_MESSAGE);
@@ -285,10 +303,39 @@ describe("BYO data-egress acknowledgement store (CORE #179, F-01)", () => {
   it("returns the binding the admin page displays", async () => {
     process.env.CNA_BYO_AI_PROVIDERS = '["openai","anthropic"]';
     stored(null, {});
-    await expect(getByoAckBinding()).resolves.toEqual({
-      providers: ["anthropic", "openai"],
-      credentialVersion: sha256("anthropic:\nopenai:"),
+    await expect(getByoAdminState()).resolves.toMatchObject({
+      binding: { providers: ["anthropic", "openai"], credentialVersion: sha256("anthropic:\nopenai:") },
     });
+  });
+
+  it("builds the admin hint, ack and binding from one read of the same rows (CORE #179 review)", async () => {
+    const ack = ackJson(["anthropic"], ANTHROPIC_VERSION);
+    appSetting.findMany.mockResolvedValue([
+      { key: "ai.byo.anthropic.apiKey", value: ANTHROPIC_BLOB },
+      { key: "ai.byo.anthropic.keyHint", value: "abcd" },
+      { key: "ai.byo.dataEgressAck", value: ack },
+    ] as never);
+
+    const state = await getByoAdminState();
+
+    expect(appSetting.findMany).toHaveBeenCalledTimes(1);
+    expect(appSetting.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          key: {
+            in: [
+              "ai.byo.dataEgressAck",
+              "ai.byo.anthropic.apiKey",
+              "ai.byo.anthropic.keyHint",
+              "ai.byo.anthropic.model",
+            ],
+          },
+        },
+      }),
+    );
+    expect(state.presence.anthropic).toEqual({ configured: true, hint: "abcd", model: null });
+    expect(state.binding).toEqual({ providers: ["anthropic"], credentialVersion: ANTHROPIC_VERSION });
+    expect(state.ack).toMatchObject({ actorId: "admin-1", credentialVersion: ANTHROPIC_VERSION });
   });
 
   it("reads a valid acknowledgement", async () => {

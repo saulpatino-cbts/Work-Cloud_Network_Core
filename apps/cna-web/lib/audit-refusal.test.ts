@@ -370,7 +370,7 @@ describe("BYO data-egress acknowledgement is admin-only and audited", () => {
       outcome: "success",
       actorId: "user-a",
       targetId: "ai.byo.dataEgressAck",
-      metadata: { acknowledgedAt: "2026-01-02T03:04:05.000Z", providers: "anthropic" },
+      metadata: { acknowledgedAt: "2026-01-02T03:04:05.000Z", providers: "anthropic", ackBinding: "version-1" },
     });
   });
 

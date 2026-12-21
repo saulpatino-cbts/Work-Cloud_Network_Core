@@ -92,13 +92,28 @@ _MODULE_PREFIXES: tuple[tuple[str, DownstreamCategory], ...] = (
 # Anthropic or OpenAI SDK error can echo request headers or a key-bearing
 # message; the raw traceback is logged server-side, so it must not carry a key.
 # Anthropic keys start ``sk-ant-``; OpenAI keys start ``sk-`` (including
-# ``sk-proj-``). The minimum lengths keep ordinary words such as "sk-test" or
-# hyphenated identifiers from being masked, and the left boundary keeps an
-# ``sk-`` inside a resource name (``disk-encryption-set-prod-01``) intact.
+# ``sk-proj-``). Real keys are far longer than ``_LONG_KEY_MIN_BODY``, so a
+# key-length run is masked whatever precedes it: a word character
+# (``KEY_sk-…``, ``xsk-…``), an escaped ``\\n``/``\\t`` in repr text, or a
+# URL-encoded separator (``Bearer%20sk-…``, ``api_key%3Dsk-…``). Shorter runs
+# are masked only after a non-word boundary, which keeps ordinary words such
+# as "sk-test" and an ``sk-`` inside a resource name
+# (``disk-encryption-set-prod-01``) intact.
+_LONG_KEY_MIN_BODY = 32
+_SHORT_ANTHROPIC_KEY_MIN_BODY = 8
+_SHORT_OPENAI_KEY_MIN_BODY = 16
 _KEY_LEFT_BOUNDARY = r"(?<![A-Za-z0-9_\-])"
+_KEY_BODY = r"[A-Za-z0-9_\-]"
+
+
+def _at_least(count: int) -> str:
+    return _KEY_BODY + "{" + str(count) + ",}"
+
+
 _PROVIDER_KEY_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(_KEY_LEFT_BOUNDARY + r"sk-ant-[A-Za-z0-9_\-]{8,}"),
-    re.compile(_KEY_LEFT_BOUNDARY + r"sk-[A-Za-z0-9_\-]{16,}"),
+    re.compile(r"sk-(?:ant-)?" + _at_least(_LONG_KEY_MIN_BODY)),
+    re.compile(_KEY_LEFT_BOUNDARY + r"sk-ant-" + _at_least(_SHORT_ANTHROPIC_KEY_MIN_BODY)),
+    re.compile(_KEY_LEFT_BOUNDARY + r"sk-" + _at_least(_SHORT_OPENAI_KEY_MIN_BODY)),
 )
 _PROVIDER_KEY_MASK = "sk-***REDACTED***"
 

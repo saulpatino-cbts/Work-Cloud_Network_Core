@@ -17,8 +17,7 @@ import {
   type ByoAckBinding,
   decryptByoApiKey,
   getAcknowledgedByoKeyBlob,
-  getByoAckBinding,
-  getByoDataEgressAck,
+  getByoAdminState,
   PROVIDER_LABELS,
 } from "./ai-byo-credentials";
 import { BYO_COMPLETION_BUDGET, createAnthropicClient, createOpenAiClient } from "./ai-provider-clients";
@@ -378,12 +377,15 @@ export async function getAiEngineDashboardState(
 }> {
   const isByo = getAiMode() === "byo-api";
   const includeKeyHints = options.includeKeyHints === true;
-  const [activeEngine, presence, byoDataEgressAck, byoAckBinding] = await Promise.all([
+  // BYO: presence, hints, ack and ack binding come from one read, so the hint
+  // an admin reviews and the credentialVersion the form submits agree.
+  const [activeEngine, byoState] = await Promise.all([
     resolveActiveAiEngine(),
-    readByoPresence(),
-    isByo ? getByoDataEgressAck() : Promise.resolve(null),
-    isByo && includeKeyHints ? getByoAckBinding() : Promise.resolve(null),
+    isByo ? getByoAdminState() : Promise.resolve(null),
   ]);
+  const presence = byoState?.presence ?? emptyByoPresence();
+  const byoDataEgressAck = byoState?.ack ?? null;
+  const byoAckBinding = includeKeyHints ? (byoState?.binding ?? null) : null;
   // Key hints are opt-in (CORE #179, L-4): only an admin caller asks for them.
   const byo = includeKeyHints ? presence : redactByoHints(presence);
   const cloud = getApplianceCloud();
@@ -517,6 +519,17 @@ const BYO_KEY_MISSING_MESSAGE: Record<ByoProvider, string> = {
   openai: "OpenAI API key is not configured.",
 };
 
+/**
+ * A stored key that no longer decrypts (corrupt row, rotated encryption key)
+ * is an engine configuration failure, not a transient provider error: it must
+ * fail the run rather than be retried into placeholder sections. The message
+ * names the provider only — never the blob or the decrypt error text.
+ */
+export const BYO_KEY_UNREADABLE_MESSAGE: Record<ByoProvider, string> = {
+  anthropic: "Stored Anthropic API key cannot be decrypted. An admin must save the key again on the AI Engine page.",
+  openai: "Stored OpenAI API key cannot be decrypted. An admin must save the key again on the AI Engine page.",
+};
+
 const AZURE_NOT_CONFIGURED_MESSAGE =
   "Azure OpenAI is not configured. Set AZURE_OPENAI_ENDPOINT (and AZURE_OPENAI_DEPLOYMENT) before running analysis.";
 
@@ -565,7 +578,11 @@ export async function assertAiEngineReady(): Promise<AiEngineId> {
 
 function byoApiKey(engine: ByoProvider, encryptedKey: string | null): string {
   if (!encryptedKey) throw new AiEngineUnavailableError(BYO_KEY_MISSING_MESSAGE[engine]);
-  return decryptByoApiKey(encryptedKey);
+  try {
+    return decryptByoApiKey(encryptedKey);
+  } catch {
+    throw new AiEngineUnavailableError(BYO_KEY_UNREADABLE_MESSAGE[engine]);
+  }
 }
 
 export async function generateAiCompletion(options: AiCompletionOptions): Promise<string> {

@@ -1365,9 +1365,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - The admin form submits the provider set and credential version it displayed. The server refuses the acknowledgement, and writes no audit row, if the configuration changed after the page loaded. The form's feedback follows the button pressed last, so a failed clear is no longer hidden by an earlier successful set.
     - `runAllAnalysis` deletes only the AI findings that existed before the provider calls, so findings written by a concurrent run survive. When some focuses fail and none return findings, the existing AI findings are kept and the analyst is told so.
     - Both compliance-check actions run the engine readiness check, so an unacknowledged BYO engine reports the refusal rather than a provider connectivity failure.
-    - The report orchestrator fails the job when the engine refuses, rather than retrying and completing with placeholder sections.
+    - The report orchestrator fails the job when the engine refuses, rather than retrying and completing with placeholder sections. A stored BYO key that no longer decrypts is now such a refusal (`Stored <provider> API key cannot be decrypted…`, with no key material), where before the decrypt error was retried into placeholders. Keeping the published interactive assessment until its replacement completes is tracked in CORE #310.
     - Non-admins see "Configured" for a stored BYO key rather than "Not configured".
-    - The key masking in `sanitize_downstream_error` now needs a non-word character before `sk-`, so identifiers such as `disk-…` or `task-…` are no longer masked.
+    - The admin page builds key presence, hints, the recorded acknowledgement and the acknowledgement binding from one read, so the hint an admin reviews and the credential version they acknowledge describe the same keys. The set-acknowledgement audit row records the credential version as `ackBinding`; it is a SHA-256 of random-IV ciphertext, so it is safe to log, and the name keeps it clear of the audit secret-key filter.
+    - `getDecryptedByoApiKey` is removed; completions decrypt only the blob read together with the acknowledgement.
+    - The key masking in `sanitize_downstream_error` masks a key-length `sk-…` or `sk-ant-…` run (32+ characters) whatever precedes it, including word characters, escaped `\n`/`\t` in repr text and URL-encoded separators. Shorter runs are masked only after a non-word character, so identifiers such as `disk-encryption-set-prod-01` or `task-ant-…` stay readable.
 
   **Owner and appliance work that remains:**
   - the F-01 customer data-handling sign-off;

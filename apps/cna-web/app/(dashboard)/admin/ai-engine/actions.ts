@@ -254,7 +254,13 @@ export async function setByoDataEgressAckAction(
     actorRole: session.user.role,
     targetType: "AppSetting",
     targetId: "ai.byo.dataEgressAck",
-    metadata: { acknowledgedAt: ack.acknowledgedAt, providers: ack.providers.join(",") },
+    // `ackBinding` is the credential version: a SHA-256 over random-IV
+    // ciphertext, safe to log. Named so the audit secret-key filter keeps it.
+    metadata: {
+      acknowledgedAt: ack.acknowledgedAt,
+      providers: ack.providers.join(","),
+      ackBinding: ack.credentialVersion,
+    },
   });
   revalidatePath("/admin/ai-engine");
   return { success: "Data-egress acknowledgement recorded." };

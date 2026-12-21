@@ -88,17 +88,6 @@ export async function getByoCredentialPresence(): Promise<ByoCredentialPresence>
   return presence;
 }
 
-/** Server-only: the plaintext key for a transport call. */
-export async function getDecryptedByoApiKey(provider: ByoProvider): Promise<string | null> {
-  assertProviderAllowed(provider);
-  const row = await prisma.appSetting.findUnique({
-    where: { key: byoSettingKey(provider, "apiKey") },
-    select: { value: true },
-  });
-  const blob = clean(row?.value);
-  return blob ? decrypt(blob) : null;
-}
-
 export class ByoKeyRejectedError extends Error {}
 
 /**
@@ -245,11 +234,17 @@ type ByoEgressSnapshot = ByoAckBinding & {
 };
 
 /** Ack row and every allowed key blob in one query, so they agree. */
-async function readByoEgressSnapshot(): Promise<ByoEgressSnapshot> {
+async function readByoEgressSnapshot(extraFields: readonly ByoField[] = []): Promise<ByoEgressSnapshot> {
   const providers = ackProviders(allowedProviders());
+  const fields: ByoField[] = ["apiKey", ...extraFields];
   const rows = await prisma.appSetting.findMany({
     where: {
-      key: { in: [BYO_DATA_EGRESS_ACK_KEY, ...providers.map((provider) => byoSettingKey(provider, "apiKey"))] },
+      key: {
+        in: [
+          BYO_DATA_EGRESS_ACK_KEY,
+          ...providers.flatMap((provider) => fields.map((field) => byoSettingKey(provider, field))),
+        ],
+      },
     },
     select: { key: true, value: true },
   });
@@ -295,10 +290,33 @@ export async function getByoDataEgressAck(): Promise<ByoDataEgressAck | null> {
   return parseByoDataEgressAck(snapshot.ackValue, snapshot);
 }
 
-/** The providers and credential version the admin page displays. */
-export async function getByoAckBinding(): Promise<ByoAckBinding> {
-  const { providers, credentialVersion } = await readByoEgressSnapshot();
-  return { providers, credentialVersion };
+export type ByoAdminState = {
+  presence: ByoCredentialPresence;
+  ack: ByoDataEgressAck | null;
+  binding: ByoAckBinding;
+};
+
+/**
+ * Everything the admin AI Engine page shows about BYO — key presence and
+ * hints, the recorded ack, and the binding the ack form submits — from one
+ * read, so the hint an admin reviews and the credentialVersion they
+ * acknowledge describe the same stored keys (CORE #179).
+ */
+export async function getByoAdminState(): Promise<ByoAdminState> {
+  const snapshot = await readByoEgressSnapshot(["keyHint", "model"]);
+  const presence = emptyByoPresence();
+  for (const provider of snapshot.providers) {
+    presence[provider] = {
+      configured: Boolean(clean(snapshot.blobs.get(byoSettingKey(provider, "apiKey")))),
+      hint: clean(snapshot.blobs.get(byoSettingKey(provider, "keyHint"))) || null,
+      model: clean(snapshot.blobs.get(byoSettingKey(provider, "model"))) || null,
+    };
+  }
+  return {
+    presence,
+    ack: parseByoDataEgressAck(snapshot.ackValue, snapshot),
+    binding: { providers: snapshot.providers, credentialVersion: snapshot.credentialVersion },
+  };
 }
 
 /**

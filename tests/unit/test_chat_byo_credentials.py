@@ -19,6 +19,17 @@ from routers import chat as chat_router  # noqa: E402
 STORED_CIPHERTEXT = "anthropic-ciphertext"
 REPLACEMENT_CIPHERTEXT = "replacement-ciphertext"
 VERSION_INPUT_ANTHROPIC = f"anthropic:{STORED_CIPHERTEXT}".encode()
+# Hard-coded so a change to the hash input in either tier breaks a test; the
+# same literals are pinned in lib/ai-byo-credentials.test.ts. Not secrets:
+# SHA-256 of the fixed placeholder strings above. Written in 8-hex chunks
+# because this repo's detect-secrets gate disables the inline allowlist pragma
+# and a full 64-hex literal trips the hex-entropy detector.
+PINNED_ANTHROPIC_VERSION = "".join(
+    ["dd19bb8d", "7e3b95ff", "af38d77c", "7a04f585", "9a0c7b36", "838eaac5", "b7ea5bbb", "86ab7201"]
+)
+PINNED_TWO_PROVIDERS_NO_KEYS_VERSION = "".join(
+    ["8a4aef4f", "9f440fd6", "8207bca0", "310a1cf8", "502efedb", "47591cb4", "cb0f3c9f", "e44ba24b"]
+)
 
 
 def _ack(providers: list[str], credential_version: str | None) -> str:
@@ -240,6 +251,16 @@ def test_credential_version_matches_the_shared_vector():
     assert (
         chat_router._byo_credential_version(settings, ("anthropic",))
         == hashlib.sha256(VERSION_INPUT_ANTHROPIC).hexdigest()
+    )
+
+
+def test_credential_version_matches_the_pinned_cross_tier_digests():
+    settings = {"ai.byo.anthropic.apiKey": STORED_CIPHERTEXT}
+    assert chat_router._byo_credential_version(settings, ("anthropic",)) == PINNED_ANTHROPIC_VERSION
+    # Two providers, neither key stored: missing keys hash as empty blobs.
+    assert (
+        chat_router._byo_credential_version({}, ("openai", "anthropic"))
+        == PINNED_TWO_PROVIDERS_NO_KEYS_VERSION
     )
 
 

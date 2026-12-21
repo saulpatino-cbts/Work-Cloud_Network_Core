@@ -11,13 +11,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **The CLI image's licence label now agrees with `LICENSE` (#184).** `Dockerfile`
-  labelled the image `Proprietary` while the repository is Apache-2.0. The label is
-  now the SPDX expression `Apache-2.0 AND LicenseRef-CBTS-Aeonik`: Apache-2.0 for the
-  code, and a reference for the CBTS-licensed Aeonik font that the image also carries,
-  which Apache-2.0 does not cover. `LICENSE` is unchanged.
-  `tests/unit/test_image_licence_label.py` pins the label, the licence and the font
-  together. Pending the owner's confirmation on #184.
+- **Every published image states one licence, matching `LICENSE` (#184).** The CLI
+  image was labelled `Proprietary` while the repository is Apache-2.0. The API, web and
+  migrator images had no label. Each shipped stage now carries an
+  `org.opencontainers.image.licenses` SPDX expression:
+  - CLI, API and web: `Apache-2.0 AND LicenseRef-CBTS-Aeonik`. These images also carry
+    the CBTS-licensed Aeonik font, which Apache-2.0 does not cover.
+  - Migrator: plain `Apache-2.0`, because it has no font.
+
+  `LICENSE` is unchanged. `tests/unit/test_image_licence_label.py` pins the labels, the
+  licence and the font files together. Pending the owner's confirmation on #184.
 
 - **A release tag must match the tree before anything is built (`310-release-version`).**
   310 used to build and push an image for any `v*.*.*` tag on any commit. A new

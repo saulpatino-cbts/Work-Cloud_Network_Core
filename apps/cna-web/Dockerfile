@@ -76,6 +76,8 @@ RUN npm run build
 # deployment (via workflow 210). Keeping CLI deps out of the runtime image avoids
 # chasing Prisma's transitive dep tree (effect, fast-check, etc.) across upgrades.
 FROM node:26.15.0-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS migrator
+# Licence statement (board CORE #184; tests/unit/test_image_licence_label.py): Prisma schema, migrations and node_modules only: no Aeonik font.
+LABEL org.opencontainers.image.licenses="Apache-2.0"
 WORKDIR /app
 
 # Alpine's security updates first (`apk upgrade`, deliberate: TODO.md T-727, which reverses T-702's "no upgrade"
@@ -139,6 +141,8 @@ CMD ["./prisma/migrate.sh"]
 
 # ── Stage 5: runner ──────────────────────────────────────────────────────────
 FROM node:26.15.0-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS runner
+# Licence statement (board CORE #184; tests/unit/test_image_licence_label.py): .next/static carries the CBTS-licensed Aeonik font from app/fonts.
+LABEL org.opencontainers.image.licenses="Apache-2.0 AND LicenseRef-CBTS-Aeonik"
 WORKDIR /app
 
 ENV NODE_ENV=production

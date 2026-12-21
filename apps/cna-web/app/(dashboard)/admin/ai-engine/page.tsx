@@ -168,8 +168,9 @@ export default async function AiEnginePage() {
             ) : (
               <p className="mt-4 text-sm font-semibold text-amber-900 dark:text-amber-100">
                 Bring-your-own AI is blocked until an admin records that the customer accepts this.
-                Saving or clearing a provider key, or changing the enabled providers, withdraws the
-                acknowledgement.
+                Saving or clearing a provider key withdraws the acknowledgement. Changing the enabled
+                providers withdraws it too, as soon as the app restarts or next uses it with the new
+                set; changing them back does not restore it.
               </p>
             )}
             <EgressAckForm acknowledged={Boolean(ack)} isAdmin={isAdmin} binding={state.byoAckBinding} />

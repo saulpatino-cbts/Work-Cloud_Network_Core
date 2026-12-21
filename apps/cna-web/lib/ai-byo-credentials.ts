@@ -179,6 +179,13 @@ export async function clearByoApiKey(provider: ByoProvider): Promise<ByoKeyChang
  * or cleared, so a new provider or a new key needs a fresh decision. The
  * version check makes the binding hold even when a key change races the ack
  * write: an ack written against the old blobs never validates against the new.
+ *
+ * A provider-set change is a withdrawal, not a suspension (PR #305 review):
+ * whichever tier first observes an ack whose provider list differs from the
+ * current set (on any read, and at web and api startup) deletes it with a
+ * write guarded by its value and updatedAt. So A -> A+B -> A does not bring
+ * the A ack back. Keep withdrawByoAckForChangedProviders() in sync with
+ * apps/cna-api/routers/chat.py withdraw_byo_ack_for_changed_providers().
  */
 export const BYO_DATA_EGRESS_ACK_KEY = "ai.byo.dataEgressAck";
 
@@ -245,6 +252,63 @@ type ByoEgressSnapshot = ByoAckBinding & {
   blobs: ReadonlyMap<string, string>;
 };
 
+/**
+ * True when `ackValue` is an ack with a well-formed provider list that is not
+ * the `current` set (compared as parseByoDataEgressAck does: the ack's list
+ * sorted, against the unique sorted current set). An unparsable ack is not
+ * "changed": it never validates, and only a provider change is withdrawn here.
+ * Must agree with apps/cna-api/routers/chat.py _byo_ack_provider_set_changed();
+ * both test suites pin the same vectors.
+ */
+export function byoAckProviderSetChanged(ackValue: string | null | undefined, current: readonly string[]): boolean {
+  const raw = clean(ackValue);
+  if (!raw) return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return false;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+  const acked = (parsed as { providers?: unknown }).providers;
+  if (!Array.isArray(acked) || !acked.every((p) => typeof p === "string")) return false;
+  return !sameProviders([...(acked as string[])].sort(), ackProviders(current));
+}
+
+/**
+ * Deletes the ack row when its provider list is not the current set, guarded
+ * by the value and updatedAt that were read, so an ack recorded or rebound in
+ * between is never deleted. Returns whether a row was deleted.
+ */
+async function withdrawAckRowIfProvidersChanged(
+  row: { value: string | null; updatedAt?: Date | null } | null | undefined,
+  current: readonly string[],
+): Promise<boolean> {
+  if (!row?.value || !(row.updatedAt instanceof Date)) return false;
+  if (!byoAckProviderSetChanged(row.value, current)) return false;
+  const { count } = await prisma.appSetting.deleteMany({
+    where: { key: BYO_DATA_EGRESS_ACK_KEY, value: row.value, updatedAt: row.updatedAt },
+  });
+  if (count > 0) console.warn("[byo-ack] data-egress acknowledgement withdrawn: the enabled providers changed");
+  return count > 0;
+}
+
+/**
+ * Startup check (instrumentation.ts): withdraws an ack recorded for a provider
+ * set other than the configured one, so a provider change withdraws the ack
+ * even if nothing reads it before the change is reverted. In saas mode the BYO
+ * provider set is empty. An invalid CNA_BYO_AI_PROVIDERS throws (the caller
+ * logs it) and withdraws nothing: BYO is blocked by that error anyway.
+ */
+export async function withdrawByoAckForChangedProviders(): Promise<boolean> {
+  const current = normalizeAiMode(process.env.CNA_AI_MODE) === "byo-api" ? configuredByoAiProviders() : [];
+  const row = await prisma.appSetting.findUnique({
+    where: { key: BYO_DATA_EGRESS_ACK_KEY },
+    select: { value: true, updatedAt: true },
+  });
+  return withdrawAckRowIfProvidersChanged(row, current);
+}
+
 /** Ack row and every allowed key blob in one query, so they agree. */
 async function readByoEgressSnapshot(extraFields: readonly ByoField[] = []): Promise<ByoEgressSnapshot> {
   const providers = ackProviders(allowedProviders());
@@ -258,13 +322,27 @@ async function readByoEgressSnapshot(extraFields: readonly ByoField[] = []): Pro
         ],
       },
     },
-    select: { key: true, value: true },
+    select: { key: true, value: true, updatedAt: true },
   });
   const blobs = new Map(rows.map((row) => [row.key, row.value]));
+  let ackValue = blobs.get(BYO_DATA_EGRESS_ACK_KEY) ?? null;
+  // Observed a provider change: withdraw durably, not just for this read.
+  if (byoAckProviderSetChanged(ackValue, providers)) {
+    try {
+      await withdrawAckRowIfProvidersChanged(
+        rows.find((row) => row.key === BYO_DATA_EGRESS_ACK_KEY),
+        providers,
+      );
+    } catch (error) {
+      // The ack is refused below either way; the next read or startup retries.
+      console.warn("[byo-ack] withdrawal failed:", (error as Error)?.constructor?.name ?? "Error");
+    }
+    ackValue = null;
+  }
   return {
     providers,
     credentialVersion: byoCredentialVersion(providers, blobs),
-    ackValue: blobs.get(BYO_DATA_EGRESS_ACK_KEY) ?? null,
+    ackValue,
     blobs,
   };
 }

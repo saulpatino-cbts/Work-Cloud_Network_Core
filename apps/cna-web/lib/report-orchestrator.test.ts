@@ -56,6 +56,22 @@ describe("generateComprehensiveReport engine refusal (CORE #179)", () => {
   });
 
   it("rejects when only the executive-summary synthesis is refused", async () => {
-    await expect(generateComprehensiveReport(ctx([]))).rejects.toThrow(REFUSAL);
+    // Every domain section completes; only the synthesis pass is refused, so
+    // this fails if the executive-summary catch stops rethrowing the refusal.
+    let synthesis = false;
+    const sectionsCompleted: string[] = [];
+    mocks.generateAiCompletion.mockImplementation(async () => {
+      if (synthesis) throw new AiEngineUnavailableError(REFUSAL);
+      return "SUMMARY: ok\n\nSection body.";
+    });
+    const progress = vi.fn(async (step: { stepId: string; status: string }) => {
+      if (step.stepId === "executive" && step.status === "running") synthesis = true;
+      else if (step.status === "done") sectionsCompleted.push(step.stepId);
+    });
+
+    await expect(generateComprehensiveReport(ctx([FINDING]), progress)).rejects.toThrow(REFUSAL);
+    expect(synthesis).toBe(true);
+    expect(sectionsCompleted.length).toBeGreaterThan(0);
+    expect(sectionsCompleted).not.toContain("executive");
   });
 });

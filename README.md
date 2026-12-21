@@ -197,7 +197,9 @@ Keep the identities separate:
 array containing only the client-approved `anthropic` and/or `openai` identifiers, with no
 duplicates. Both the web and API service must receive the same list. Missing, malformed,
 placeholder, or incompatible provider/default settings fail closed rather than authorizing all
-providers. Set `CNA_AI_ENGINE_DEFAULT` to one of the selected providers. These are non-secret
+providers. Set `CNA_AI_ENGINE_DEFAULT` to one of the selected providers. Changing the list
+withdraws the recorded data-egress acknowledgement for good: reverting the list does not restore
+it, and an admin must acknowledge again. These are non-secret
 configuration values; provider API keys remain UI-only. Both appliances must adopt this contract
 with the matching Core release before enabling BYO-AI.
 

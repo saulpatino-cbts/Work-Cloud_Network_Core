@@ -42,6 +42,7 @@ import {
   BYO_ACK_STALE_MESSAGE,
   BYO_DATA_EGRESS_ACK_KEY,
   ByoAckStaleError,
+  byoAckProviderSetChanged,
   byoCredentialVersion,
   byoCredentialVersionInput,
   clearByoApiKey,
@@ -53,6 +54,7 @@ import {
   probeByoApiKey,
   setByoApiKey,
   setByoDataEgressAck,
+  withdrawByoAckForChangedProviders,
 } from "./ai-byo-credentials";
 
 const appSetting = vi.mocked(prisma.appSetting);
@@ -488,5 +490,136 @@ describe("BYO data-egress acknowledgement store (CORE #179, F-01)", () => {
     expect(appSetting.findMany).not.toHaveBeenCalled();
     expect(appSetting.upsert).not.toHaveBeenCalled();
     expect(appSetting.deleteMany).not.toHaveBeenCalled();
+  });
+});
+
+describe("a provider-set change durably withdraws the acknowledgement (PR #305 review)", () => {
+  const ANTHROPIC_BLOB = "anthropic-ciphertext";
+  const ACK_KEY = "ai.byo.dataEgressAck";
+  const ANTHROPIC_ACK = JSON.stringify({
+    actorId: "admin-1",
+    actorEmail: null,
+    acknowledgedAt: "2026-01-02T03:04:05.000Z",
+    providers: ["anthropic"],
+    credentialVersion: createHash("sha256").update(`anthropic:${ANTHROPIC_BLOB}`, "utf8").digest("hex"),
+  });
+  type Row = { key: string; value: string; updatedAt: Date };
+  let rows: Map<string, Row>;
+
+  // Provider-change vectors pinned verbatim in tests/unit/test_chat_byo_credentials.py
+  // (PROVIDER_CHANGE_VECTORS): [ack value, current providers, changed?].
+  const PROVIDER_CHANGE_VECTORS: Array<[string, ByoProvider[], boolean]> = [
+    ['{"providers":["anthropic"]}', ["anthropic"], false],
+    ['{"providers":["openai","anthropic"]}', ["anthropic", "openai"], false],
+    ['{"providers":["anthropic"]}', ["anthropic", "openai"], true],
+    ['{"providers":["anthropic","openai"]}', ["anthropic"], true],
+    ['{"providers":["anthropic"]}', [], true],
+    ["not json", ["anthropic"], false],
+    ['{"providers":"anthropic"}', ["anthropic"], false],
+    ["", ["anthropic"], false],
+  ];
+
+  /** In-memory AppSetting table honouring the filters the store uses. */
+  function installStore(initial: Record<string, string>) {
+    rows = new Map(
+      Object.entries(initial).map(([key, value]) => [key, { key, value, updatedAt: new Date("2026-01-02T03:04:05Z") }]),
+    );
+    appSetting.findMany.mockImplementation((async (args: { where: { key: { in: string[] } } }) =>
+      args.where.key.in.flatMap((key) => (rows.has(key) ? [{ ...rows.get(key)! }] : []))) as never);
+    appSetting.findUnique.mockImplementation((async (args: { where: { key: string } }) =>
+      rows.has(args.where.key) ? { ...rows.get(args.where.key)! } : null) as never);
+    appSetting.deleteMany.mockImplementation((async (args: {
+      where: { key: string; value?: string; updatedAt?: Date };
+    }) => {
+      const row = rows.get(args.where.key);
+      if (!row) return { count: 0 };
+      if ("value" in args.where && row.value !== args.where.value) return { count: 0 };
+      if ("updatedAt" in args.where && row.updatedAt.getTime() !== args.where.updatedAt?.getTime()) {
+        return { count: 0 };
+      }
+      rows.delete(args.where.key);
+      return { count: 1 };
+    }) as never);
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    process.env.CNA_AI_MODE = "byo-api";
+    process.env.CNA_BYO_AI_PROVIDERS = '["anthropic"]';
+  });
+
+  it.each(PROVIDER_CHANGE_VECTORS)("matches the cross-tier vector: %s vs %j", (ack, providers, changed) => {
+    expect(byoAckProviderSetChanged(ack, providers)).toBe(changed);
+  });
+
+  it("does not restore the ack when A -> A+B -> A", async () => {
+    installStore({ "ai.byo.anthropic.apiKey": ANTHROPIC_BLOB, [ACK_KEY]: ANTHROPIC_ACK });
+    await expect(getByoDataEgressAck()).resolves.toMatchObject({ providers: ["anthropic"] });
+
+    process.env.CNA_BYO_AI_PROVIDERS = '["anthropic","openai"]';
+    await expect(getByoDataEgressAck()).resolves.toBeNull();
+    expect(rows.has(ACK_KEY)).toBe(false);
+
+    process.env.CNA_BYO_AI_PROVIDERS = '["anthropic"]';
+    await expect(getByoDataEgressAck()).resolves.toBeNull();
+    await expect(getAcknowledgedByoKeyBlob("anthropic")).resolves.toEqual({ ack: null, encryptedKey: null });
+  });
+
+  it("guards the withdrawal by the value and updatedAt that were read", async () => {
+    installStore({ "ai.byo.anthropic.apiKey": ANTHROPIC_BLOB, [ACK_KEY]: ANTHROPIC_ACK });
+    process.env.CNA_BYO_AI_PROVIDERS = '["anthropic","openai"]';
+    await getByoDataEgressAck();
+    expect(appSetting.deleteMany).toHaveBeenCalledWith({
+      where: { key: ACK_KEY, value: ANTHROPIC_ACK, updatedAt: new Date("2026-01-02T03:04:05Z") },
+    });
+  });
+
+  it("does not delete an ack re-recorded between the read and the delete", async () => {
+    installStore({ "ai.byo.anthropic.apiKey": ANTHROPIC_BLOB, [ACK_KEY]: ANTHROPIC_ACK });
+    process.env.CNA_BYO_AI_PROVIDERS = '["anthropic","openai"]';
+    const read = appSetting.findMany.getMockImplementation()!;
+    appSetting.findMany.mockImplementationOnce((async (args: never) => {
+      const snapshot = await read(args);
+      rows.set(ACK_KEY, { key: ACK_KEY, value: "re-recorded", updatedAt: new Date("2026-01-03T00:00:00Z") });
+      return snapshot;
+    }) as never);
+    await expect(getByoDataEgressAck()).resolves.toBeNull();
+    expect(rows.get(ACK_KEY)?.value).toBe("re-recorded");
+  });
+
+  it("still refuses the ack when the withdrawal write fails", async () => {
+    installStore({ "ai.byo.anthropic.apiKey": ANTHROPIC_BLOB, [ACK_KEY]: ANTHROPIC_ACK });
+    process.env.CNA_BYO_AI_PROVIDERS = '["anthropic","openai"]';
+    appSetting.deleteMany.mockRejectedValueOnce(new Error("db down"));
+    await expect(getByoDataEgressAck()).resolves.toBeNull();
+    expect(console.warn).toHaveBeenCalledWith("[byo-ack] withdrawal failed:", "Error");
+  });
+
+  it("withdraws at startup when the configured set differs", async () => {
+    installStore({ [ACK_KEY]: ANTHROPIC_ACK });
+    process.env.CNA_BYO_AI_PROVIDERS = '["anthropic","openai"]';
+    await expect(withdrawByoAckForChangedProviders()).resolves.toBe(true);
+    expect(rows.has(ACK_KEY)).toBe(false);
+  });
+
+  it("withdraws at startup when BYO is switched off (saas mode)", async () => {
+    installStore({ [ACK_KEY]: ANTHROPIC_ACK });
+    process.env.CNA_AI_MODE = "saas";
+    await expect(withdrawByoAckForChangedProviders()).resolves.toBe(true);
+    expect(rows.has(ACK_KEY)).toBe(false);
+  });
+
+  it("keeps the ack at startup when the set is unchanged", async () => {
+    installStore({ [ACK_KEY]: ANTHROPIC_ACK });
+    await expect(withdrawByoAckForChangedProviders()).resolves.toBe(false);
+    expect(appSetting.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it("withdraws nothing at startup when the provider configuration is invalid", async () => {
+    installStore({ [ACK_KEY]: ANTHROPIC_ACK });
+    process.env.CNA_BYO_AI_PROVIDERS = '["not-a-provider"]';
+    await expect(withdrawByoAckForChangedProviders()).rejects.toThrow();
+    expect(rows.has(ACK_KEY)).toBe(true);
   });
 });

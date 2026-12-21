@@ -213,12 +213,13 @@ describe("assertAiEngineReady preflight (CORE #179, M-1)", () => {
   });
 
   it("refuses when the acknowledged provider has no stored key", async () => {
-    mocks.getAcknowledgedByoKeyBlob.mockResolvedValue({ ack: ACK, encryptedKey: KEY_BLOB });
-    mocks.getByoCredentialPresence.mockResolvedValue({
-      anthropic: { configured: false, hint: null, model: null },
-      openai: { configured: false, hint: null, model: null },
-    });
-    await expect(assertAiEngineReady()).rejects.toBeInstanceOf(AiEngineUnavailableError);
+    // The provider stays configured (default presence): the refusal must come
+    // from the ack snapshot carrying no key blob, not from engine selection.
+    mocks.getAcknowledgedByoKeyBlob.mockResolvedValue({ ack: ACK, encryptedKey: null });
+    const refusal = assertAiEngineReady();
+    await expect(refusal).rejects.toBeInstanceOf(AiEngineUnavailableError);
+    await expect(refusal).rejects.toThrow("Anthropic API key is not configured.");
+    expect(mocks.getAcknowledgedByoKeyBlob).toHaveBeenCalledWith("anthropic");
     expect(mocks.decryptByoApiKey).not.toHaveBeenCalled();
   });
 

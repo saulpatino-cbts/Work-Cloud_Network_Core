@@ -234,6 +234,67 @@ def _byo_credential_version(settings: dict[str, str], providers: tuple[str, ...]
     ).hexdigest()
 
 
+def _byo_ack_provider_set_changed(raw: str | None, providers: tuple[str, ...]) -> bool:
+    """True when ``raw`` is an ack with a well-formed provider list that is not
+    the current set (compared as _byo_data_egress_acknowledged() does). An
+    unparsable ack is not "changed": it never validates anyway. Must agree with
+    apps/cna-web/lib/ai-byo-credentials.ts byoAckProviderSetChanged(); both test
+    suites pin the same vectors."""
+    if not raw or not raw.strip():
+        return False
+    try:
+        ack = json.loads(raw)
+    except ValueError:
+        return False
+    if not isinstance(ack, dict):
+        return False
+    acked = ack.get("providers")
+    if not isinstance(acked, list) or not all(isinstance(item, str) for item in acked):
+        return False
+    return sorted(acked) != sorted(set(providers))
+
+
+def withdraw_byo_ack_for_changed_providers(providers: tuple[str, ...]) -> bool:
+    """Delete the ack row when its provider list is not ``providers`` (CORE #179,
+    PR #305 review), so a provider change is a durable withdrawal: A -> A+B -> A
+    does not bring the A ack back. Guarded by the value and updatedAt just read,
+    so an ack recorded or rebound in between is never deleted. Returns whether
+    a row was deleted. Mirrors the web tier's withdrawAckRowIfProvidersChanged()."""
+    if not DATABASE_URL:
+        return False
+    with _get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                'SELECT value, "updatedAt" FROM "AppSetting" WHERE key = %s',
+                (BYO_DATA_EGRESS_ACK_KEY,),
+            )
+            row = cur.fetchone()
+            if not row or not _byo_ack_provider_set_changed(row["value"], providers):
+                return False
+            cur.execute(
+                'DELETE FROM "AppSetting" WHERE key = %s AND value = %s AND "updatedAt" = %s',
+                (BYO_DATA_EGRESS_ACK_KEY, row["value"], row["updatedAt"]),
+            )
+            deleted = cur.rowcount > 0
+    if deleted:
+        logger.warning("BYO data-egress acknowledgement withdrawn: the enabled providers changed")
+    return deleted
+
+
+def withdraw_byo_ack_on_startup() -> bool:
+    """Startup check (main.py lifespan): withdraw an ack recorded for another
+    provider set, so a provider change withdraws it even if no chat reads it
+    before a revert. saas mode has no BYO providers. Best effort: an invalid
+    CNA_BYO_AI_PROVIDERS or a database error withdraws nothing and is logged
+    by class name only."""
+    try:
+        providers = configured_byo_ai_providers() if resolve_ai_mode() == MODE_BYO_API else ()
+        return withdraw_byo_ack_for_changed_providers(providers)
+    except Exception as exc:  # noqa: BLE001 — never blocks startup
+        logger.warning("BYO ack startup provider check skipped (%s)", type(exc).__name__)
+        return False
+
+
 def _byo_data_egress_acknowledged(settings: dict[str, str], providers: tuple[str, ...]) -> bool:
     """True when the ack row holds what the web tier writes: a JSON object
     with a non-empty actorId and acknowledgedAt, a provider list equal to
@@ -276,6 +337,14 @@ def _load_byo_credentials(
     if requested_providers != configured_providers:
         raise ChatConfigError("BYO provider configuration must match CNA_BYO_AI_PROVIDERS.")
     if not _byo_data_egress_acknowledged(settings, configured_providers):
+        # Observed a provider change: withdraw durably, not just for this request.
+        if _byo_ack_provider_set_changed(
+            settings.get(BYO_DATA_EGRESS_ACK_KEY), configured_providers
+        ):
+            try:
+                withdraw_byo_ack_for_changed_providers(configured_providers)
+            except Exception as exc:  # noqa: BLE001 — the refusal below stands either way
+                logger.warning("BYO ack withdrawal failed (%s)", type(exc).__name__)
         raise ChatConfigError(BYO_DATA_EGRESS_ACK_REQUIRED_MESSAGE)
     keys = {
         provider: (

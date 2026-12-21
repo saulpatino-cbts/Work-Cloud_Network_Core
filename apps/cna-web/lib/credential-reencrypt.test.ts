@@ -482,6 +482,74 @@ describe("re-encryption keeps a valid BYO data-egress acknowledgement (CORE #179
     expect(again.fields[2]).toMatchObject({ rewritten: 1, conflicts: 0 });
     expect(ackOf(settings).credentialVersion).toBe(byoCredentialVersion(PROVIDERS, blobsOf(settings)));
   });
+
+  it("keeps the ack valid when two BYO keys are rewritten in one run", async () => {
+    const { creds, settings } = seed();
+    settings.find((r) => r.key === "ai.byo.openai.apiKey")!.value = crypto.encrypt("sk-openai-fixture");
+    settings.push(ackRow(settings, byoCredentialVersion(PROVIDERS, blobsOf(settings))));
+    const ackBefore = ackOf(settings);
+    setKeys(NEW_KEY, OLD_KEY);
+    const db = fakeDb(creds, settings);
+
+    const report = await reencryptStoredCredentials(db as unknown as ReencryptDb, cipher, { apply: true });
+
+    expect(report.fields[2]).toMatchObject({ rewritten: 2, conflicts: 0 });
+    expect(db.$transaction).toHaveBeenCalledTimes(2);
+    // Bound to both rewritten blobs: the second rebind saw the first one's write.
+    expect(ackOf(settings).credentialVersion).toBe(byoCredentialVersion(PROVIDERS, blobsOf(settings)));
+    expect({ ...ackOf(settings), credentialVersion: null }).toEqual({ ...ackBefore, credentialVersion: null });
+  });
+
+  it("leaves an ack that does not cover the rewritten provider untouched", async () => {
+    const { creds, settings } = seed();
+    const openaiOnly: ByoProvider[] = ["openai"];
+    const ack = ackRow(settings, byoCredentialVersion(openaiOnly, blobsOf(settings)));
+    ack.value = JSON.stringify({ ...JSON.parse(ack.value), providers: openaiOnly });
+    settings.push(ack);
+    const ackValue = ack.value;
+    setKeys(NEW_KEY, OLD_KEY);
+    const db = fakeDb(creds, settings);
+
+    const report = await reencryptStoredCredentials(db as unknown as ReencryptDb, cipher, { apply: true });
+
+    expect(report.fields[2]).toMatchObject({ rewritten: 1, conflicts: 0 });
+    expect(settings.find((r) => r.key === BYO_DATA_EGRESS_ACK_KEY)!.value).toBe(ackValue);
+    // Still valid: the openai blob it is bound to was not rewritten.
+    expect(ackOf(settings).credentialVersion).toBe(byoCredentialVersion(openaiOnly, blobsOf(settings)));
+  });
+
+  it("leaves an unparsable ack untouched and still rewrites the key", async () => {
+    const { creds, settings } = seed();
+    settings.push({ key: BYO_DATA_EGRESS_ACK_KEY, value: "not json", updatedAt: T0 });
+    const keyBefore = settings[0].value;
+    setKeys(NEW_KEY, OLD_KEY);
+    const db = fakeDb(creds, settings);
+
+    const report = await reencryptStoredCredentials(db as unknown as ReencryptDb, cipher, { apply: true });
+
+    expect(report.fields[2]).toMatchObject({ rewritten: 1, conflicts: 0 });
+    expect(settings[0].value).not.toBe(keyBefore);
+    expect(settings.find((r) => r.key === BYO_DATA_EGRESS_ACK_KEY)).toEqual({
+      key: BYO_DATA_EGRESS_ACK_KEY,
+      value: "not json",
+      updatedAt: T0,
+    });
+  });
+
+  it("a dry run opens no transaction and leaves the ack alone", async () => {
+    const { creds, settings } = seed();
+    settings.push(ackRow(settings, byoCredentialVersion(PROVIDERS, blobsOf(settings))));
+    const before = JSON.stringify(settings);
+    setKeys(NEW_KEY, OLD_KEY);
+    const db = fakeDb(creds, settings);
+
+    const report = await reencryptStoredCredentials(db as unknown as ReencryptDb, cipher, { apply: false });
+
+    expect(report.fields[2]).toMatchObject({ stale: 1, rewritten: 0 });
+    expect(db.$transaction).not.toHaveBeenCalled();
+    expect(db.appSetting.updateMany).not.toHaveBeenCalled();
+    expect(JSON.stringify(settings)).toBe(before);
+  });
 });
 
 describe("ENCRYPTED_FIELDS covers every encrypted store", () => {

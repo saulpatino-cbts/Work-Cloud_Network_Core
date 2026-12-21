@@ -417,3 +417,190 @@ def test_saas_chat_is_not_gated_by_ack(monkeypatch):
 
     assert response["answer"] == "ok"
     assert captured["byo_keys"] == {}
+
+
+# Provider-change withdrawal vectors (PR #305 review), pinned verbatim in
+# lib/ai-byo-credentials.test.ts: (ack value, current providers, changed?).
+PROVIDER_CHANGE_VECTORS = [
+    pytest.param('{"providers":["anthropic"]}', ("anthropic",), False, id="same set"),
+    pytest.param(
+        '{"providers":["openai","anthropic"]}',
+        ("anthropic", "openai"),
+        False,
+        id="same set any order",
+    ),
+    pytest.param('{"providers":["anthropic"]}', ("anthropic", "openai"), True, id="provider added"),
+    pytest.param(
+        '{"providers":["anthropic","openai"]}', ("anthropic",), True, id="provider removed"
+    ),
+    pytest.param('{"providers":["anthropic"]}', (), True, id="byo disabled"),
+    pytest.param("not json", ("anthropic",), False, id="unparsable"),
+    pytest.param('{"providers":"anthropic"}', ("anthropic",), False, id="malformed providers"),
+    pytest.param("", ("anthropic",), False, id="no ack"),
+]
+
+
+@pytest.mark.parametrize(("ack", "providers", "changed"), PROVIDER_CHANGE_VECTORS)
+def test_provider_change_vectors_match_the_web_tier(ack, providers, changed):
+    assert chat_router._byo_ack_provider_set_changed(ack, providers) is changed
+
+
+class _AppSettingStore:
+    """In-memory AppSetting table honouring the SQL the chat router issues."""
+
+    def __init__(self, rows: dict[str, str]):
+        self.rows = {key: {"value": value, "updatedAt": 1} for key, value in rows.items()}
+        self.deletes: list[tuple] = []
+
+    def install(self, monkeypatch):
+        store = self
+
+        class Cursor:
+            rowcount = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def execute(self, query, params):
+                self._result = []
+                if query.startswith('SELECT key, value FROM "AppSetting" WHERE key = ANY'):
+                    self._result = [
+                        {"key": key, "value": store.rows[key]["value"]}
+                        for key in params[0]
+                        if key in store.rows
+                    ]
+                elif query.startswith('SELECT value, "updatedAt"'):
+                    row = store.rows.get(params[0])
+                    self._result = [dict(row)] if row else []
+                elif query.startswith('DELETE FROM "AppSetting"'):
+                    store.deletes.append(params)
+                    key, value, updated_at = params
+                    row = store.rows.get(key)
+                    self.rowcount = 0
+                    if row and row["value"] == value and row["updatedAt"] == updated_at:
+                        del store.rows[key]
+                        self.rowcount = 1
+                else:
+                    pytest.fail(f"unexpected SQL: {query}")
+
+            def fetchall(self):
+                return self._result
+
+            def fetchone(self):
+                return self._result[0] if self._result else None
+
+        class Connection:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def cursor(self):
+                return Cursor()
+
+        monkeypatch.setattr(chat_router, "DATABASE_URL", "postgresql://test")
+        monkeypatch.setattr(chat_router.db, "connection", lambda _url: Connection())
+
+
+def _chat_credentials(monkeypatch, providers: list[str]):
+    monkeypatch.setenv("CNA_BYO_AI_PROVIDERS", json.dumps(providers))
+    configured = chat_router.configured_byo_ai_providers()
+    settings = chat_router._load_ai_settings(configured)
+    return chat_router._load_byo_credentials(settings, configured)
+
+
+def test_provider_change_round_trip_does_not_restore_the_ack(monkeypatch):
+    """A -> A+B -> A: reverting the provider set must not revive the A ack."""
+    monkeypatch.setenv("CNA_AI_MODE", "byo-api")
+    monkeypatch.setattr(chat_router, "decrypt", lambda _blob: "plain")
+    store = _AppSettingStore(
+        {
+            "ai.byo.anthropic.apiKey": STORED_CIPHERTEXT,
+            chat_router.BYO_DATA_EGRESS_ACK_KEY: ACK_VALUE,
+        }
+    )
+    store.install(monkeypatch)
+
+    keys, _models = _chat_credentials(monkeypatch, ["anthropic"])
+    assert keys == {"anthropic": "plain"}
+
+    with pytest.raises(chat_router.ChatConfigError, match="admin acknowledges"):
+        _chat_credentials(monkeypatch, ["anthropic", "openai"])
+    assert chat_router.BYO_DATA_EGRESS_ACK_KEY not in store.rows
+
+    with pytest.raises(chat_router.ChatConfigError, match="admin acknowledges"):
+        _chat_credentials(monkeypatch, ["anthropic"])
+
+
+def test_withdrawal_is_guarded_by_the_value_and_updated_at_read(monkeypatch):
+    """An ack re-recorded between the read and the delete is not deleted."""
+    store = _AppSettingStore({chat_router.BYO_DATA_EGRESS_ACK_KEY: ACK_VALUE})
+    store.install(monkeypatch)
+    original_fetchone_rows = dict(store.rows[chat_router.BYO_DATA_EGRESS_ACK_KEY])
+    # Simulate a concurrent re-record: the row changes after the SELECT.
+    real_connection = chat_router.db.connection
+
+    def racing_connection(url):
+        conn = real_connection(url)
+        real_cursor = conn.cursor
+
+        def cursor():
+            cur = real_cursor()
+            real_fetchone = cur.fetchone
+
+            def fetchone():
+                row = real_fetchone()
+                store.rows[chat_router.BYO_DATA_EGRESS_ACK_KEY] = {
+                    "value": _ack(["anthropic", "openai"], "v2"),
+                    "updatedAt": 2,
+                }
+                return row
+
+            cur.fetchone = fetchone
+            return cur
+
+        conn.cursor = cursor
+        return conn
+
+    monkeypatch.setattr(chat_router.db, "connection", racing_connection)
+
+    assert chat_router.withdraw_byo_ack_for_changed_providers(("anthropic", "openai")) is False
+    assert store.deletes == [
+        (chat_router.BYO_DATA_EGRESS_ACK_KEY, original_fetchone_rows["value"], 1)
+    ]
+    assert chat_router.BYO_DATA_EGRESS_ACK_KEY in store.rows
+
+
+def test_startup_withdraws_an_ack_for_another_provider_set(monkeypatch):
+    monkeypatch.setenv("CNA_AI_MODE", "byo-api")
+    monkeypatch.setenv("CNA_BYO_AI_PROVIDERS", '["anthropic","openai"]')
+    store = _AppSettingStore({chat_router.BYO_DATA_EGRESS_ACK_KEY: ACK_VALUE})
+    store.install(monkeypatch)
+
+    assert chat_router.withdraw_byo_ack_on_startup() is True
+    assert chat_router.BYO_DATA_EGRESS_ACK_KEY not in store.rows
+
+
+def test_startup_keeps_an_ack_for_the_current_provider_set(monkeypatch):
+    monkeypatch.setenv("CNA_AI_MODE", "byo-api")
+    monkeypatch.setenv("CNA_BYO_AI_PROVIDERS", '["anthropic"]')
+    store = _AppSettingStore({chat_router.BYO_DATA_EGRESS_ACK_KEY: ACK_VALUE})
+    store.install(monkeypatch)
+
+    assert chat_router.withdraw_byo_ack_on_startup() is False
+    assert store.deletes == []
+
+
+def test_startup_with_invalid_provider_config_withdraws_nothing(monkeypatch, caplog):
+    monkeypatch.setenv("CNA_AI_MODE", "byo-api")
+    monkeypatch.setenv("CNA_BYO_AI_PROVIDERS", '["not-a-provider"]')
+    store = _AppSettingStore({chat_router.BYO_DATA_EGRESS_ACK_KEY: ACK_VALUE})
+    store.install(monkeypatch)
+
+    assert chat_router.withdraw_byo_ack_on_startup() is False
+    assert chat_router.BYO_DATA_EGRESS_ACK_KEY in store.rows
+    assert "not-a-provider" not in caplog.text

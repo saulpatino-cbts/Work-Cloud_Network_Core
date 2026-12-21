@@ -440,6 +440,28 @@ export class AiProviderRefusalError extends Error {
   }
 }
 
+/**
+ * The provider returned no text: a missing choice, null content, or only
+ * whitespace (PR #305 review). Handled exactly like a refusal, which it
+ * extends: "" would parse as "no findings" and let a replace-style run delete
+ * the existing AI findings. The message names the provider and a fixed reason
+ * only.
+ */
+export class AiEmptyCompletionError extends AiProviderRefusalError {
+  constructor(provider: string) {
+    super(provider, "empty completion");
+    this.message = `${provider} returned an empty completion.`;
+  }
+}
+
+/** Provider name used in completion errors; never configuration detail. */
+const COMPLETION_PROVIDER_LABEL: Record<AiEngineId, string> = {
+  anthropic: "Anthropic",
+  openai: "OpenAI",
+  bedrock: "Amazon Bedrock",
+  "azure-openai": "Azure OpenAI",
+};
+
 type OpenAiStyleChoice = {
   finish_reason?: string | null;
   message?: { content?: string | null; refusal?: string | null } | null;
@@ -642,14 +664,21 @@ function byoApiKey(engine: ByoProvider, encryptedKey: string | null): string {
 export async function generateAiCompletion(options: AiCompletionOptions): Promise<string> {
   const { engine, byo, encryptedKey } = await resolveReadyEngine();
 
+  let text: string;
   switch (engine) {
     case "anthropic":
-      return completeWithAnthropic(options, byo, byoApiKey(engine, encryptedKey));
+      text = await completeWithAnthropic(options, byo, byoApiKey(engine, encryptedKey));
+      break;
     case "openai":
-      return completeWithOpenAi(options, byo, byoApiKey(engine, encryptedKey));
+      text = await completeWithOpenAi(options, byo, byoApiKey(engine, encryptedKey));
+      break;
     case "bedrock":
-      return completeWithBedrock(options);
+      text = await completeWithBedrock(options);
+      break;
     default:
-      return completeWithAzure(options);
+      text = await completeWithAzure(options);
   }
+  // Central for every provider: a blank answer is a failure, never "".
+  if (!text.trim()) throw new AiEmptyCompletionError(COMPLETION_PROVIDER_LABEL[engine]);
+  return text;
 }

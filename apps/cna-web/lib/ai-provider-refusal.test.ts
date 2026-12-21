@@ -56,8 +56,8 @@ vi.mock("@/lib/engagement-authz", () => ({
 vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: vi.fn().mockResolvedValue(true) }));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
 
-import { AiProviderRefusalError, generateAiCompletion } from "./ai-engine";
-import { analyzeEngagement } from "./openai";
+import { AiEmptyCompletionError, AiProviderRefusalError, generateAiCompletion } from "./ai-engine";
+import { analyzeEngagement, generateDeliverableContent } from "./openai";
 import { runAllAnalysis } from "../app/(dashboard)/engagements/[id]/analysis/actions";
 import { runAllComplianceChecks } from "../app/(dashboard)/engagements/[id]/documents/actions";
 
@@ -132,5 +132,84 @@ describe("provider refusals reject instead of returning empty text (PR #305 revi
     expect(result.success).toBeUndefined();
     expect(result.error).toBeTruthy();
     expect(mocks.findingCreateMany).not.toHaveBeenCalled();
+  });
+});
+
+// PR #305 review: a missing choice, null content or whitespace-only text used
+// to succeed as "", which analyzeEngagement parsed as zero findings. A blank
+// completion now rejects centrally in generateAiCompletion, like a refusal.
+describe("blank completions reject like a refusal (PR #305 review)", () => {
+  const ANTHROPIC_EMPTY = { stop_reason: "end_turn", content: [] };
+
+  it.each([
+    ["no content blocks", ANTHROPIC_EMPTY],
+    ["whitespace-only text", { stop_reason: "end_turn", content: [{ type: "text", text: " \n\t " }] }],
+    ["only non-text blocks", { stop_reason: "end_turn", content: [{ type: "tool_use", id: "t", name: "n", input: {} }] }],
+  ])("Anthropic %s", async (_name, response) => {
+    mocks.anthropicCreate.mockResolvedValue(response);
+    const error = await generateAiCompletion(OPTIONS).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(AiEmptyCompletionError);
+    expect(error).toBeInstanceOf(AiProviderRefusalError);
+    expect((error as Error).message).toBe("Anthropic returned an empty completion.");
+  });
+
+  it.each([
+    ["missing choice", { choices: [] }],
+    ["null content", { choices: [{ finish_reason: "stop", message: { content: null } }] }],
+    ["missing message", { choices: [{ finish_reason: "stop", message: null }] }],
+    ["whitespace content", { choices: [{ finish_reason: "stop", message: { content: "   " } }] }],
+  ])("OpenAI %s", async (_name, response) => {
+    useProvider("openai");
+    mocks.openAiCreate.mockResolvedValue(response);
+    const error = await generateAiCompletion(OPTIONS).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(AiEmptyCompletionError);
+    expect((error as Error).message).toBe("OpenAI returned an empty completion.");
+  });
+
+  it("a completion with surrounding whitespace keeps its text unchanged", async () => {
+    mocks.anthropicCreate.mockResolvedValue({ stop_reason: "end_turn", content: [{ type: "text", text: " ok\n" }] });
+    await expect(generateAiCompletion(OPTIONS)).resolves.toBe(" ok\n");
+  });
+
+  it("analyzeEngagement rejects rather than resolving to no findings", async () => {
+    mocks.anthropicCreate.mockResolvedValue(ANTHROPIC_EMPTY);
+    await expect(
+      analyzeEngagement({ topologyJson: null, documents: [{ fileName: "a.txt", text: "x" }], existingFindings: [], focus: "general" }),
+    ).rejects.toBeInstanceOf(AiEmptyCompletionError);
+  });
+
+  it("runAllAnalysis keeps the existing AI findings when every focus is empty", async () => {
+    mocks.anthropicCreate.mockResolvedValue(ANTHROPIC_EMPTY);
+
+    const result = await runAllAnalysis(null, form());
+
+    expect(result.success).toBeUndefined();
+    expect(result.error).toMatch(/analysis types failed/);
+    expect(mocks.transaction).not.toHaveBeenCalled();
+    expect(mocks.findingDeleteMany).not.toHaveBeenCalled();
+  });
+
+  it("runAllComplianceChecks reports a failure, not a successful run with zero findings", async () => {
+    useProvider("openai");
+    mocks.openAiCreate.mockResolvedValue({ choices: [] });
+
+    const result = await runAllComplianceChecks(null, form());
+
+    expect(result.success).toBeUndefined();
+    expect(result.error).toBeTruthy();
+    expect(mocks.findingCreateMany).not.toHaveBeenCalled();
+  });
+
+  it("a deliverable is not generated from an empty completion", async () => {
+    mocks.anthropicCreate.mockResolvedValue(ANTHROPIC_EMPTY);
+    await expect(
+      generateDeliverableContent({
+        type: "EXECUTIVE_SUMMARY",
+        clientOrg: "Example Org",
+        engagementName: "Example",
+        title: "Summary",
+        findings: [],
+      } as unknown as Parameters<typeof generateDeliverableContent>[0]),
+    ).rejects.toBeInstanceOf(AiEmptyCompletionError);
   });
 });

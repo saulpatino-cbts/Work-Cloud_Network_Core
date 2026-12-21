@@ -106,8 +106,10 @@ export function SpHelpModal({ cloud = "azure" }: { cloud?: ApplianceCloud }) {
                     <span className="font-medium">Appliance identity</span> (AWS-hosted appliance,
                     recommended): the caller is the appliance&apos;s ECS task role, so no key is stored. Put
                     that role&apos;s ARN (from the appliance administrator) as the trust policy&apos;s
-                    principal and require an <code>sts:ExternalId</code> condition; enter the same external
-                    ID here. The management-account role also needs <code>organizations:ListAccounts</code>.
+                    principal. The form generates this connection&apos;s external ID and shows it read-only;
+                    copy that value into the trust policy as a <code>StringEquals</code> condition on{" "}
+                    <code>sts:ExternalId</code>, exactly as shown. The management-account role also needs{" "}
+                    <code>organizations:ListAccounts</code>.
                   </li>
                   <li>
                     <span className="font-medium">Access key</span> (Azure-hosted appliance, or fallback):

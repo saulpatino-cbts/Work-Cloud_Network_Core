@@ -1152,6 +1152,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     generated external ID: no `StringLike`, no wildcard, no list of values. The probes are
     a heuristic: they cannot detect every partial wildcard (such as `cna-*-0*`) or a
     multi-value list.
+  - **The appliance-identity cloud gate is a direct comparison in the web tier.**
+    `applianceCloudIsAws` and `serverApplianceCloud` compare `CNA_APPLIANCE_CLOUD`, trimmed,
+    with `aws` case-sensitively instead of going through the general AI-engine normaliser,
+    and the Connections page uses the same rule to decide whether the form offers appliance
+    identity. `AWS` and `Aws` were already refused; this keeps it so if that normaliser
+    changes. The help dialog now says to copy the generated, read-only external ID into the
+    trust policy's `StringEquals` condition, not to enter one.
   - **IAM role paths follow IAM's rule** (printable ASCII, `/`-delimited, at most 512
     characters; `*` and `?` still refused) in both tiers, pinned by new shared vectors.
   - **Access-key and CLI configurations keep their member-role behaviour.** With a pathed

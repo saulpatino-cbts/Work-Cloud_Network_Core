@@ -12,7 +12,7 @@
 // appliance's CNA_APPLIANCE_CLOUD — never from what the browser claims it can
 // do. A mismatch is refused; nothing falls back from one mode to the other.
 // The API (cna/core/auth.py) enforces the same rules again.
-import { normalizeApplianceCloud, type ApplianceCloud } from "@/lib/ai-engine-rules";
+import type { ApplianceCloud } from "@/lib/ai-engine-rules";
 
 export const AWS_AUTH_MODES = ["ACCESS_KEY", "APPLIANCE_IDENTITY"] as const;
 export type AwsAuthModeValue = (typeof AWS_AUTH_MODES)[number];
@@ -26,16 +26,19 @@ export function isAwsAuthMode(value: unknown): value is AwsAuthModeValue {
   return typeof value === "string" && (AWS_AUTH_MODES as readonly string[]).includes(value);
 }
 
-// The appliance's own cloud, read on the server only.
+// The appliance's own cloud, read on the server only. Decided by
+// applianceCloudIsAws, not by the general AI-engine normaliser, so the gate
+// for APPLIANCE_IDENTITY cannot drift with that helper's rules (PR #307).
 export function serverApplianceCloud(): ApplianceCloud {
-  return normalizeApplianceCloud(process.env.CNA_APPLIANCE_CLOUD);
+  return applianceCloudIsAws(process.env.CNA_APPLIANCE_CLOUD) ? APPLIANCE_IDENTITY_CLOUD : "azure";
 }
 
 // True only for the exact contract value `aws` after trim, case-sensitive —
 // the same rule as appliance_cloud_is_aws in cna/core/auth.py, pinned for both
-// tiers by tests/fixtures/aws_credential_vectors.json.
+// tiers by tests/fixtures/aws_credential_vectors.json. A direct comparison:
+// "AWS", "Aws" and "aws-us-gov" are refused.
 export function applianceCloudIsAws(raw: string | null | undefined): boolean {
-  return normalizeApplianceCloud(raw) === APPLIANCE_IDENTITY_CLOUD;
+  return (raw ?? "").trim() === APPLIANCE_IDENTITY_CLOUD;
 }
 
 // ─── Shared strict validators (mirror cna/core/auth.py) ─────────────────────

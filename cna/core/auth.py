@@ -171,8 +171,8 @@ class CredentialSourceError(CNABaseError):
 def appliance_cloud_is_aws(env: Mapping[str, str] | None = None) -> bool:
     """True only when ``CNA_APPLIANCE_CLOUD``, trimmed, is exactly ``aws``.
 
-    The same rule as the web tier (``normalizeApplianceCloud`` in
-    ``apps/cna-web/lib/ai-engine-rules.ts``: JavaScript's trim, then compare
+    The same rule as the web tier (``applianceCloudIsAws`` in
+    ``apps/cna-web/lib/aws-auth-mode.ts``: JavaScript's trim, then compare
     case-sensitively with the contract value), pinned by
     ``tests/fixtures/aws_credential_vectors.json`` so the two tiers can never
     disagree about which appliance may use its own identity. ``AWS`` or

@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `scripts/ci/cosign_pin_manifest.py` names the agreed `COSIGN_VERSION` (v3.1.6)
   and the eight files that carry it: two here and three in each appliance.
   `tests/unit/test_cosign_pin_manifest.py` turns red on a core bump that skips the
-  manifest, on a pin in any other workflow, and on a literal `cosign-release:`.
+  manifest, on a pin in any other workflow, on a duplicate `COSIGN_VERSION` key, and on a `cosign-installer` step whose `cosign-release:` is a literal or missing.
   `--sibling <checkout>` reads an appliance's last-fetched `origin/main`. It requires
   `origin` to be exactly that appliance, prints the commit it read, and applies the
   same rules to every workflow there. It is a local step, deliberately not a CI fetch.

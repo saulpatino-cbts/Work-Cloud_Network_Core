@@ -99,23 +99,66 @@ def _walk(node: Any, key: str) -> list[Any]:
     return found
 
 
+def _steps(node: Any) -> list[dict]:
+    """Every mapping with a `uses:` key, at any depth."""
+    found: list[dict] = []
+    if isinstance(node, dict):
+        if "uses" in node:
+            found.append(node)
+        for v in node.values():
+            found.extend(_steps(v))
+    elif isinstance(node, list):
+        for item in node:
+            found.extend(_steps(item))
+    return found
+
+
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """SafeLoader that refuses a repeated key: PyYAML otherwise keeps the last one,
+    so `COSIGN_VERSION: v2.0.0` followed by `COSIGN_VERSION: v3.1.6` would read as
+    agreeing."""
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
+        seen: set[Any] = set()
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=deep)  # type: ignore[arg-type]
+            if key in seen:
+                raise yaml.constructor.ConstructorError(
+                    None, None, f"duplicate key {key!r}", key_node.start_mark
+                )
+            seen.add(key)
+        return super().construct_mapping(node, deep=deep)
+
+
 def scan(label: str, text: str) -> tuple[list[str], list[str]]:
     """(COSIGN_VERSION values, problems) for one workflow, read as YAML.
 
     Every `COSIGN_VERSION` key at any depth counts: the AWS 320 pin that drifted
-    sat in a job's `env`, not the workflow's. A literal `cosign-release:` input is
-    a problem wherever it appears, because it bypasses the pin altogether.
+    sat in a job's `env`, not the workflow's. Every `sigstore/cosign-installer`
+    step must take `cosign-release: ${{ env.COSIGN_VERSION }}`: a literal, or no
+    input at all (the action's own default), bypasses the pin altogether.
     """
     try:
-        document = yaml.safe_load(text)
+        document = yaml.load(text, Loader=_UniqueKeyLoader)  # noqa: S506 - a SafeLoader subclass
     except yaml.YAMLError as error:
-        return [], [f"{label}: not valid YAML ({error.__class__.__name__}); cannot read its pins"]
+        return [], [f"{label}: not valid YAML ({error}); cannot read its pins"]
     pins = [str(value) for value in _walk(document, "COSIGN_VERSION")]
     problems = [
         f"{label}: cosign-release is {value!r}, not {_INSTALLER_INPUT}"
         for value in _walk(document, "cosign-release")
         if value != _INSTALLER_INPUT
     ]
+    for step in _steps(document):
+        uses = step.get("uses")
+        with_ = step.get("with")
+        if (
+            isinstance(uses, str)
+            and uses.startswith("sigstore/cosign-installer@")
+            and not (isinstance(with_, dict) and "cosign-release" in with_)
+        ):
+            problems.append(
+                f"{label}: {uses} has no cosign-release input, so it installs its own default"
+            )
     return pins, problems
 
 
@@ -204,12 +247,20 @@ def verify_sibling(sibling: Path, ref: str = "origin/main") -> tuple[list[str], 
         revision = _git(sibling, "log", "-1", "--format=%H %cI", f"{ref}^{{commit}}", "--").strip()
     except subprocess.CalledProcessError:
         return [f"{sibling}: ref {ref!r} does not resolve to a commit"], ""
-    names = _git(sibling, "ls-tree", "--name-only", f"{ref}:.github/workflows").split()
+    try:
+        listing = _git(sibling, "ls-tree", "--name-only", f"{ref}:.github/workflows")
+    except subprocess.CalledProcessError:
+        return [f"{repo}: no .github/workflows at {ref}"], f"{repo} {ref} = {revision}"
+    names = listing.splitlines()
     present = {f".github/workflows/{name}" for name in names if name.endswith(_WORKFLOW_SUFFIXES)}
     listed = _listed(repo)
     problems = [f"{repo}:{path}: not found at {ref}" for path in sorted(listed - present)]
     for path in sorted(present):
-        text = _git(sibling, "show", f"{ref}:{path}")
+        try:
+            text = _git(sibling, "show", f"{ref}:{path}")
+        except subprocess.CalledProcessError:
+            problems.append(f"{repo}:{path}: cannot be read at {ref}")
+            continue
         problems.extend(check_file(f"{repo}:{path}@{ref}", text, listed=path in listed))
     return problems, f"{repo} {ref} = {revision}"
 

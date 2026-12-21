@@ -98,6 +98,23 @@ def test_an_unlisted_pin_is_red(tmp_path: Path, name: str) -> None:
     ]
 
 
+def test_an_installer_without_the_pinned_input_is_red(tmp_path: Path) -> None:
+    step = "jobs:\n  x:\n    steps:\n      - uses: sigstore/cosign-installer@abc\n"
+    workflows = _workflows(tmp_path, _core(**{"200-build-images.yml": _pin(RELEASE) + step}))
+    problems = manifest.verify_local(workflows)
+    assert problems == [
+        "200-build-images.yml: sigstore/cosign-installer@abc has no cosign-release input, "
+        "so it installs its own default"
+    ]
+
+
+def test_a_duplicate_key_cannot_hide_a_drifted_pin(tmp_path: Path) -> None:
+    text = "env:\n  COSIGN_VERSION: v2.0.0\n  COSIGN_VERSION: " + RELEASE + "\n"
+    workflows = _workflows(tmp_path, _core(**{"200-build-images.yml": text}))
+    problems = manifest.verify_local(workflows)
+    assert any("duplicate key 'COSIGN_VERSION'" in p for p in problems), problems
+
+
 def _git(repo: Path, *args: str) -> None:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, env=env)
@@ -175,6 +192,12 @@ def test_a_ref_that_does_not_resolve_is_one_clear_failure(tmp_path: Path) -> Non
     sibling = _appliance(tmp_path, _url(manifest.AWS), _sites(manifest.AWS))
     problems, _ = manifest.verify_sibling(sibling, ref="nope")
     assert problems == [f"{sibling}: ref 'nope' does not resolve to a commit"]
+
+
+def test_a_sibling_without_workflows_is_reported_not_raised(tmp_path: Path) -> None:
+    sibling = _appliance(tmp_path, _url(manifest.AZURE), {})
+    problems, _ = manifest.verify_sibling(sibling, ref="main")
+    assert problems == [f"{manifest.AZURE}: no .github/workflows at main"]
 
 
 def test_a_path_that_is_not_a_checkout_is_refused(tmp_path: Path) -> None:

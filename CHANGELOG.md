@@ -11,6 +11,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Pages, reports and exports redact provider text stored before CORE #312
+  (CORE #319).** Rows a discovery run wrote before CORE #312 can still hold raw
+  AWS / Azure error text (account and subscription ids, ARNs, request ids,
+  resource paths) in a topology `block_reason` or a blocked-subscription
+  finding's description. Those rows are now redacted when rendered, not
+  migrated. A legacy blocked finding is shown as fixed text naming at most its
+  category ("see the discovery logs" otherwise). That applies on the findings
+  page, which sanitizes on the server so the raw text never reaches the client;
+  on the report, executive and technical presentation, traffic, finops and
+  resilience pages; and in the encyclopedia report, the technical report and
+  the Obsidian vault export. The inventory shows a legacy free-text
+  `block_reason` as fixed authorization advice where one applies and as
+  "Discovery was blocked; see the discovery logs." otherwise, instead of its
+  first line. Category-format reasons, blocked findings written since CORE
+  #316 and all other findings render unchanged. The executive report, the HTML
+  preview, the `finding_detail.j2` card and the PPTX deck show an observed fact
+  through the same `finding_display` filter, whatever produced the report. A
+  blocked description is shown as is only when it is exactly one the API
+  writes, rebuilt from its fixed fields (`tests/fixtures/blocked_finding_descriptions.json`
+  pins the web and Python checks to the same strings), not when it merely starts
+  and ends like one. Discovery job rows are redacted too: the connections page
+  and `GET /api/discovery-jobs/[jobId]` show a pre-CORE #312 progress-log line
+  (`… skipped: <error>`, `WARNING — <collector>: HTTP <status> — <error>`,
+  `Metrics: <error>`, `NOT accessible — <error>`, `BLOCKED — <reason>`) with its
+  provider text replaced by "see the discovery logs"; an entry's continuation
+  lines are redacted with it, so a multi-line error cannot leak a `RequestId:`
+  on the next line. A `BLOCKED — ` reason, and a category reason on the
+  inventory, is shown as is only when it is a complete canonical reason (the
+  category, its fixed remediation and, for Azure, an `Affected collectors:`
+  list of known collectors); `other: <provider text>` is rebuilt from the
+  category alone. AWS refusal and stored-credential messages must match a whole
+  writer template (a role ARN, a credential mode and the fixed remediation
+  only), not just their prefix; the role ARN follows the credential validators'
+  grammar and limits, so any role they accept still displays. A plain-text
+  log entry starts only at the writer's `[hh:mm:ss UTC] ` timestamp, so a
+  bracketed continuation such as `[RequestId: …]` stays redacted with its
+  entry. The API's `unauthorized` 401 detail displays as is. An `errorMessage` is
+  shown as is only when it is on an allow-list of the messages today's code
+  writes (`tests/fixtures/discovery_job_error_messages.json`, which a Python
+  test pins against every writer in the API, and which also requires every
+  `AwsAssumeRoleError` and `CredentialSourceError` to be built from fixed text
+  and the role ARN or mode name only); any other value is shown as
+  fixed advice or "Discovery failed; see the discovery logs.". Current lines
+  and messages are unchanged. Backfilling the
+  stored rows is a separate follow-up, as is redacting the internal API's
+  `GET /discovery/jobs/{job_id}`, which the web tier does not call.
 - **Raw provider error text no longer reaches stored or displayed discovery
   data (CORE #312).** AWS `Error.Message` and Azure `HttpResponseError` text can
   carry account and subscription ids, ARNs, policy fragments and request ids, and

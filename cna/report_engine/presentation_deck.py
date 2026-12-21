@@ -21,6 +21,7 @@ import logging
 from pathlib import Path
 
 from cna.core.findings_schema import FindingSeverity, FindingsReport
+from cna.report_engine.finding_display import finding_display
 
 logger = logging.getLogger("cna.report.pptx")
 
@@ -75,11 +76,12 @@ class PresentationDeckBuilder:
             slide = prs.slides.add_slide(body_layout)
             severity_tag = finding.severity.value
             slide.shapes.title.text = f"[{severity_tag}] {finding.title}"
+            observed = finding_display(finding.observed_state.fact, finding.title)
             body = (
                 f"Rule: {finding.rule_id}\n"
                 f"Resource: {finding.resource_id} ({finding.resource_type})\n"
                 f"Account/Sub: {finding.account_id} | Region: {finding.region}\n\n"
-                f"Observed: {finding.observed_state.fact}\n\n"
+                f"Observed: {observed}\n\n"
                 f"Framework: "
                 + ", ".join(f"{m.framework} — {m.control}" for m in finding.framework_mappings)
             )

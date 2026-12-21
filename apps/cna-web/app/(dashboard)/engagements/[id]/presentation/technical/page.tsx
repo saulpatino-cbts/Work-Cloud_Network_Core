@@ -1,6 +1,7 @@
 import { prisma } from "@/lib/prisma";
 import { requireEngagement } from "@/lib/engagement-authz";
 import { notFound } from "next/navigation";
+import { displaySafeFindingDescription } from "@/lib/discovery-block";
 import {
   getTopologyStats,
   SEV_ORDER,
@@ -162,7 +163,7 @@ export default async function TechnicalPage({ params }: PageProps) {
                             </span>
                           </div>
                           <p className="mt-2 text-sm leading-relaxed text-navy-400 dark:text-navy-300">
-                            {f.description}
+                            {displaySafeFindingDescription(f.title, f.description)}
                           </p>
                           {f.recommendation && (
                             <div className="mt-3 rounded-lg bg-navy-50 px-4 py-3 text-xs text-navy-500 dark:bg-navy-900/40 dark:text-navy-200">

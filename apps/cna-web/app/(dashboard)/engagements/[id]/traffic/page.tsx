@@ -1,6 +1,7 @@
 import { prisma } from "@/lib/prisma";
 import { requireEngagement } from "@/lib/engagement-authz";
 import { notFound } from "next/navigation";
+import { displaySafeFindingDescription } from "@/lib/discovery-block";
 import Link from "next/link";
 import { EmptyState } from "@/components/ui/empty-state";
 import { deriveStatMasters } from "@/lib/derive-stat-masters";
@@ -149,7 +150,7 @@ export default async function TrafficMatrixPage({ params, searchParams }: PagePr
                     <StatusBadge value={f.severity} variant="severity" />
                     <div className="min-w-0 flex-1">
                       <p className="text-sm font-semibold text-navy-800 dark:text-navy-100">{f.title}</p>
-                      <p className="mt-0.5 line-clamp-2 text-xs text-navy-400">{f.description}</p>
+                      <p className="mt-0.5 line-clamp-2 text-xs text-navy-400">{displaySafeFindingDescription(f.title, f.description)}</p>
                     </div>
                     <span className="flex-shrink-0 rounded-full border border-navy-200 px-2 py-0.5 text-xs text-navy-400 dark:border-navy-700">
                       {TRAFFIC_DIRECTION_LABELS[f.direction]}

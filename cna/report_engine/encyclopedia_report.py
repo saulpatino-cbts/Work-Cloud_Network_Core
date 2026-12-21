@@ -40,6 +40,7 @@ from cna.modules.network.analysis.topology_classifier import (
     TopologyClassification,
     classify_topology,
 )
+from cna.modules.network.discovery.provider_errors import display_safe_finding_description
 from cna.report_engine.radar_chart import radar_chart_svg
 
 logger = logging.getLogger("cna.report.encyclopedia")
@@ -117,6 +118,9 @@ def normalize_finding(finding: Finding | dict) -> dict:
             ]
 
     title = str(_get(finding, "title") or "")
+    # A blocked-subscription row from a run before CORE #312 can hold raw
+    # provider text in its description (and so its fact); render fixed text.
+    fact = display_safe_finding_description(title, fact)
     rule_id = str(_get(finding, "rule_id", "ruleId") or "")
     if not rule_id:
         # Dict findings (API mapper / Prisma rows) embed the rule id in the
@@ -141,7 +145,7 @@ def normalize_finding(finding: Finding | dict) -> dict:
         "rule_id": rule_id,
         "severity": severity,
         "title": title,
-        "description": str(_get(finding, "description") or ""),
+        "description": display_safe_finding_description(title, _get(finding, "description") or ""),
         "fact": fact,
         "evidence": evidence,
         "resource_id": str(_get(finding, "resource_id", "resourceId") or ""),

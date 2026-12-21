@@ -29,8 +29,67 @@ export function promptSafeFindingDescription(title: string | null | undefined, d
   return blockedFindingPromptDescription(category ?? BLOCKED_FINDING_UNKNOWN_REASON);
 }
 
+// The descriptions apps/cna-api writes for a blocked subscription
+// (BLOCKED_FINDING_* in cna/modules/network/discovery/provider_errors.py;
+// pinned for both tiers by tests/fixtures/blocked_finding_descriptions.json).
+export const BLOCKED_FINDING_DESCRIPTION =
+  "Discovery could not read subscription {sub_id}. Reason category: {category}. {cause} Network topology is unknown for this subscription.";
+export const BLOCKED_FINDING_CAUSES: Readonly<Record<string, string>> = {
+  auth_failed: "Azure rejected the discovery credential.",
+  access_denied: "The discovery identity lacks permission to read the subscription.",
+  throttled: "Azure Resource Manager throttled discovery.",
+  other: "An unexpected Azure API error occurred; see the discovery logs.",
+};
+export const BLOCKED_FINDING_LEGACY_DESCRIPTION =
+  "The service principal lacks permissions to discover subscription {sub_id}. Reason: {reason}. Network topology is unknown for this subscription.";
+export const BLOCKED_FINDING_MISSING_REASON = "insufficient permissions";
+const SUB_ID_FIELD = "{sub_id}";
+const SUB_ID_PATTERN = "[\\w.-]+";
+
+export function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function fillFields(template: string, fields: Record<string, string>): string {
+  return Object.entries(fields).reduce((text, [name, value]) => text.split(`{${name}}`).join(value), template);
+}
+
+// `template` filled with `fields` and escaped, its {sub_id} a pattern.
+function descriptionPattern(template: string, fields: Record<string, string>): string {
+  const [head, tail] = template.split(SUB_ID_FIELD);
+  return escapeRegExp(head) + SUB_ID_PATTERN + escapeRegExp(fillFields(tail, fields));
+}
+
+// Exactly the descriptions apps/cna-api writes since CORE #316, each rebuilt
+// from its fixed fields, so they are shown as is (CORE #319). A run before
+// CORE #312 put raw provider text after "Reason:", which never matches.
+const CURRENT_BLOCKED_DESCRIPTION = new RegExp(
+  `^(?:${[
+    ...Object.entries(BLOCKED_FINDING_CAUSES).map(([category, cause]) =>
+      descriptionPattern(BLOCKED_FINDING_DESCRIPTION, { category, cause }),
+    ),
+    ...[BLOCKED_FINDING_MISSING_REASON, BLOCKED_FINDING_UNKNOWN_REASON].map((reason) =>
+      descriptionPattern(BLOCKED_FINDING_LEGACY_DESCRIPTION, { reason }),
+    ),
+  ].join("|")})$`,
+);
+
+// A finding description fit for a page or export (CORE #319). A blocked-
+// subscription finding stored by an earlier run can carry raw provider text, so
+// it is rebuilt from fixed text and at most its category; a current one and
+// every other finding are shown unchanged.
+export function displaySafeFindingDescription(title: string | null | undefined, description: string | null | undefined): string {
+  const text = description ?? "";
+  if (!(title ?? "").startsWith(DISCOVERY_BLOCKED_TITLE_PREFIX)) return text;
+  if (CURRENT_BLOCKED_DESCRIPTION.test(text)) return text;
+  return promptSafeFindingDescription(title, text);
+}
+
 // Most actionable first; mirrors CATEGORY_PRECEDENCE in provider_errors.py.
 const BANNER_PRECEDENCE: readonly DiscoveryReasonCategory[] = DISCOVERY_REASON_CATEGORIES;
+
+// The fixed Azure remediations live with the other block_reason constants.
+export { AZURE_BLOCK_REMEDIATION } from "./summarize-error";
 
 // Inventory-banner advice for categories that are not a missing role. The
 // banner keeps its Reader-role text for access_denied and for reasons with no

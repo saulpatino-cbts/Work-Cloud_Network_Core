@@ -3,6 +3,7 @@ import { requireEngagement } from "@/lib/engagement-authz";
 import { normalizeApplianceCloud, type ApplianceCloud } from "@/lib/ai-engine-rules";
 import type { CloudPlatform } from "@prisma/client";
 import { notFound } from "next/navigation";
+import { displaySafeFindingDescription } from "@/lib/discovery-block";
 import { FindingsClient, type FindingItem } from "./findings-client";
 
 interface PageProps {
@@ -124,7 +125,7 @@ export default async function FindingsPage({ params }: PageProps) {
       title: f.title,
       category: f.category,
       severity: f.severity,
-      description: f.description,
+      description: displaySafeFindingDescription(f.title, f.description),
       recommendation: f.recommendation,
       aiGenerated: f.aiGenerated,
       remediationDocs: findingCloud === "aws"

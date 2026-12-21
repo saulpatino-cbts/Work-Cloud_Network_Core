@@ -22,6 +22,7 @@ from pathlib import Path
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from cna.core.findings_schema import FindingSeverity, FindingsReport
+from cna.report_engine.finding_display import register_finding_display
 
 logger = logging.getLogger("cna.report.technical")
 
@@ -36,6 +37,7 @@ class TechnicalReportRenderer:
             loader=FileSystemLoader(str(templates_dir)),
             autoescape=select_autoescape(["html", "j2"]),
         )
+        register_finding_display(self._env)
 
     def render(self, report: FindingsReport, output_path: Path) -> Path:
         context = self._build_context(report)

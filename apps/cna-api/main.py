@@ -72,33 +72,16 @@ from cna.modules.network.discovery.azure_permissions import (
 )
 from cna.modules.network.discovery.provider_errors import (
     ACCESS_DENIED,
-    AUTH_FAILED,
+    # Blocked-subscription finding text (CORE #312) lives with the display
+    # check that must recognise it exactly (CORE #319).
+    BLOCKED_FINDING_CAUSES,
+    BLOCKED_FINDING_DESCRIPTION,
+    BLOCKED_FINDING_LEGACY_DESCRIPTION,
+    BLOCKED_FINDING_MISSING_REASON,
     BLOCKED_FINDING_TITLE_PREFIX,
     BLOCKED_FINDING_UNKNOWN_REASON,
-    OTHER,
-    THROTTLED,
     block_reason_category,
 )
-
-#: Blocked-subscription finding text (CORE #312). ``{cause}`` comes from the
-#: map below, keyed by the stored reason's category; nothing is copied from the
-#: stored reason itself.
-BLOCKED_FINDING_DESCRIPTION = (
-    "Discovery could not read subscription {sub_id}. Reason category: {category}. "
-    "{cause} Network topology is unknown for this subscription."
-)
-_BLOCKED_FINDING_CAUSES: dict[str, str] = {
-    AUTH_FAILED: "Azure rejected the discovery credential.",
-    ACCESS_DENIED: "The discovery identity lacks permission to read the subscription.",
-    THROTTLED: "Azure Resource Manager throttled discovery.",
-    OTHER: "An unexpected Azure API error occurred; see the discovery logs.",
-}
-#: A reason with no category: missing, or free text from a run before CORE #312.
-BLOCKED_FINDING_LEGACY_DESCRIPTION = (
-    "The service principal lacks permissions to discover subscription {sub_id}. "
-    "Reason: {reason}. Network topology is unknown for this subscription."
-)
-BLOCKED_FINDING_MISSING_REASON = "insufficient permissions"
 
 
 def _configure_structured_logging() -> None:
@@ -2130,9 +2113,9 @@ def _blocked_subscription_finding(sub_topo: dict, sub_name: str, sub_id: str) ->
     run before CORE #312 stored raw Azure error text there.
     """
     category = block_reason_category(sub_topo.get("block_reason"))
-    if category in _BLOCKED_FINDING_CAUSES:
+    if category in BLOCKED_FINDING_CAUSES:
         description = BLOCKED_FINDING_DESCRIPTION.format(
-            sub_id=sub_id, category=category, cause=_BLOCKED_FINDING_CAUSES[category]
+            sub_id=sub_id, category=category, cause=BLOCKED_FINDING_CAUSES[category]
         )
         if category == ACCESS_DENIED:
             recommendation = discovery_blocked_recommendation()

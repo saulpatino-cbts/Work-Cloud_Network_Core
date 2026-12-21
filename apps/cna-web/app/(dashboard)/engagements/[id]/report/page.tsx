@@ -1,6 +1,7 @@
 import { prisma } from "@/lib/prisma";
 import { requireEngagement } from "@/lib/engagement-authz";
 import { notFound } from "next/navigation";
+import { displaySafeFindingDescription } from "@/lib/discovery-block";
 import Link from "next/link";
 import Image from "next/image";
 import {
@@ -51,7 +52,7 @@ function FindingRow({ f }: { f: Finding }) {
       <StatusBadge value={f.severity} variant="severity" />
       <div className="min-w-0 flex-1">
         <p className="text-sm font-semibold text-navy-800 dark:text-navy-100">{f.title}</p>
-        <p className="mt-0.5 text-xs text-navy-400">{f.description}</p>
+        <p className="mt-0.5 text-xs text-navy-400">{displaySafeFindingDescription(f.title, f.description)}</p>
         {f.recommendation && (
           <p className="mt-1 text-xs text-teal-600 dark:text-teal-400">↳ {f.recommendation}</p>
         )}

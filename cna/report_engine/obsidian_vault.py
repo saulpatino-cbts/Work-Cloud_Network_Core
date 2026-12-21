@@ -36,6 +36,7 @@ import logging
 from pathlib import Path
 
 from cna.core.findings_schema import Finding, FindingSeverity, FindingsReport
+from cna.modules.network.discovery.provider_errors import display_safe_finding_description
 from cna.report_engine.obsidian_common import slug as _slug
 from cna.report_engine.obsidian_common import wikilink as _wikilink
 from cna.report_engine.obsidian_common import write_note as _write_note
@@ -204,13 +205,15 @@ class ObsidianVaultRenderer:
             lines.append("")
             lines.append(f"# {f.title}")
             lines.append("")
+            # A blocked-subscription finding from a run before CORE #312 can
+            # hold raw provider text; it is rendered as fixed text (CORE #319).
             if f.description:
-                lines.append(f.description)
+                lines.append(display_safe_finding_description(f.title, f.description))
                 lines.append("")
             # Observed (facts only — DD-002)
             lines.append("## Observed")
             lines.append("")
-            lines.append(f.observed_state.fact)
+            lines.append(display_safe_finding_description(f.title, f.observed_state.fact))
             if f.observed_state.evidence_ref:
                 lines.append("")
                 lines.append(f"_Evidence: {f.observed_state.evidence_ref}_")

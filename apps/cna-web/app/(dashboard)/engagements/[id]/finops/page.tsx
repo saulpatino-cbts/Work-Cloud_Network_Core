@@ -2,6 +2,7 @@ import { prisma } from "@/lib/prisma";
 import { requireEngagement } from "@/lib/engagement-authz";
 import { normalizeApplianceCloud } from "@/lib/ai-engine-rules";
 import { notFound } from "next/navigation";
+import { displaySafeFindingDescription } from "@/lib/discovery-block";
 import Link from "next/link";
 import { StatusBadge } from "@/components/ui/status-badge";
 import { getMergedTopology } from "../presentation/_lib/get-merged-topology";
@@ -274,7 +275,7 @@ export default async function FinOpsPage({ params }: PageProps) {
                     </td>
                     <td className="py-2.5 pr-4 align-top">
                       <p className="font-semibold text-navy-800 dark:text-navy-100">{f.title}</p>
-                      <p className="mt-0.5 line-clamp-2 text-navy-400">{f.description}</p>
+                      <p className="mt-0.5 line-clamp-2 text-navy-400">{displaySafeFindingDescription(f.title, f.description)}</p>
                     </td>
                     <td className="py-2.5 text-right align-top font-mono">
                       {f.estCostImpact != null && f.estCostImpact > 0 ? (

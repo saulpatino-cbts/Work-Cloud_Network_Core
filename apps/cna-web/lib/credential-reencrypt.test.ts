@@ -1,0 +1,366 @@
+import { createCipheriv, randomBytes } from "crypto";
+import { readdirSync, readFileSync, statSync } from "fs";
+import { join, relative } from "path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { BYO_ENGINES } from "./ai-engine-rules";
+import {
+  BYO_CREDENTIAL_SETTING_PREFIX,
+  BYO_CREDENTIAL_SETTING_SUFFIX,
+  ENCRYPTED_FIELDS,
+  formatReport,
+  parseArgs,
+  reencryptStoredCredentials,
+  reportExitCode,
+  type ReencryptDb,
+} from "./credential-reencrypt";
+import * as crypto from "./crypto";
+
+vi.mock("./prisma", () => ({ prisma: {} }));
+
+const OLD_KEY = Buffer.alloc(32, 0x21).toString("base64"); // synthetic test key
+const NEW_KEY = Buffer.alloc(32, 0x42).toString("base64"); // synthetic test key
+const STRANGER_KEY = Buffer.alloc(32, 0x63).toString("base64"); // synthetic test key
+
+const cipher = {
+  currentKeyId: crypto.currentKeyId,
+  decrypt: crypto.decrypt,
+  encrypt: crypto.encrypt,
+  needsReencryption: crypto.needsReencryption,
+};
+
+type CredRow = { id: string; spSecretEnc: string | null; awsSecretEnc: string | null; updatedAt: Date };
+type SettingRow = { key: string; value: string; updatedAt: Date };
+
+type KeysetArgs = { take: number; orderBy: Record<string, "asc">; cursor?: unknown; skip?: number };
+
+/**
+ * Just enough of Prisma's findMany/updateMany semantics for the job's queries:
+ * `where` equality / `not: null` / `startsWith` / `endsWith` / `gt`, ascending
+ * order, `take`. `cursor`/`skip` are refused: the job must page by keyset.
+ * `beforeFind` runs before each findMany (call number from 1), so a test can
+ * mutate the table between batches.
+ */
+function fakeDb(
+  creds: CredRow[],
+  settings: SettingRow[],
+  hooks: { onWrite?: () => void; beforeFind?: (call: number) => void } = {},
+) {
+  let finds = 0;
+  const pageOf = <T,>(rows: T[], keyOf: (r: T) => string, gt: string | undefined, args: KeysetArgs) => {
+    if (args.cursor !== undefined || args.skip !== undefined) throw new Error("cursor/skip paging is not allowed");
+    const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+    return rows
+      .filter((r) => gt === undefined || cmp(keyOf(r), gt) > 0)
+      .sort((a, b) => cmp(keyOf(a), keyOf(b)))
+      .slice(0, args.take);
+  };
+  const db = {
+    cloudCredential: {
+      findMany: vi.fn(async (args: KeysetArgs & { where: Record<string, unknown> & { id?: { gt: string } } }) => {
+        hooks.beforeFind?.(++finds);
+        const column = Object.keys(args.where).find((k) => k !== "id") as "spSecretEnc" | "awsSecretEnc";
+        const live = creds.filter((r) => r[column] !== null);
+        return pageOf(live, (r) => r.id, args.where.id?.gt, args).map((r) => ({ ...r }));
+      }),
+      updateMany: vi.fn(async (args: { where: Record<string, string | null>; data: Record<string, unknown> }) => {
+        hooks.onWrite?.();
+        const { id, ...guard } = args.where;
+        const row = creds.find((r) => r.id === id && Object.entries(guard).every(([k, v]) => r[k as keyof CredRow] === v));
+        if (!row) return { count: 0 };
+        Object.assign(row, args.data);
+        return { count: 1 };
+      }),
+    },
+    appSetting: {
+      findMany: vi.fn(async (args: KeysetArgs & { where: { key: { startsWith: string; endsWith: string; gt?: string } } }) => {
+        hooks.beforeFind?.(++finds);
+        const { startsWith, endsWith, gt } = args.where.key;
+        const live = settings.filter((r) => r.key.startsWith(startsWith) && r.key.endsWith(endsWith));
+        return pageOf(live, (r) => r.key, gt, args).map((r) => ({ ...r }));
+      }),
+      updateMany: vi.fn(async (args: { where: { key: string; value: string }; data: Partial<SettingRow> }) => {
+        hooks.onWrite?.();
+        const row = settings.find((r) => r.key === args.where.key && r.value === args.where.value);
+        if (!row) return { count: 0 };
+        Object.assign(row, args.data);
+        return { count: 1 };
+      }),
+    },
+  };
+  return db;
+}
+
+function setKeys(current: string, previous = ""): void {
+  vi.stubEnv("CREDENTIAL_ENCRYPTION_KEY", current);
+  vi.stubEnv("CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS", previous);
+}
+
+const T0 = new Date("2026-01-01T00:00:00Z");
+
+/** Builds a store: two credentials under the OLD key (one v2, one legacy), one BYO key, unrelated settings. */
+function seed() {
+  setKeys(OLD_KEY);
+  const v2Old = crypto.encryptAs("v2", "azure-sp-secret-fixture");
+  // A legacy (pre-keyring) value: iv:tag:ct with no AAD, built like the old lib/crypto.ts did.
+  const legacy = legacyEncrypt(OLD_KEY, "aws-secret-fixture");
+  const byo = crypto.encrypt("sk-byo-fixture");
+  const creds: CredRow[] = [
+    { id: "c1", spSecretEnc: v2Old, awsSecretEnc: null, updatedAt: T0 },
+    { id: "c2", spSecretEnc: null, awsSecretEnc: legacy, updatedAt: T0 },
+    { id: "c3", spSecretEnc: null, awsSecretEnc: null, updatedAt: T0 },
+  ];
+  const settings: SettingRow[] = [
+    { key: "ai.byo.anthropic.apiKey", value: byo, updatedAt: T0 },
+    { key: "ai.byo.anthropic.keyHint", value: "ture", updatedAt: T0 },
+    { key: "ai.activeEngine", value: "anthropic", updatedAt: T0 },
+    { key: "ai.byo.openai.apiKey", value: "", updatedAt: T0 },
+  ];
+  return { creds, settings };
+}
+
+function legacyEncrypt(keyB64: string, plaintext: string): string {
+  const iv = randomBytes(12);
+  const c = createCipheriv("aes-256-gcm", Buffer.from(keyB64, "base64"), iv);
+  const ct = Buffer.concat([c.update(plaintext, "utf8"), c.final()]);
+  return [iv, c.getAuthTag(), ct].map((b) => b.toString("base64")).join(":");
+}
+
+describe("credential re-encrypt job", () => {
+  beforeEach(() => vi.unstubAllEnvs());
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("dry run counts stale values, proves they decrypt, and writes nothing", async () => {
+    const { creds, settings } = seed();
+    const before = JSON.stringify({ creds, settings });
+    setKeys(NEW_KEY, OLD_KEY);
+    const db = fakeDb(creds, settings);
+    const report = await reencryptStoredCredentials(db as unknown as ReencryptDb, cipher, { apply: false });
+    expect(report.mode).toBe("dry-run");
+    expect(report.fields.map((f) => [f.label, f.scanned, f.stale, f.rewritten, f.empty])).toEqual([
+      ["CloudCredential.spSecretEnc", 1, 1, 0, 0],
+      ["CloudCredential.awsSecretEnc", 1, 1, 0, 0],
+      ["AppSetting ai.byo.<provider>.apiKey", 2, 1, 0, 1],
+    ]);
+    expect(db.cloudCredential.updateMany).not.toHaveBeenCalled();
+    expect(db.appSetting.updateMany).not.toHaveBeenCalled();
+    expect(JSON.stringify({ creds, settings })).toBe(before);
+    expect(reportExitCode(report)).toBe(0);
+  });
+
+  it("apply rewrites under the current key, keeps updatedAt, and is idempotent", async () => {
+    const { creds, settings } = seed();
+    setKeys(NEW_KEY, OLD_KEY);
+    const db = fakeDb(creds, settings);
+    const report = await reencryptStoredCredentials(db as unknown as ReencryptDb, cipher, { apply: true });
+    expect(report.fields.map((f) => f.rewritten)).toEqual([1, 1, 1]);
+    expect(reportExitCode(report)).toBe(0);
+
+    // Phase 1: every value is now legacy-format under the new key — readable by
+    // a pre-keyring image holding NEW_KEY — and the old key can be dropped.
+    setKeys(NEW_KEY);
+    for (const value of [creds[0].spSecretEnc!, creds[1].awsSecretEnc!, settings[0].value]) {
+      expect(value.split(":")).toHaveLength(3);
+      expect(crypto.needsReencryption(value)).toBe(false);
+    }
+    expect(crypto.decrypt(creds[0].spSecretEnc!)).toBe("azure-sp-secret-fixture");
+    expect(crypto.decrypt(creds[1].awsSecretEnc!)).toBe("aws-secret-fixture");
+    expect(crypto.decrypt(settings[0].value)).toBe("sk-byo-fixture");
+    expect(creds[0].updatedAt).toBe(T0);
+    expect(settings.find((s) => s.key === "ai.byo.anthropic.keyHint")!.value).toBe("ture");
+
+    const again = await reencryptStoredCredentials(db as unknown as ReencryptDb, cipher, { apply: true });
+    expect(again.fields.map((f) => [f.current, f.stale, f.rewritten])).toEqual([[1, 0, 0], [1, 0, 0], [1, 0, 0]]);
+  });
+
+  it("does not clobber a concurrent write (optimistic guard → conflict)", async () => {
+    const { creds, settings } = seed();
+    setKeys(NEW_KEY, OLD_KEY);
+    const concurrent = crypto.encrypt("rotated-by-admin");
+    let first = true;
+    const db = fakeDb(creds, settings, {
+      onWrite: () => {
+        // An admin saves a new secret between the job's read and its write.
+        if (first) creds[0].spSecretEnc = concurrent;
+        first = false;
+      },
+    });
+    const report = await reencryptStoredCredentials(db as unknown as ReencryptDb, cipher, { apply: true });
+    expect(report.fields[0].conflicts).toBe(1);
+    expect(creds[0].spSecretEnc).toBe(concurrent);
+    expect(reportExitCode(report)).toBe(1);
+  });
+
+  it("counts undecryptable values as failures without printing any value", async () => {
+    const { creds, settings } = seed();
+    setKeys(NEW_KEY); // OLD_KEY missing from the keyring
+    const db = fakeDb(creds, settings);
+    const report = await reencryptStoredCredentials(db as unknown as ReencryptDb, cipher, { apply: true });
+    expect(report.fields.map((f) => f.failed)).toEqual([1, 1, 1]);
+    expect(db.cloudCredential.updateMany).not.toHaveBeenCalled();
+    expect(reportExitCode(report)).toBe(1);
+    const text = formatReport(report);
+    for (const secret of [creds[0].spSecretEnc!, creds[1].awsSecretEnc!, settings[0].value, "azure-sp-secret-fixture", OLD_KEY, NEW_KEY]) {
+      expect(text).not.toContain(secret);
+    }
+    expect(text).toContain("is not in the keyring");
+    expect(text).toContain("Ciphertext is tampered or the key is wrong");
+  });
+
+  it("refuses to start on a malformed keyring before reading any row", async () => {
+    const { creds, settings } = seed();
+    setKeys(NEW_KEY, `${OLD_KEY},`);
+    const db = fakeDb(creds, settings);
+    await expect(
+      reencryptStoredCredentials(db as unknown as ReencryptDb, cipher, { apply: true }),
+    ).rejects.toThrow("CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS entry 2 is empty");
+    expect(db.cloudCredential.findMany).not.toHaveBeenCalled();
+  });
+
+  it("Phase 1: leaves values the current key already opens byte-for-byte untouched", async () => {
+    setKeys(NEW_KEY);
+    const currentLegacy = crypto.encrypt("already-current");
+    const currentV2 = crypto.encryptAs("v2", "already-current-v2");
+    setKeys(OLD_KEY);
+    const previousLegacy = crypto.encrypt("under-previous-key");
+    const creds: CredRow[] = [
+      { id: "a", spSecretEnc: currentLegacy, awsSecretEnc: null, updatedAt: T0 },
+      { id: "b", spSecretEnc: currentV2, awsSecretEnc: null, updatedAt: T0 },
+      { id: "c", spSecretEnc: previousLegacy, awsSecretEnc: null, updatedAt: T0 },
+    ];
+    setKeys(NEW_KEY, OLD_KEY);
+    const db = fakeDb(creds, []);
+    const report = await reencryptStoredCredentials(db as unknown as ReencryptDb, cipher, { apply: true });
+    expect(report.fields[0]).toMatchObject({ scanned: 3, current: 2, stale: 1, rewritten: 1 });
+    expect(creds[0].spSecretEnc).toBe(currentLegacy);
+    expect(creds[1].spSecretEnc).toBe(currentV2);
+    expect(creds[2].spSecretEnc).not.toBe(previousLegacy);
+    expect(creds[2].spSecretEnc!.split(":")).toHaveLength(3);
+    expect(db.cloudCredential.updateMany).toHaveBeenCalledTimes(1);
+  });
+
+  it("pages through rows by keyset", async () => {
+    setKeys(OLD_KEY);
+    const creds: CredRow[] = Array.from({ length: 5 }, (_, i) => ({
+      id: `c${i}`, spSecretEnc: crypto.encrypt(`s${i}`), awsSecretEnc: null, updatedAt: T0,
+    }));
+    setKeys(NEW_KEY, OLD_KEY);
+    const db = fakeDb(creds, []);
+    const report = await reencryptStoredCredentials(db as unknown as ReencryptDb, cipher, { apply: true, batchSize: 2 });
+    expect(report.fields[0]).toMatchObject({ scanned: 5, rewritten: 5 });
+    setKeys(NEW_KEY);
+    creds.forEach((c, i) => expect(crypto.decrypt(c.spSecretEnc!)).toBe(`s${i}`));
+    // A key nobody configured cannot open what the job wrote.
+    setKeys(STRANGER_KEY);
+    expect(() => crypto.decrypt(creds[0].spSecretEnc!)).toThrow("Ciphertext is tampered or the key is wrong");
+  });
+
+  it("keeps scanning when the last row of a batch is deleted between batches", async () => {
+    setKeys(OLD_KEY);
+    const creds: CredRow[] = Array.from({ length: 5 }, (_, i) => ({
+      id: `c${i}`, spSecretEnc: crypto.encrypt(`s${i}`), awsSecretEnc: null, updatedAt: T0,
+    }));
+    const original = creds.map((c) => c.spSecretEnc);
+    setKeys(NEW_KEY, OLD_KEY);
+    const db = fakeDb(creds, [], {
+      // Batch 1 is c0,c1. Delete c1 (the last row read) before batch 2 is read.
+      beforeFind: (call) => {
+        if (call === 2) creds.splice(creds.findIndex((c) => c.id === "c1"), 1);
+      },
+    });
+    const report = await reencryptStoredCredentials(db as unknown as ReencryptDb, cipher, { apply: true, batchSize: 2 });
+    expect(report.fields[0]).toMatchObject({ scanned: 5, rewritten: 5, conflicts: 0 });
+    for (const id of ["c2", "c3", "c4"]) {
+      const row = creds.find((c) => c.id === id)!;
+      expect(row.spSecretEnc).not.toBe(original[Number(id.slice(1))]);
+      expect(crypto.needsReencryption(row.spSecretEnc!)).toBe(false);
+    }
+    expect(reportExitCode(report)).toBe(0);
+  });
+
+  it("parses only --apply and --help, and never echoes an unknown argument", () => {
+    expect(parseArgs([])).toEqual({ apply: false });
+    expect(parseArgs(["--apply"])).toEqual({ apply: true });
+    expect(parseArgs(["--help"])).toEqual({ help: true });
+    const refused = parseArgs(["--key=s3cr3t-pasted"]);
+    expect("error" in refused && refused.error).not.toContain("s3cr3t");
+  });
+});
+
+describe("ENCRYPTED_FIELDS covers every encrypted store", () => {
+  const webRoot = join(__dirname, "..");
+
+  it("lists every *Enc column in prisma/schema.prisma", () => {
+    const schema = readFileSync(join(webRoot, "prisma", "schema.prisma"), "utf8");
+    const columns: string[] = [];
+    let model = "";
+    for (const line of schema.split("\n")) {
+      const m = line.match(/^model\s+(\w+)/);
+      if (m) model = m[1];
+      const c = line.match(/^\s+(\w+Enc)\s/);
+      if (c) columns.push(`${model}.${c[1]}`);
+    }
+    expect(columns.length).toBeGreaterThan(0);
+    const labels = ENCRYPTED_FIELDS.map((f) => f.label);
+    for (const column of columns) expect(labels).toContain(column);
+  });
+
+  it("matches the AppSetting key of every BYO provider", async () => {
+    const { byoSettingKey } = await import("./ai-byo-credentials");
+    for (const provider of BYO_ENGINES) {
+      const key = byoSettingKey(provider, "apiKey");
+      expect(key.startsWith(BYO_CREDENTIAL_SETTING_PREFIX) && key.endsWith(BYO_CREDENTIAL_SETTING_SUFFIX)).toBe(true);
+      for (const other of ["keyHint", "model"] as const) {
+        expect(byoSettingKey(provider, other).endsWith(BYO_CREDENTIAL_SETTING_SUFFIX)).toBe(false);
+      }
+    }
+  });
+
+  it("knows every module that can call encrypt()", () => {
+    // A new encrypt() caller means a new encrypted store; add it to
+    // ENCRYPTED_FIELDS and to this list together. Every importer is listed,
+    // readers included, so any new import forces that review. Matched broadly on purpose:
+    // any import/require/dynamic import of a specifier ending in /crypto or
+    // /crypto.ts (named, aliased, namespace or default), in .ts/.tsx/.mjs/.js
+    // sources, so a re-export or `import * as c` cannot hide a caller.
+    const known = new Set([
+      "app/(dashboard)/engagements/[id]/cloud-credentials/actions.ts",
+      "lib/ai-byo-credentials.ts",
+      // Reader only (decrypt): no store of its own.
+      "app/(dashboard)/engagements/[id]/discovery/actions.ts",
+      // Keyring validation only (currentKeyId): no store of its own.
+      "lib/credential-keyring-check.ts",
+      // Only re-encrypts the stores in ENCRYPTED_FIELDS.
+      "scripts/reencrypt-credentials.mjs",
+    ]);
+    // The Node built-in ("crypto" / "node:crypto") has no path separator, so it
+    // does not match; lib/crypto.ts itself is the definition, not a caller.
+    const importsCredentialCrypto =
+      /(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*|^\s*import\s+)["'][^"']*\/crypto(?:\.ts)?["']/m;
+    for (const sample of [
+      'import { encrypt as seal } from "@/lib/crypto";',
+      'import * as c from "../../lib/crypto.ts";',
+      "const m = await import('../lib/crypto.ts');",
+      'const { encrypt } = require("./crypto");',
+      'export { encrypt } from "./crypto";',
+    ])
+      expect(importsCredentialCrypto.test(sample)).toBe(true);
+    for (const sample of ['import { randomBytes } from "crypto";', 'import c from "node:crypto";'])
+      expect(importsCredentialCrypto.test(sample)).toBe(false);
+    const callers: string[] = [];
+    const walk = (dir: string) => {
+      for (const name of readdirSync(dir)) {
+        if (name === "node_modules" || name === ".next") continue;
+        const path = join(dir, name);
+        if (statSync(path).isDirectory()) walk(path);
+        else if (/\.(ts|tsx|mts|js|mjs|cjs)$/.test(name) && !/\.test\.[cm]?[tj]sx?$/.test(name)) {
+          const rel = relative(webRoot, path).split("\\").join("/");
+          if (rel === "lib/crypto.ts") continue;
+          if (importsCredentialCrypto.test(readFileSync(path, "utf8"))) callers.push(rel);
+        }
+      }
+    };
+    walk(webRoot);
+    expect(new Set(callers)).toEqual(known);
+  });
+});

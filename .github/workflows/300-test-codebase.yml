@@ -508,6 +508,28 @@ jobs:
           fi
           echo "OK: none present"
 
+      # CORE #165. The credential re-encrypt job ships in the web image as
+      # type-stripped .ts plus an .mjs entry point that imports @prisma/client;
+      # nothing else exercises that path. `--help` proves every module resolves
+      # and loads (the imports are static); running with no keyring proves the
+      # job refuses (exit 2) before it opens any database connection.
+      - name: Smoke test — web image's credential re-encrypt job loads
+        if: matrix.key == 'web'
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint node cna-ci:web \
+            credential-tools/scripts/reencrypt-credentials.mjs --help
+          set +e
+          docker run --rm --entrypoint node -e CREDENTIAL_ENCRYPTION_KEY= cna-ci:web \
+            credential-tools/scripts/reencrypt-credentials.mjs
+          status=$?
+          set -e
+          if [ "$status" -ne 2 ]; then
+            echo "FAIL: expected exit 2 (refused: no keyring), got $status"
+            exit 1
+          fi
+          echo "OK: refused without a keyring"
+
   # ------------------------------------------------------------------
   # 5c. Prisma migrations against a real PostgreSQL (TODO.md T-716)
   # ------------------------------------------------------------------

@@ -189,6 +189,18 @@ COPY --from=builder /app/runtime/start.mjs /app/runtime/tls.mjs /app/runtime/hea
 
 RUN chown -R nextjs:nodejs ./node_modules/.prisma ./node_modules/@prisma
 
+# Credential re-encrypt job (CORE #165, DATA-006), run after a key rotation as a
+# one-off container on this image with the web container's env:
+#   node credential-tools/scripts/reencrypt-credentials.mjs           (dry run)
+#   node credential-tools/scripts/reencrypt-credentials.mjs --apply   (rewrite)
+# It runs here, not in the migrator, because this image already holds the
+# keyring and the app's DATABASE_URL, while the migrator holds the DB-owner
+# credential and no key. Node runs lib/crypto.ts directly (type stripping), so
+# the job uses the very module the app encrypts with. Root-owned: readable, but
+# not writable, by the nextjs user.
+COPY --from=builder /app/lib/crypto.ts /app/lib/credential-reencrypt.ts ./credential-tools/lib/
+COPY --from=builder /app/scripts/reencrypt-credentials.mjs ./credential-tools/scripts/
+
 # Commit the image was built from (200-build-images passes github.sha). The web
 # tier compares it with the newest published build (Admin → Updates); empty
 # for local builds, which report the running build as unknown.

@@ -16,6 +16,16 @@
 // `apps/cna-web` logs headers without it.
 import { safeRequestHeaders } from "@/lib/log-redaction";
 
+// CORE #165: one warn-only keyring check at server start (see
+// lib/credential-keyring-check.ts for why it never throws). Node runtime only:
+// lib/crypto.ts needs node:crypto.
+export async function register() {
+  if (process.env.NEXT_RUNTIME === "nodejs") {
+    const { logCredentialKeyringCheck } = await import("./lib/credential-keyring-check");
+    logCredentialKeyringCheck();
+  }
+}
+
 export async function onRequestError(
   err: unknown,
   request: { path: string; method: string; headers?: Record<string, string | string[]> },

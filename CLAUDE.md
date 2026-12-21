@@ -93,7 +93,11 @@ or leave linked board issues open naming them — never leave one side implied.
    in `byo-api`: a nonempty JSON array of unique `anthropic` / `openai` ids,
    with a compatible default; ignored in `saas`), the SaaS engine variables
    (`AZURE_OPENAI_*` on Azure, `CNA_BEDROCK_*` on AWS), and
-   `CREDENTIAL_ENCRYPTION_KEY` (web always; api in `byo-api`), and the image-update
+   `CREDENTIAL_ENCRYPTION_KEY` and the optional decrypt-only keyring
+   `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` (both: web always; api in `byo-api`;
+   change web and api together, or one tier briefly cannot read what the other
+   re-encrypted; a rotation is finished only when the re-encrypt dry run exits 0
+   with `stale=0` and `failed=0`), and the image-update
    check inputs the web tier reads (`CNA_WEB_IMAGE`, `CNA_IMAGE_REGISTRY_USERNAME`,
    `CNA_IMAGE_REGISTRY_TOKEN`, `CNA_APPLIANCE_REPO`, optional
    `CNA_IMAGE_UPDATE_CHECK_INTERVAL_MINUTES`), and the web tier's opt-in

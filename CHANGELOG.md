@@ -9,6 +9,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **Stored credentials can now be re-keyed: versioned keyring and re-encrypt job
+  (CORE #165, T-707, DATA-006).** One static `CREDENTIAL_ENCRYPTION_KEY` meant a
+  rotation left every stored cloud credential (`CloudCredential.spSecretEnc`,
+  `awsSecretEnc`) and BYO AI key (`AppSetting ai.byo.<provider>.apiKey`)
+  undecryptable. `lib/crypto.ts` and its Python twin `cna/core/credential_crypto.py`
+  now read a keyed format `v2:<kid>:<iv>:<tag>:<ct>`, where `kid` is the first 16 hex
+  characters of HKDF-SHA256(key, info `cna:credential-encryption-key-id:v1`), a
+  non-secret fingerprint, and `v2:<kid>` is GCM additional authenticated data, so a
+  swapped or stripped header fails the tag. Decrypt selects the key by `kid` (an
+  unknown one is named, the keyring never is); legacy `iv:tag:ct` values still
+  decrypt, trying the current key and then each retired one, so nothing already
+  stored breaks on upgrade. **Two-phase rollout:** this release (Phase 1,
+  `CIPHERTEXT_WRITE_FORMAT = "legacy"` in both tiers) still writes the legacy form
+  under the current key, so an incident rollback to an older image reads every
+  value; a later release (Phase 2, tracked as core #304) flips the constant to
+  `v2` once the oldest rollback-reachable image reads v2. The v2 writer is
+  implemented and tested now. Rolling the image back during a rotation is
+  unsupported (an older image reads only `CREDENTIAL_ENCRYPTION_KEY`); to revert
+  safely, swap the keys (old key back as current, new key into PREVIOUS, web and
+  api together), deploy, re-run `--apply` until the dry run exits 0 with
+  `stale=0` and `failed=0`, and only then roll the image back.
+  The new optional **`CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS`** holds comma-separated
+  base64 32-byte decrypt-only keys. A malformed, empty or duplicate entry fails
+  closed on both the encrypt and decrypt paths, and no error contains a key. The
+  job `node credential-tools/scripts/reencrypt-credentials.mjs` (in the web image;
+  `scripts/reencrypt-credentials.mjs` in a checkout) is a dry run by default and
+  rewrites with `--apply`. It covers every encrypted store, declared once in
+  `ENCRYPTED_FIELDS` and pinned to the schema and to every caller of `encrypt()` by
+  tests. In Phase 1 it moves only values the current key cannot open (those under
+  a retired key) and leaves current-key values byte-for-byte untouched. It pages by
+  keyset, so a row deleted mid-run cannot end the scan early. It is idempotent,
+  writes row by row only where the stored value is still
+  the one it read (a concurrent write is counted as a conflict, never clobbered),
+  keeps `updatedAt`, verifies each new value decrypts, and prints counts only.
+  Exit 0 = clean, 1 = failures or conflicts (re-run), 2 = refused. Runbook in
+  `.env.example`: new key as current, old key to PREVIOUS (web and api together),
+  deploy, dry run, `--apply`, then a dry run again; remove the old key only when it
+  exits 0 with `stale=0` and `failed=0`. Client-portal links are signed
+  with a key derived from the current key only, so a rotation invalidates them and
+  they must be reissued. Node and Python vectors are pinned in both directions, and
+  tests pin that what `encrypt()` writes is readable by the pre-keyring decrypt
+  logic. The web image smoke test in `300-test-codebase.yml` runs the job's `--help`
+  so the image path is exercised, and asserts the job exits 2 (refused) when
+  `CREDENTIAL_ENCRYPTION_KEY` is empty. At server start (Node runtime only) the web
+  app logs one keyring line: an info line naming the current key id, or an error
+  line with a fixed message when the keyring is malformed. It is warn-only (never
+  throws, health unchanged) and skipped when no key is configured.
+  **Contract item 4 change:** both appliances must inject the new optional variable
+  (from an optional `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` secret) into the web
+  container, and into the api container in `byo-api` mode; unset keeps today's
+  behaviour.
+
 ### Changed
 
 - **`200-build-images` requests a registry token only on `refs/heads/main` (CORE #175).**

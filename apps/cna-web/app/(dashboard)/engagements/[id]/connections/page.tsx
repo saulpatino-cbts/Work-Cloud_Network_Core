@@ -4,6 +4,7 @@ import { serverApplianceCloud } from "@/lib/aws-auth-mode";
 import { notFound } from "next/navigation";
 import { CredentialForm } from "../cloud-credentials/credential-form";
 import { isRunnableCredential } from "@/lib/discovery-readiness";
+import { displaySafeDiscoveryJob } from "@/lib/discovery-job-display";
 import { ConnectionsPanel } from "./connections-panel";
 
 interface PageProps {
@@ -42,7 +43,9 @@ export default async function ConnectionsPage({ params }: PageProps) {
     // migration pending
   }
 
-  const jobsForPanel = jobs.map((j) => ({
+  // Job rows from runs before CORE #312 can hold raw provider error text in the
+  // progress log and error message; they reach the page only redacted (CORE #319).
+  const jobsForPanel = jobs.map((j) => displaySafeDiscoveryJob({
     id: j.id,
     status: j.status,
     startedAt: j.startedAt,
@@ -52,7 +55,7 @@ export default async function ConnectionsPage({ params }: PageProps) {
     progressLog: j.progressLog,
     credentialId: j.credentialId,
     cancelRequestedAt: j.cancelRequestedAt,
-  }));
+  }, cloud));
 
   return (
     <div className="space-y-6">

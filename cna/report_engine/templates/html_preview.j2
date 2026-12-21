@@ -98,7 +98,7 @@
     {{ f.resource_id }} &nbsp;|&nbsp;
     {{ f.account_id }} / {{ f.region }}
   </div>
-  <div class="finding-fact">{{ f.observed_state.fact }}</div>
+  <div class="finding-fact">{{ f.observed_state.fact | finding_display(f.title) }}</div>
   <div class="fw-tags">
     {% for m in f.framework_mappings %}
     <span class="fw-tag">{{ m.framework }}: {{ m.control }}</span>

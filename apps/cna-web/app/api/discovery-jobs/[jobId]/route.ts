@@ -1,6 +1,8 @@
 import { authorizeEngagement, requireSession } from "@/lib/engagement-authz";
 import { discoveryReapOutcome, reapStaleDiscoveryJobs } from "@/lib/discovery-jobs";
 import { prisma } from "@/lib/prisma";
+import { serverApplianceCloud } from "@/lib/aws-auth-mode";
+import { displaySafeJobError, displaySafeProgressLog } from "@/lib/discovery-job-display";
 import { NextResponse } from "next/server";
 
 export async function GET(
@@ -153,8 +155,9 @@ export async function GET(
     startedAt: job.startedAt,
     completedAt: job.completedAt,
     findingsCount: job.findingsCount,
-    errorMessage: job.errorMessage,
-    progressLog: job.progressLog,
+    // Redacted: rows from runs before CORE #312 can hold raw provider text (CORE #319).
+    errorMessage: displaySafeJobError(job.errorMessage, serverApplianceCloud()),
+    progressLog: displaySafeProgressLog(job.progressLog),
     cancelRequestedAt: job.cancelRequestedAt,
     updatedAt: job.updatedAt,
     topologySummary,

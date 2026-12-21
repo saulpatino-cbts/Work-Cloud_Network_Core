@@ -120,7 +120,11 @@ vi.mock("@/lib/storage", () => ({
 vi.mock("@/lib/crypto", () => ({ encrypt: (v: string) => `enc:${v}`, decrypt: (v: string) => v }));
 vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: vi.fn().mockResolvedValue(true) }));
 vi.mock("@/lib/api-client", () => ({ apiHeaders: () => ({}) }));
-vi.mock("@/lib/summarize-error", () => ({ sanitizeBackendDetail: (_: unknown, f: string) => f }));
+// Partial: the discovery-job route redacts through the real helpers (CORE #319).
+vi.mock("@/lib/summarize-error", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/summarize-error")>()),
+  sanitizeBackendDetail: (_: unknown, f: string) => f,
+}));
 vi.mock("@/lib/sanitize-href", () => ({ escapeHtml: (s: string) => s, sanitizeHref: (s: string) => s }));
 vi.mock("@/lib/dedupe-findings", () => ({ dedupeDiscoveryFindings: vi.fn() }));
 vi.mock("@/lib/openai", () => ({ analyzeEngagement: vi.fn().mockResolvedValue([]), generateDeliverableContent: vi.fn() }));

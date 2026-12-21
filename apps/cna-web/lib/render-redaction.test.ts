@@ -1,8 +1,12 @@
-import { readdirSync, readFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { dirname, join, relative } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import {
+  BLOCKED_FINDING_CAUSES,
+  BLOCKED_FINDING_DESCRIPTION,
+  BLOCKED_FINDING_LEGACY_DESCRIPTION,
+  BLOCKED_FINDING_MISSING_REASON,
   BLOCKED_FINDING_UNKNOWN_REASON,
   blockedFindingPromptDescription,
   displaySafeFindingDescription,
@@ -139,5 +143,53 @@ describe("engagement pages render stored discovery text only through the display
   it("the inventory renders block_reason through summarizeBlockReason", () => {
     const page = sources.find(([path]) => path === join("inventory", "page.tsx"))?.[1] ?? "";
     expect(page.match(/summarizeBlockReason\(s\.block_reason\)/g)).toHaveLength(2);
+  });
+});
+
+// ─── Shared vectors (tests/fixtures/blocked_finding_descriptions.json) ─────
+// The blocked-subscription descriptions apps/cna-api writes, pinned against the
+// Python constants by tests/unit/test_render_redaction.py. A description is shown
+// as is only when it is exactly one of them (CORE #319 review L2).
+type BlockedDescriptionVectors = {
+  template: string;
+  causes: Record<string, string>;
+  legacy_template: string;
+  legacy_reasons: string[];
+  accepted: string[];
+  rejected: string[];
+};
+
+function findSharedVectors(name: string): string {
+  let dir = process.cwd();
+  for (;;) {
+    const candidate = join(dir, "tests", "fixtures", name);
+    if (existsSync(candidate)) return candidate;
+    const parent = dirname(dir);
+    if (parent === dir) throw new Error(`Shared vectors not found: ${name}`);
+    dir = parent;
+  }
+}
+
+const DESCRIPTIONS = JSON.parse(
+  readFileSync(findSharedVectors("blocked_finding_descriptions.json"), "utf-8"),
+) as BlockedDescriptionVectors;
+
+describe("blocked finding descriptions match the backend (CORE #319 L2)", () => {
+  it("mirrors the backend templates and fixed fields", () => {
+    expect(BLOCKED_FINDING_DESCRIPTION).toBe(DESCRIPTIONS.template);
+    expect(BLOCKED_FINDING_CAUSES).toEqual(DESCRIPTIONS.causes);
+    expect(BLOCKED_FINDING_LEGACY_DESCRIPTION).toBe(DESCRIPTIONS.legacy_template);
+    expect([BLOCKED_FINDING_MISSING_REASON, BLOCKED_FINDING_UNKNOWN_REASON]).toEqual(DESCRIPTIONS.legacy_reasons);
+  });
+
+  it.each(DESCRIPTIONS.accepted)("shows %s unchanged", (description) => {
+    expect(displaySafeFindingDescription(BLOCKED_TITLE, description)).toBe(description);
+  });
+
+  it.each(DESCRIPTIONS.rejected)("rebuilds %s from fixed text", (description) => {
+    const shown = displaySafeFindingDescription(BLOCKED_TITLE, description);
+    expect(shown).not.toBe(description);
+    expectNoSentinel(shown);
+    expect(shown).not.toContain("999988887777");
   });
 });

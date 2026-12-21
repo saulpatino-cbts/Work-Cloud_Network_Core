@@ -16,7 +16,7 @@
 
   <div class="observed-state">
     <strong>Observed State</strong>
-    <p class="fact">{{ f.observed_state.fact }}</p>
+    <p class="fact">{{ f.observed_state.fact | finding_display(f.title) }}</p>
     <p class="evidence">Evidence ref: <code>{{ f.observed_state.evidence_ref }}</code></p>
   </div>
 

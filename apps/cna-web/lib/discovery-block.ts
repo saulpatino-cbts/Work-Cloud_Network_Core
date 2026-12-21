@@ -29,13 +29,49 @@ export function promptSafeFindingDescription(title: string | null | undefined, d
   return blockedFindingPromptDescription(category ?? BLOCKED_FINDING_UNKNOWN_REASON);
 }
 
-// The whole description apps/cna-api writes for a blocked subscription since
-// CORE #316 (BLOCKED_FINDING_DESCRIPTION there; _CURRENT_BLOCKED_DESCRIPTION_RE
-// in provider_errors.py): fixed text keyed by the category, shown as is. A run
-// before CORE #312 wrote raw provider text after "Reason:", which never matches.
+// The descriptions apps/cna-api writes for a blocked subscription
+// (BLOCKED_FINDING_* in cna/modules/network/discovery/provider_errors.py;
+// pinned for both tiers by tests/fixtures/blocked_finding_descriptions.json).
+export const BLOCKED_FINDING_DESCRIPTION =
+  "Discovery could not read subscription {sub_id}. Reason category: {category}. {cause} Network topology is unknown for this subscription.";
+export const BLOCKED_FINDING_CAUSES: Readonly<Record<string, string>> = {
+  auth_failed: "Azure rejected the discovery credential.",
+  access_denied: "The discovery identity lacks permission to read the subscription.",
+  throttled: "Azure Resource Manager throttled discovery.",
+  other: "An unexpected Azure API error occurred; see the discovery logs.",
+};
+export const BLOCKED_FINDING_LEGACY_DESCRIPTION =
+  "The service principal lacks permissions to discover subscription {sub_id}. Reason: {reason}. Network topology is unknown for this subscription.";
+export const BLOCKED_FINDING_MISSING_REASON = "insufficient permissions";
+const SUB_ID_FIELD = "{sub_id}";
+const SUB_ID_PATTERN = "[\\w.-]+";
+
+export function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function fillFields(template: string, fields: Record<string, string>): string {
+  return Object.entries(fields).reduce((text, [name, value]) => text.split(`{${name}}`).join(value), template);
+}
+
+// `template` filled with `fields` and escaped, its {sub_id} a pattern.
+function descriptionPattern(template: string, fields: Record<string, string>): string {
+  const [head, tail] = template.split(SUB_ID_FIELD);
+  return escapeRegExp(head) + SUB_ID_PATTERN + escapeRegExp(fillFields(tail, fields));
+}
+
+// Exactly the descriptions apps/cna-api writes since CORE #316, each rebuilt
+// from its fixed fields, so they are shown as is (CORE #319). A run before
+// CORE #312 put raw provider text after "Reason:", which never matches.
 const CURRENT_BLOCKED_DESCRIPTION = new RegExp(
-  `^Discovery could not read subscription [\\w.-]+\\. Reason category: (?:${CATEGORY_ALTERNATION})\\. ` +
-    `[^\\r\\n]*Network topology is unknown for this subscription\\.$`,
+  `^(?:${[
+    ...Object.entries(BLOCKED_FINDING_CAUSES).map(([category, cause]) =>
+      descriptionPattern(BLOCKED_FINDING_DESCRIPTION, { category, cause }),
+    ),
+    ...[BLOCKED_FINDING_MISSING_REASON, BLOCKED_FINDING_UNKNOWN_REASON].map((reason) =>
+      descriptionPattern(BLOCKED_FINDING_LEGACY_DESCRIPTION, { reason }),
+    ),
+  ].join("|")})$`,
 );
 
 // A finding description fit for a page or export (CORE #319). A blocked-
@@ -51,6 +87,17 @@ export function displaySafeFindingDescription(title: string | null | undefined, 
 
 // Most actionable first; mirrors CATEGORY_PRECEDENCE in provider_errors.py.
 const BANNER_PRECEDENCE: readonly DiscoveryReasonCategory[] = DISCOVERY_REASON_CATEGORIES;
+
+// AZURE_BLOCK_REMEDIATION in cna/modules/network/discovery/azure_discovery.py:
+// the fixed remediation an Azure block_reason and the progress log carry after
+// the category (pinned by tests/fixtures/discovery_block_reasons.json).
+export const AZURE_BLOCK_REMEDIATION: Readonly<Record<string, string>> = {
+  auth_failed:
+    "Azure rejected the discovery credential. For a service principal, check its client secret or certificate is current and belongs to this tenant. For DefaultAzureCredential (managed identity, workload identity or environment credentials), check the identity is enabled for this appliance and can sign in to this tenant. Then re-run discovery.",
+  access_denied: "Grant the service principal the Reader role on this subscription, then re-run discovery.",
+  throttled: "Azure Resource Manager throttled discovery. Re-run discovery later.",
+  other: "An unexpected Azure API error occurred. See the API logs for details, then re-run discovery.",
+};
 
 // Inventory-banner advice for categories that are not a missing role. The
 // banner keeps its Reader-role text for access_denied and for reasons with no

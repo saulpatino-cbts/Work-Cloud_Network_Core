@@ -61,13 +61,54 @@ BLOCKED_FINDING_PROMPT_DESCRIPTION = (
     "Network topology is unknown for this subscription."
 )
 BLOCKED_FINDING_UNKNOWN_REASON = "see the discovery logs"
-#: The whole description ``apps/cna-api`` writes for a blocked subscription
-#: since CORE #316 (``BLOCKED_FINDING_DESCRIPTION`` there): fixed text keyed by
-#: the category, so it is shown as is. A run before CORE #312 wrote a different
-#: template with raw provider text after ``Reason:``, which never matches this.
+#: Blocked-subscription finding text ``apps/cna-api`` writes (CORE #312).
+#: ``{cause}`` comes from :data:`BLOCKED_FINDING_CAUSES`, keyed by the stored
+#: reason's category; nothing is copied from the stored reason itself.
+BLOCKED_FINDING_DESCRIPTION = (
+    "Discovery could not read subscription {sub_id}. Reason category: {category}. "
+    "{cause} Network topology is unknown for this subscription."
+)
+BLOCKED_FINDING_CAUSES: dict[str, str] = {
+    AUTH_FAILED: "Azure rejected the discovery credential.",
+    ACCESS_DENIED: "The discovery identity lacks permission to read the subscription.",
+    THROTTLED: "Azure Resource Manager throttled discovery.",
+    OTHER: "An unexpected Azure API error occurred; see the discovery logs.",
+}
+#: A reason with no category: missing, or free text from a run before CORE #312.
+#: A run before CORE #312 filled ``{reason}`` with that raw text; since then it
+#: is :data:`BLOCKED_FINDING_MISSING_REASON` or :data:`BLOCKED_FINDING_UNKNOWN_REASON`.
+BLOCKED_FINDING_LEGACY_DESCRIPTION = (
+    "The service principal lacks permissions to discover subscription {sub_id}. "
+    "Reason: {reason}. Network topology is unknown for this subscription."
+)
+BLOCKED_FINDING_MISSING_REASON = "insufficient permissions"
+#: What ``{sub_id}`` matches when a stored description is compared with the
+#: templates above (the id is the subscription's own, not provider text).
+_SUB_ID_FIELD = "{sub_id}"
+_SUB_ID_PATTERN = r"[\w.-]+"
+
+
+def _description_pattern(template: str, **fields: str) -> str:
+    """``template`` filled with ``fields`` and escaped, its ``{sub_id}`` a pattern."""
+    head, tail = template.split(_SUB_ID_FIELD)
+    return re.escape(head) + _SUB_ID_PATTERN + re.escape(tail.format(**fields))
+
+
+#: Exactly the descriptions ``apps/cna-api`` writes for a blocked subscription
+#: since CORE #316: each template rebuilt from its fixed fields, so it is shown
+#: as is. Anything else, including raw provider text a run before CORE #312
+#: put after ``Reason:``, never matches (CORE #319).
 _CURRENT_BLOCKED_DESCRIPTION_RE = re.compile(
-    rf"Discovery could not read subscription [\w.-]+\. Reason category: (?:{_CATEGORY_ALTERNATION})\. "
-    r"[^\r\n]*Network topology is unknown for this subscription\."
+    "|".join(
+        [
+            _description_pattern(BLOCKED_FINDING_DESCRIPTION, category=category, cause=cause)
+            for category, cause in BLOCKED_FINDING_CAUSES.items()
+        ]
+        + [
+            _description_pattern(BLOCKED_FINDING_LEGACY_DESCRIPTION, reason=reason)
+            for reason in (BLOCKED_FINDING_MISSING_REASON, BLOCKED_FINDING_UNKNOWN_REASON)
+        ]
+    )
 )
 
 

@@ -1,0 +1,30 @@
+{
+  "_comment": "Board CORE #319 shared vectors: the blocked-subscription finding descriptions apps/cna-api writes (templates and fixed fields from cna/modules/network/discovery/provider_errors.py). tests/unit/test_render_redaction.py asserts these equal the Python constants and that display_safe_finding_description keeps every accepted description and rebuilds every rejected one; apps/cna-web/lib/render-redaction.test.ts asserts the same of the web mirror.",
+  "template": "Discovery could not read subscription {sub_id}. Reason category: {category}. {cause} Network topology is unknown for this subscription.",
+  "causes": {
+    "auth_failed": "Azure rejected the discovery credential.",
+    "access_denied": "The discovery identity lacks permission to read the subscription.",
+    "throttled": "Azure Resource Manager throttled discovery.",
+    "other": "An unexpected Azure API error occurred; see the discovery logs."
+  },
+  "legacy_template": "The service principal lacks permissions to discover subscription {sub_id}. Reason: {reason}. Network topology is unknown for this subscription.",
+  "legacy_reasons": [
+    "insufficient permissions",
+    "see the discovery logs"
+  ],
+  "accepted": [
+    "Discovery could not read subscription 11111111-2222-3333-4444-555555555555. Reason category: auth_failed. Azure rejected the discovery credential. Network topology is unknown for this subscription.",
+    "Discovery could not read subscription 11111111-2222-3333-4444-555555555555. Reason category: access_denied. The discovery identity lacks permission to read the subscription. Network topology is unknown for this subscription.",
+    "Discovery could not read subscription 11111111-2222-3333-4444-555555555555. Reason category: throttled. Azure Resource Manager throttled discovery. Network topology is unknown for this subscription.",
+    "Discovery could not read subscription 11111111-2222-3333-4444-555555555555. Reason category: other. An unexpected Azure API error occurred; see the discovery logs. Network topology is unknown for this subscription.",
+    "The service principal lacks permissions to discover subscription 11111111-2222-3333-4444-555555555555. Reason: insufficient permissions. Network topology is unknown for this subscription.",
+    "The service principal lacks permissions to discover subscription 11111111-2222-3333-4444-555555555555. Reason: see the discovery logs. Network topology is unknown for this subscription."
+  ],
+  "rejected": [
+    "The service principal lacks permissions to discover subscription 11111111-2222-3333-4444-555555555555. Reason: RequestId: 5e1f-SENTINEL-319 arn:aws:iam::999988887777:role/Leak319. Network topology is unknown for this subscription.",
+    "Discovery could not read subscription 11111111-2222-3333-4444-555555555555. Reason category: other. RequestId: 5e1f-SENTINEL-319 arn:aws:iam::999988887777:role/Leak319 Network topology is unknown for this subscription.",
+    "Discovery could not read subscription 11111111-2222-3333-4444-555555555555. Reason category: other. An unexpected Azure API error occurred; see the discovery logs. RequestId: 5e1f-SENTINEL-319 arn:aws:iam::999988887777:role/Leak319 Network topology is unknown for this subscription.",
+    "Discovery could not read subscription 11111111-2222-3333-4444-555555555555. Reason category: throttled. An unexpected Azure API error occurred; see the discovery logs. Network topology is unknown for this subscription.",
+    "Discovery could not read subscription 11111111-2222-3333-4444-555555555555\nRequestId: 5e1f-SENTINEL-319 arn:aws:iam::999988887777:role/Leak319. Reason category: other. An unexpected Azure API error occurred; see the discovery logs. Network topology is unknown for this subscription."
+  ]
+}

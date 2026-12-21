@@ -1,0 +1,256 @@
+/**
+ * CORE #319 — discovery job rows written before CORE #312 can hold raw provider
+ * error text in progressLog and errorMessage. The connections page props and
+ * GET /api/discovery-jobs/[jobId] show them only through discovery-job-display.
+ */
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import type { ReactElement, ReactNode } from "react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const mocks = vi.hoisted(() => ({
+  requireSession: vi.fn(),
+  authorize: vi.fn(),
+  requireEngagement: vi.fn(),
+  engagementFindUnique: vi.fn(),
+  credentialFindMany: vi.fn(),
+  jobFindUnique: vi.fn(),
+  jobFindMany: vi.fn(),
+  jobUpdateMany: vi.fn(),
+  groupBy: vi.fn(),
+}));
+
+vi.mock("@/lib/engagement-authz", () => ({
+  requireSession: mocks.requireSession,
+  authorizeEngagement: mocks.authorize,
+  requireEngagement: mocks.requireEngagement,
+}));
+vi.mock("@/lib/prisma", () => ({
+  prisma: {
+    engagement: { findUnique: mocks.engagementFindUnique },
+    cloudCredential: { findMany: mocks.credentialFindMany },
+    discoveryJob: { findUnique: mocks.jobFindUnique, findMany: mocks.jobFindMany, updateMany: mocks.jobUpdateMany },
+    finding: { groupBy: mocks.groupBy },
+  },
+}));
+vi.mock("next/navigation", () => ({ notFound: () => { throw new Error("not found"); } }));
+vi.mock("../app/(dashboard)/engagements/[id]/cloud-credentials/credential-form", () => ({ CredentialForm: () => null }));
+vi.mock("../app/(dashboard)/engagements/[id]/connections/connections-panel", () => ({ ConnectionsPanel: () => null }));
+
+import ConnectionsPage from "../app/(dashboard)/engagements/[id]/connections/page";
+import { ConnectionsPanel } from "../app/(dashboard)/engagements/[id]/connections/connections-panel";
+import { GET } from "../app/api/discovery-jobs/[jobId]/route";
+import { AZURE_BLOCK_REMEDIATION } from "./discovery-block";
+import {
+  JOB_ERROR_SEE_LOGS,
+  METRICS_SDK_MISSING,
+  PROGRESS_SEE_LOGS,
+  displaySafeJobError,
+  displaySafeProgressLine,
+  displaySafeProgressLog,
+} from "./discovery-job-display";
+
+// Shared vectors (tests/fixtures/discovery_block_reasons.json): the block_reason
+// strings the backend stores, pinned against the Python constants.
+function findFixture(name: string): string {
+  let dir = process.cwd();
+  for (;;) {
+    const candidate = join(dir, "tests", "fixtures", name);
+    if (existsSync(candidate)) return candidate;
+    const parent = dirname(dir);
+    if (parent === dir) throw new Error(`Shared vectors not found: ${name}`);
+    dir = parent;
+  }
+}
+const BLOCK_REASONS = JSON.parse(readFileSync(findFixture("discovery_block_reasons.json"), "utf-8")) as {
+  azure: Record<string, string>;
+  azure_all_collectors_failed: string;
+};
+
+const SENTINELS = [
+  "arn:aws:iam::999988887777:role/Leak319",
+  "RequestId: 5e1f-SENTINEL-319",
+  "/subscriptions/0000-sentinel-319/resourceGroups/RG-SECRET-319",
+];
+const RAW = `(AuthorizationFailed) The client 'spn-319' with object id 'SENTINEL-319' does not have authorization on ${SENTINELS.join(" ")}`;
+
+function expectNoSentinel(text: string | null): void {
+  for (const sentinel of [...SENTINELS, "SENTINEL-319", "spn-319"]) expect(text ?? "").not.toContain(sentinel);
+}
+
+const T = "[09:14:02 UTC] ";
+// Every progress line format pre-#312 discovery wrote with raw exception text
+// (git show bd3505ea^:cna/modules/network/discovery/azure_discovery.py), with
+// its display form.
+const LEGACY_LINES: Array<[string, string]> = [
+  ...["NVA scan", "BGP data", "Observability data", "Metrics", "Front Door WAF scan", "Defender for Cloud"].map(
+    (label): [string, string] => [`${T}[Prod] ${label} skipped: ${RAW}`, `${T}[Prod] ${label} skipped: ${PROGRESS_SEE_LOGS}`],
+  ),
+  [`${T}FinOps/BC-DR analysis skipped: ${RAW}`, `${T}FinOps/BC-DR analysis skipped: ${PROGRESS_SEE_LOGS}`],
+  [`${T}[Prod] WARNING — vnets: HTTP 403 — ${RAW}`, `${T}[Prod] WARNING — vnets: ${PROGRESS_SEE_LOGS}`],
+  [`${T}[Prod] Metrics: ${RAW}`, `${T}[Prod] Metrics: ${PROGRESS_SEE_LOGS}`],
+  [
+    `${T}Pre-check: subscription 11111111-2222-3333-4444-555555555555 NOT accessible — ${RAW}. Verify SP has the Reader role on this subscription.`,
+    `${T}Pre-check: subscription 11111111-2222-3333-4444-555555555555 NOT accessible — ${PROGRESS_SEE_LOGS}.`,
+  ],
+  [`${T}  Prod: BLOCKED — ${RAW}`, `${T}  Prod: BLOCKED — ${PROGRESS_SEE_LOGS}`],
+  // A categorised-looking reason with provider text after it is not trusted.
+  [`${T}  Prod: BLOCKED — other: ${RAW}`, `${T}  Prod: BLOCKED — ${PROGRESS_SEE_LOGS}`],
+  // A raw head that contains a later marker cannot smuggle text past the first one.
+  [`${T}[Prod] BGP data skipped: ${RAW} Metrics: other`, `${T}[Prod] BGP data skipped: ${PROGRESS_SEE_LOGS}`],
+];
+
+// Lines current discovery writes: fixed text only, shown unchanged.
+const CURRENT_LINES = [
+  `${T}[Prod] BGP data skipped (throttled)`,
+  `${T}[Prod] NVA scan skipped (access_denied)`,
+  `${T}[Prod] WARNING — vnets: access_denied`,
+  `${T}[Prod] Metrics: throttled`,
+  `${T}[Prod] Metrics: ${METRICS_SDK_MISSING}`,
+  ...Object.entries(AZURE_BLOCK_REMEDIATION).map(
+    ([category, remediation]) =>
+      `${T}Pre-check: subscription 11111111-2222-3333-4444-555555555555 NOT accessible (${category}). ${remediation}`,
+  ),
+  ...Object.values(BLOCK_REASONS.azure).map((reason) => `${T}  Prod: BLOCKED — ${reason}`),
+  `${T}  Prod: BLOCKED — ${BLOCK_REASONS.azure_all_collectors_failed}`,
+  `${T}  Prod: BLOCKED — unknown error`,
+  `${T}Assuming role arn:aws:iam::123456789012:role/CNADiscovery`,
+  `${T}Discovery complete: 42 resources`,
+];
+
+describe("AZURE_BLOCK_REMEDIATION mirrors the backend", () => {
+  it.each(Object.entries(BLOCK_REASONS.azure))("%s", (category, reason) => {
+    expect(`${category}: ${AZURE_BLOCK_REMEDIATION[category]}`).toBe(reason);
+  });
+});
+
+describe("displaySafeProgressLine (CORE #319)", () => {
+  it.each(LEGACY_LINES)("redacts the provider text in %s", (line, shown) => {
+    const out = displaySafeProgressLine(line);
+    expectNoSentinel(out);
+    expect(out).toBe(shown);
+  });
+
+  it.each(CURRENT_LINES)("shows a current line unchanged: %s", (line) => {
+    expect(displaySafeProgressLine(line)).toBe(line);
+  });
+});
+
+describe("displaySafeProgressLog (CORE #319)", () => {
+  it("redacts every legacy line of a JSON log", () => {
+    const shown = displaySafeProgressLog(JSON.stringify(LEGACY_LINES.map(([line]) => line)));
+    expectNoSentinel(shown);
+    expect(JSON.parse(shown ?? "[]")).toEqual(LEGACY_LINES.map(([, out]) => out));
+  });
+
+  it("returns a current log byte for byte", () => {
+    const log = JSON.stringify(CURRENT_LINES);
+    expect(displaySafeProgressLog(log)).toBe(log);
+  });
+
+  it("redacts a plain-text log line by line", () => {
+    const shown = displaySafeProgressLog(LEGACY_LINES.map(([line]) => line).join("\n"));
+    expectNoSentinel(shown);
+    expect(shown).toBe(LEGACY_LINES.map(([, out]) => out).join("\n"));
+    expect(displaySafeProgressLog(null)).toBeNull();
+  });
+});
+
+// errorMessage written by runs before PY-011 (str(exc)) next to the messages
+// written today, which are shown unchanged.
+const LEGACY_ERRORS = [
+  RAW,
+  `An error occurred (AccessDenied) when calling the AssumeRole operation: User: ${SENTINELS[0]} is not authorized`,
+  `DefaultAzureCredential failed to retrieve a token. AADSTS700016: application SENTINEL-319 not found. ${SENTINELS[1]}`,
+  `Code: ResourceGroupNotFound\nMessage: Resource group 'RG-SECRET-319' could not be found. ${SENTINELS[2]}`,
+];
+const CURRENT_ERRORS = [
+  "Discovery failed. See the API logs for details.",
+  "Discovery interrupted: the API restarted while the job was running. Re-run discovery.",
+  "Job cancelled by user",
+  "AWS discovery refused (access_denied): Access denied by AWS. Fix: grant the role read access.",
+  "Discovery failed to start: the discovery API is unavailable.",
+];
+
+describe("displaySafeJobError (CORE #319)", () => {
+  it.each(LEGACY_ERRORS)("never echoes legacy provider text: %s", (message) => {
+    for (const cloud of ["azure", "aws"] as const) {
+      const shown = displaySafeJobError(message, cloud);
+      expectNoSentinel(shown);
+      expect(shown).not.toContain("RG-SECRET-319");
+    }
+  });
+
+  it("maps legacy authorization text to the fixed advice", () => {
+    expect(displaySafeJobError(RAW, "azure")).toMatch(/^Access denied by Azure/);
+    expect(displaySafeJobError(LEGACY_ERRORS[3], "azure")).toBe(JOB_ERROR_SEE_LOGS);
+  });
+
+  it.each(CURRENT_ERRORS)("shows a current message unchanged: %s", (message) => {
+    expect(displaySafeJobError(message, "azure")).toBe(message);
+    expect(displaySafeJobError(message, "aws")).toBe(message);
+  });
+});
+
+const legacyJob = {
+  id: "job-1",
+  engagementId: "eng-1",
+  status: "FAILED",
+  startedAt: null,
+  completedAt: null,
+  findingsCount: 0,
+  errorMessage: RAW,
+  progressLog: JSON.stringify([...LEGACY_LINES.map(([line]) => line), ...CURRENT_LINES]),
+  credentialId: "cred-1",
+  cancelRequestedAt: null,
+  heartbeatAt: new Date(),
+  createdAt: new Date(),
+  topologyJson: null,
+  updatedAt: new Date(),
+};
+
+beforeEach(() => {
+  vi.resetAllMocks();
+  mocks.requireSession.mockResolvedValue({ userId: "u1" });
+  mocks.authorize.mockResolvedValue({ ok: true, userId: "u1" });
+  mocks.requireEngagement.mockResolvedValue(undefined);
+  mocks.jobUpdateMany.mockResolvedValue({ count: 0 });
+  mocks.engagementFindUnique.mockResolvedValue({ id: "eng-1", members: [] });
+  mocks.credentialFindMany.mockResolvedValue([]);
+  mocks.jobFindMany.mockResolvedValue([legacyJob]);
+  mocks.jobFindUnique.mockResolvedValue(legacyJob);
+});
+
+function findPanelProps(node: ReactNode): { jobs: Array<{ errorMessage: string | null; progressLog: string | null }> } | null {
+  if (!node || typeof node !== "object") return null;
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const found = findPanelProps(child);
+      if (found) return found;
+    }
+    return null;
+  }
+  const element = node as ReactElement<{ children?: ReactNode; jobs?: unknown }>;
+  if (element.type === ConnectionsPanel) return element.props as never;
+  return findPanelProps(element.props?.children);
+}
+
+describe("legacy job rows reach the browser redacted (CORE #319)", () => {
+  it("connections page props", async () => {
+    const tree = await ConnectionsPage({ params: Promise.resolve({ id: "eng-1" }) });
+    const props = findPanelProps(tree);
+    expect(props).not.toBeNull();
+    const serialized = JSON.stringify(props?.jobs);
+    expectNoSentinel(serialized);
+    const lines = JSON.parse(props?.jobs[0].progressLog ?? "[]") as string[];
+    expect(lines.slice(LEGACY_LINES.length)).toEqual(CURRENT_LINES);
+  });
+
+  it("GET /api/discovery-jobs/[jobId] JSON", async () => {
+    const res = await GET(new Request("http://x/api/discovery-jobs/job-1"), { params: Promise.resolve({ jobId: "job-1" }) });
+    const text = await res.text();
+    expectNoSentinel(text);
+    const body = JSON.parse(text) as { progressLog: string };
+    expect((JSON.parse(body.progressLog) as string[]).slice(LEGACY_LINES.length)).toEqual(CURRENT_LINES);
+  });
+});

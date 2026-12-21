@@ -25,8 +25,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `block_reason` as fixed authorization advice where one applies and as
   "Discovery was blocked; see the discovery logs." otherwise, instead of its
   first line. Category-format reasons, blocked findings written since CORE
-  #316 and all other findings render unchanged. Backfilling the stored rows is a
-  separate follow-up.
+  #316 and all other findings render unchanged. The executive report, the HTML
+  preview, the `finding_detail.j2` card and the PPTX deck show an observed fact
+  through the same `finding_display` filter, whatever produced the report. A
+  blocked description is shown as is only when it is exactly one the API
+  writes, rebuilt from its fixed fields (`tests/fixtures/blocked_finding_descriptions.json`
+  pins the web and Python checks to the same strings), not when it merely starts
+  and ends like one. Discovery job rows are redacted too: the connections page
+  and `GET /api/discovery-jobs/[jobId]` show a pre-CORE #312 progress-log line
+  (`… skipped: <error>`, `WARNING — <collector>: HTTP <status> — <error>`,
+  `Metrics: <error>`, `NOT accessible — <error>`, `BLOCKED — <reason>`) with its
+  provider text replaced by "see the discovery logs", and an `errorMessage`
+  holding raw SDK error text as fixed advice or "Discovery failed; see the
+  discovery logs."; current lines and messages are unchanged. Backfilling the
+  stored rows is a separate follow-up, as is redacting the internal API's
+  `GET /discovery/jobs/{job_id}`, which the web tier does not call.
 - **Raw provider error text no longer reaches stored or displayed discovery
   data (CORE #312).** AWS `Error.Message` and Azure `HttpResponseError` text can
   carry account and subscription ids, ARNs, policy fragments and request ids, and

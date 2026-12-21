@@ -85,7 +85,7 @@ function messageText(reason: string): string {
 
 // The fixed text for a reason that maps to one (a categorised reason, the
 // sanitized AWS downstream error, or legacy authorization text), else null.
-function fixedErrorSummary(reason: string, cloud: ApplianceCloud): string | null {
+export function fixedErrorSummary(reason: string, cloud: ApplianceCloud): string | null {
   const text = messageText(reason);
   const firstLine = firstLineOf(reason);
   if (firstLine === AWS_SANITIZED_DOWNSTREAM_ERROR) {

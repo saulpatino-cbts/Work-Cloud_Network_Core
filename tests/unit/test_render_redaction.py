@@ -12,6 +12,7 @@ findings written since CORE #316 render unchanged.
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 import types
 from datetime import UTC, datetime
@@ -23,6 +24,10 @@ from cna.core.findings_schema import Finding, FindingsReport
 from cna.modules.network.discovery.provider_errors import (
     ACCESS_DENIED,
     AUTH_FAILED,
+    BLOCKED_FINDING_CAUSES,
+    BLOCKED_FINDING_DESCRIPTION,
+    BLOCKED_FINDING_LEGACY_DESCRIPTION,
+    BLOCKED_FINDING_MISSING_REASON,
     BLOCKED_FINDING_PROMPT_DESCRIPTION,
     BLOCKED_FINDING_TITLE_PREFIX,
     BLOCKED_FINDING_UNKNOWN_REASON,
@@ -36,11 +41,18 @@ from cna.report_engine.encyclopedia_report import (
     EncyclopediaReportRenderer,
     normalize_finding,
 )
+from cna.report_engine.executive_report import ExecutiveReportRenderer
+from cna.report_engine.finding_display import register_finding_display
+from cna.report_engine.html_preview import HtmlPreviewRenderer
 from cna.report_engine.obsidian_vault import ObsidianVaultRenderer
+from cna.report_engine.presentation_deck import PresentationDeckBuilder
 from cna.report_engine.technical_report import TechnicalReportRenderer
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _API_MAIN = _REPO_ROOT / "apps" / "cna-api" / "main.py"
+_TEMPLATES_DIR = _REPO_ROOT / "cna" / "report_engine" / "templates"
+# Shared with apps/cna-web/lib/render-redaction.test.ts (CORE #319 review L2).
+_DESCRIPTION_VECTORS = _REPO_ROOT / "tests" / "fixtures" / "blocked_finding_descriptions.json"
 
 SENTINELS = (
     "arn:aws:iam::999988887777:role/Leak319",
@@ -134,6 +146,49 @@ class TestCurrentBlockedFindingRendersUnchanged:
             display_safe_finding_description(finding["title"], finding["description"])
             == finding["description"]
         )
+
+    @pytest.mark.parametrize("block_reason", [None, "", RAW_PROVIDER_TEXT])
+    def test_fixed_legacy_template_is_shown_unchanged(self, api_main, block_reason):
+        sub = {
+            "subscription_id": "11111111-2222-3333-4444-555555555555",
+            "subscription_name": "Prod",
+            "discovery_blocked": True,
+            "block_reason": block_reason,
+        }
+        (finding,) = api_main._topology_to_findings(sub)
+        _assert_no_sentinel(finding["description"])
+        assert (
+            display_safe_finding_description(finding["title"], finding["description"])
+            == finding["description"]
+        )
+
+
+# ── Exact current-format check, shared with the web tier (review L2) ──────
+
+
+class TestBlockedDescriptionVectors:
+    """A description shows as is only when it is exactly one the API writes."""
+
+    vectors = json.loads(_DESCRIPTION_VECTORS.read_text(encoding="utf-8"))
+
+    def test_vectors_match_the_backend_constants(self):
+        assert self.vectors["template"] == BLOCKED_FINDING_DESCRIPTION
+        assert self.vectors["causes"] == BLOCKED_FINDING_CAUSES
+        assert self.vectors["legacy_template"] == BLOCKED_FINDING_LEGACY_DESCRIPTION
+        assert self.vectors["legacy_reasons"] == [
+            BLOCKED_FINDING_MISSING_REASON,
+            BLOCKED_FINDING_UNKNOWN_REASON,
+        ]
+
+    @pytest.mark.parametrize("description", vectors["accepted"])
+    def test_accepted_description_is_shown_unchanged(self, description):
+        assert display_safe_finding_description(BLOCKED_TITLE, description) == description
+
+    @pytest.mark.parametrize("description", vectors["rejected"])
+    def test_rejected_description_is_rebuilt(self, description):
+        shown = display_safe_finding_description(BLOCKED_TITLE, description)
+        assert shown != description
+        _assert_no_sentinel(shown)
 
 
 # ── Encyclopedia (normalize_finding → _domain_section.j2) ─────────────────
@@ -234,3 +289,52 @@ class TestObsidianVault:
             _assert_no_sentinel(text)
         assert any(GENERIC_DESCRIPTION in text for text in notes.values())
         assert any(NORMAL_DESCRIPTION in text for text in notes.values())
+
+
+# ── Executive report, HTML preview, finding partial and PPTX deck (review L1) ─
+
+
+class TestOtherReportSinks:
+    """Every renderer of observed_state.fact shows it through finding_display."""
+
+    def test_executive_report_carries_no_provider_text(self, tmp_path):
+        out = ExecutiveReportRenderer().render(_report(), tmp_path / "executive.html")
+        html = out.read_text(encoding="utf-8")
+        _assert_no_sentinel(html)
+        assert GENERIC_DESCRIPTION in html
+        assert NORMAL_DESCRIPTION in html
+
+    def test_html_preview_carries_no_provider_text(self, tmp_path):
+        out = HtmlPreviewRenderer().render(_report(), tmp_path / "preview.html")
+        html = out.read_text(encoding="utf-8")
+        _assert_no_sentinel(html)
+        assert GENERIC_DESCRIPTION in html
+        assert NORMAL_DESCRIPTION in html
+
+    def test_finding_detail_partial_carries_no_provider_text(self):
+        from jinja2 import Environment, FileSystemLoader, select_autoescape
+
+        env = Environment(
+            loader=FileSystemLoader(str(_TEMPLATES_DIR)), autoescape=select_autoescape(["html"])
+        )
+        register_finding_display(env)
+        finding_card = env.get_template("finding_detail.j2").module.finding_card
+        legacy, normal = _report().findings
+        shown = str(finding_card(legacy))
+        _assert_no_sentinel(shown)
+        assert GENERIC_DESCRIPTION in shown
+        assert NORMAL_DESCRIPTION in str(finding_card(normal))
+
+    def test_presentation_deck_carries_no_provider_text(self, tmp_path):
+        pptx = pytest.importorskip("pptx")
+        out = PresentationDeckBuilder().build(_report(), tmp_path / "deck.pptx")
+        texts = [
+            shape.text_frame.text
+            for slide in pptx.Presentation(str(out)).slides
+            for shape in slide.shapes
+            if shape.has_text_frame
+        ]
+        deck = "\n".join(texts)
+        _assert_no_sentinel(deck)
+        assert GENERIC_DESCRIPTION in deck
+        assert NORMAL_DESCRIPTION in deck

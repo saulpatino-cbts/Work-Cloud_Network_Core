@@ -48,7 +48,7 @@
 {% for f in critical_findings %}
 <div class="finding-block CRITICAL">
   <h3>[{{ f.rule_id }}] {{ f.title }}</h3>
-  <div class="fact">{{ f.observed_state.fact }}</div>
+  <div class="fact">{{ f.observed_state.fact | finding_display(f.title) }}</div>
   <strong>Resource:</strong> {{ f.resource_id }} ({{ f.resource_type }})<br>
   <strong>Account/Sub:</strong> {{ f.account_id }} | <strong>Region:</strong> {{ f.region }}
   {% if f.recommendations %}
@@ -67,7 +67,7 @@
 {% for f in high_findings %}
 <div class="finding-block HIGH">
   <h3>[{{ f.rule_id }}] {{ f.title }}</h3>
-  <div class="fact">{{ f.observed_state.fact }}</div>
+  <div class="fact">{{ f.observed_state.fact | finding_display(f.title) }}</div>
   <strong>Resource:</strong> {{ f.resource_id }} ({{ f.resource_type }})<br>
   <strong>Account/Sub:</strong> {{ f.account_id }} | <strong>Region:</strong> {{ f.region }}
 </div>

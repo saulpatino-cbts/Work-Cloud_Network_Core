@@ -1745,3 +1745,24 @@ def test_attach_and_the_start_deadline_are_one_locked_decision(job_lease):
         assert not attached.wait(0.2), "attach must wait for the lease lock"
     assert attached.wait(5)
     attacher.join(5)
+
+
+def test_an_idle_discovery_worker_keeps_no_reference_to_its_last_job(api_main):
+    """The request carries decrypted credentials; an idle worker must not pin it."""
+    import gc
+    import weakref
+
+    class _Request:
+        pass
+
+    request = _Request()
+    ref = weakref.ref(request)
+    future = api_main._discovery_pool.submit(lambda _r: None, request)
+    future.result(5)
+    del request, future
+    for _ in range(50):
+        gc.collect()
+        if ref() is None:
+            break
+        time.sleep(0.02)
+    assert ref() is None, "the idle worker still references the finished job's arguments"

@@ -995,7 +995,9 @@ class _DaemonThreadExecutor:
                     future.set_result(fn(*args))
                 except BaseException as exc:  # noqa: BLE001 — delivered through the future
                     future.set_exception(exc)
-            del item, future
+            # Drop every reference to the finished job before waiting again: its
+            # args carry the request, with decrypted cloud credentials.
+            del item, future, fn, args
             self._idle.release()
 
     def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:

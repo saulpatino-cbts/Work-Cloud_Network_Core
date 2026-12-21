@@ -79,6 +79,13 @@ export const AUDIT_ACTIONS = [
   "credential.save",
   /** A cloud credential row, and the findings tied to it, were removed. */
   "credential.delete",
+  /**
+   * A cloud connection test reached the cloud under the appliance's identity
+   * or a submitted key (board CORE #193). `outcome` is `failure` when the test
+   * failed, and `metadata.errorCategory` says how — a category, never the
+   * cloud's own error text, and never the external ID or any key.
+   */
+  "credential.test",
   /** The platform-wide active AI engine was switched. */
   "ai.engine.change",
   /** A BYO AI provider API key was saved or replaced. */

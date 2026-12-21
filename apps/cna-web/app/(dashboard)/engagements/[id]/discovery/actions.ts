@@ -8,7 +8,24 @@ import { checkRateLimit } from "@/lib/rate-limit";
 import { dedupeDiscoveryFindings } from "@/lib/dedupe-findings";
 import { apiHeaders } from "@/lib/api-client";
 import { sanitizeBackendDetail } from "@/lib/summarize-error";
+import { isRunnableCredential } from "@/lib/discovery-readiness";
 import type { CloudCredential } from "@prisma/client";
+
+// Board CORE #193 (security review F1/F2): an appliance-identity credential is
+// usable only once it has passed the appliance-identity test, which proves the
+// client's role enforces the generated external ID and is not in the
+// appliance's own account. Until then discovery refuses it.
+const UNVERIFIED_APPLIANCE_CREDENTIAL_ERROR =
+  "This AWS credential has not passed Test and save yet. Test it on the Cloud Credentials page first.";
+
+// Review R3: the API answers 422 when a stored credential no longer passes the
+// shared validator; its (sanitised) detail says what to re-save, so show it.
+const HTTP_UNPROCESSABLE_ENTITY = 422;
+const START_REFUSED_FALLBACK = "Discovery refused this credential. Re-save it on Cloud Credentials.";
+
+function applianceCloudFor(cred: CloudCredential): "aws" | "azure" {
+  return cred.platform === "AWS" ? "aws" : "azure";
+}
 
 // Platform-shaped /discovery/start payload; secrets are decrypted here, at the
 // last moment before the internal API call, and never persisted in plaintext.
@@ -20,10 +37,17 @@ function buildStartPayload(cred: CloudCredential, jobId: string, engagementId: s
       credential_id: cred.id,
       platform: "AWS",
       aws_role_arn: cred.awsRoleArn,
-      aws_external_id: cred.awsExternalId,
+      // Appliance identity uses only the external ID the appliance generated;
+      // a key credential uses the client-chosen one. Never mixed.
+      aws_external_id:
+        cred.awsAuthMode === "APPLIANCE_IDENTITY" ? cred.awsApplianceExternalId : cred.awsExternalId,
       aws_regions: cred.awsRegions,
-      aws_access_key_id: cred.awsAccessKeyId,
-      aws_secret_access_key: cred.awsSecretEnc ? decrypt(cred.awsSecretEnc) : null,
+      // Board CORE #193: the stored mode travels explicitly, and a key is sent
+      // only with ACCESS_KEY, so the API never has to guess between the two.
+      aws_auth_mode: cred.awsAuthMode,
+      aws_access_key_id: cred.awsAuthMode === "ACCESS_KEY" ? cred.awsAccessKeyId : null,
+      aws_secret_access_key:
+        cred.awsAuthMode === "ACCESS_KEY" && cred.awsSecretEnc ? decrypt(cred.awsSecretEnc) : null,
     };
   }
   return {
@@ -37,9 +61,14 @@ function buildStartPayload(cred: CloudCredential, jobId: string, engagementId: s
   };
 }
 
-export async function startAllDiscovery(
-  engagementId: string,
-): Promise<{ error?: string; started?: number }> {
+export type StartAllDiscoveryResult = {
+  error?: string;
+  started?: number;
+  /** Review R4: labels of appliance-identity credentials not yet verified. */
+  skippedUnverified?: string[];
+};
+
+export async function startAllDiscovery(engagementId: string): Promise<StartAllDiscoveryResult> {
   const gate = await authorizeEngagement(engagementId, "discovery:run");
   if (!gate.ok) return { error: denialMessage(gate) };
 
@@ -49,10 +78,26 @@ export async function startAllDiscovery(
     return { error: "Too many requests. Please wait before starting discovery again." };
   }
 
-  const credentials = await prisma.cloudCredential.findMany({
+  const allCredentials = await prisma.cloudCredential.findMany({
     where: { engagementId },
   });
-  if (!credentials.length) return { error: "No credentials configured." };
+  if (!allCredentials.length) return { error: "No credentials configured." };
+  const credentials = allCredentials.filter(isRunnableCredential);
+  const skippedUnverified = allCredentials
+    .filter((cred) => !isRunnableCredential(cred))
+    .map((cred) => cred.label);
+  if (skippedUnverified.length) {
+    console.warn(
+      `startAllDiscovery: skipped ${skippedUnverified.length} unverified credential(s) for engagement ${engagementId}:`,
+      skippedUnverified,
+    );
+  }
+  if (!credentials.length) {
+    return {
+      error: `${UNVERIFIED_APPLIANCE_CREDENTIAL_ERROR} Not verified: ${skippedUnverified.join(", ")}.`,
+      skippedUnverified,
+    };
+  }
 
   // Clean up legacy duplicate findings at this mutation point (see helper).
   await dedupeDiscoveryFindings(engagementId);
@@ -81,11 +126,20 @@ export async function startAllDiscovery(
         body: JSON.stringify(buildStartPayload(cred, job.id, engagementId)),
       });
       if (!res.ok) {
+        // Same rule as startDiscovery: the raw body stays in the server log;
+        // the job row gets the sanitised detail, which names the fix on a 422.
+        const body = await res.text();
+        console.error(`[startAllDiscovery] job ${job.id} API ${res.status}:`, body.slice(0, 500));
+        const message = sanitizeBackendDetail(
+          body,
+          `Discovery failed to start (API error ${res.status}).`,
+          applianceCloudFor(cred),
+        );
         await prisma.discoveryJob.update({
           where: { id: job.id },
-          data: { status: "FAILED", errorMessage: `API error ${res.status}` },
+          data: { status: "FAILED", errorMessage: message },
         });
-        throw new Error(`API error ${res.status}`);
+        throw new Error(message);
       }
     }),
   );
@@ -110,11 +164,12 @@ export async function startAllDiscovery(
     if (started === 0)
       return {
         error: `All ${failed} discovery job(s) failed to start. Check the credential configuration and try again — details are in the job list below.`,
+        skippedUnverified,
       };
   }
 
   revalidatePath(`/engagements/${engagementId}`);
-  return { started };
+  return { started, skippedUnverified };
 }
 
 export async function startDiscovery(
@@ -138,6 +193,7 @@ export async function startDiscovery(
     where: { id: credentialId },
   });
   if (!cred || cred.engagementId !== engagementId) return { error: "Credential not found." };
+  if (!isRunnableCredential(cred)) return { error: UNVERIFIED_APPLIANCE_CREDENTIAL_ERROR };
 
   // Clean up legacy duplicate findings at this mutation point (see helper).
   await dedupeDiscoveryFindings(engagementId);
@@ -168,17 +224,18 @@ export async function startDiscovery(
       // summary to the job row that the UI renders.
       const body = await res.text();
       console.error(`[startDiscovery] job ${job.id} API ${res.status}:`, body.slice(0, 500));
+      const message = sanitizeBackendDetail(
+        body,
+        `Discovery failed to start (API error ${res.status}).`,
+        applianceCloudFor(cred),
+      );
       await prisma.discoveryJob.update({
         where: { id: job.id },
-        data: {
-          status: "FAILED",
-          errorMessage: sanitizeBackendDetail(
-            body,
-            `Discovery failed to start (API error ${res.status}).`,
-            cred.platform === "AWS" ? "aws" : "azure",
-          ),
-        },
+        data: { status: "FAILED", errorMessage: message },
       });
+      if (res.status === HTTP_UNPROCESSABLE_ENTITY) {
+        return { error: message || START_REFUSED_FALLBACK };
+      }
       return { error: "Failed to start discovery. Check API logs." };
     }
   } catch (err: unknown) {

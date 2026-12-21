@@ -10,6 +10,7 @@ import { SubmitButton } from "@/components/ui/submit-button";
 import { summarizeErrorText } from "@/lib/summarize-error";
 import type { ApplianceCloud } from "@/lib/ai-engine-rules";
 import { useCoarseNow } from "@/lib/use-clock";
+import { bulkDiscoveryReadiness } from "@/lib/discovery-readiness";
 import type { CloudCredential, DiscoveryJob } from "@prisma/client";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -409,10 +410,13 @@ function DeleteCredentialButton({
 interface ConnectionsPanelProps {
   cloud: ApplianceCloud;
   engagementId: string;
-  credentials: Pick<
+  credentials: (Pick<
     CloudCredential,
     "id" | "label" | "platform" | "tenantId" | "subscriptionIds" | "awsRoleArn" | "awsRegions"
-  >[];
+  > & {
+    // Whether discovery would run it now (lib/discovery-readiness).
+    runnable: boolean;
+  })[];
   jobs: JobSummary[];
 }
 
@@ -637,6 +641,7 @@ function BulkDiscoverButton({
   const router = useRouter();
   const [isPending, startTransition] = useTransition();
   const [error, setError] = useState<string | null>(null);
+  const [skippedNotice, setSkippedNotice] = useState<string | null>(null);
 
   const canRun = allHaveRun || noneHaveRun;
   const label = allHaveRun ? "↺ Re-sync all data" : "▶ Discover all";
@@ -650,8 +655,15 @@ function BulkDiscoverButton({
 
   function handleClick() {
     setError(null);
+    setSkippedNotice(null);
     startTransition(async () => {
       const result = await startAllDiscovery(engagementId);
+      // Review R4: say which credentials were left out because they have not
+      // passed Test and save, instead of skipping them silently.
+      const skipped = result.skippedUnverified ?? [];
+      if (skipped.length && !result.error) {
+        setSkippedNotice(`Skipped (not yet verified with Test and save): ${skipped.join(", ")}`);
+      }
       if (result.error) {
         setError(result.error);
       } else {
@@ -663,6 +675,9 @@ function BulkDiscoverButton({
   return (
     <div className="flex flex-col items-end gap-1 pt-1">
       {error && <span className="text-xs text-red-600 dark:text-red-400">{error}</span>}
+      {skippedNotice && (
+        <span className="text-xs text-amber-700 dark:text-amber-400">{skippedNotice}</span>
+      )}
       <button
         type="button"
         onClick={handleClick}
@@ -708,10 +723,9 @@ export function ConnectionsPanel({
   }
 
   const credentialsWithJobs = new Set(jobs.map((j) => j.credentialId).filter(Boolean));
-  const allHaveRun =
-    credentials.length > 0 && credentials.every((c) => credentialsWithJobs.has(c.id));
-  const noneHaveRun =
-    credentials.length > 0 && credentials.every((c) => !credentialsWithJobs.has(c.id));
+  // Counted over the credentials startAllDiscovery would run: an unverified
+  // draft never blocks bulk discovery or re-sync of the verified ones.
+  const { allHaveRun, noneHaveRun } = bulkDiscoveryReadiness(credentials, credentialsWithJobs);
   const anyActive = jobs.some((j) => ACTIVE_STATUSES.has(j.status));
 
   return (

@@ -97,6 +97,11 @@ _BOTOCORE = (
     "botocore default credential chain"  # `cna discover aws`, boto3 clients in cna/ai_engine.
 )
 _NEXT_AUTH = "next-auth"
+# azure-identity EnvironmentCredential, the first link of DefaultAzureCredential (azure_discovery,
+# cna/ai_engine). cna/core/auth.py read these too until CORE #193 removed its unused stubs.
+_AZURE_IDENTITY = "azure-identity EnvironmentCredential (DefaultAzureCredential chain)"
+# Read only by the unused credential stubs that CORE #193 removed from cna/core/auth.py.
+_REMOVED_AUTH_STUB = "only reader was the unused cna/core/auth.py stub removed by CORE #193"
 
 # Documented in the inventory but read by a dependency rather than by our own code. Each entry names
 # the reader, so a stale row cannot hide here.
@@ -104,6 +109,9 @@ READ_BY_DEPENDENCY = {
     "AWS_ACCESS_KEY_ID": _BOTOCORE,
     "AWS_SECRET_ACCESS_KEY": _BOTOCORE,
     "AWS_SESSION_TOKEN": _BOTOCORE,
+    "AZURE_CLIENT_ID": _AZURE_IDENTITY,
+    "AZURE_CLIENT_SECRET": _AZURE_IDENTITY,
+    "AZURE_TENANT_ID": _AZURE_IDENTITY,
     # next-auth reads its own signing secret from the environment. apps/cna-web/lib/auth.ts
     # configures NextAuth but never touches this variable.
     "NEXTAUTH_SECRET": _NEXT_AUTH,
@@ -118,6 +126,12 @@ INJECTED_NOT_READ = {
     # Application Insights collector is wired up in cna/, apps/cna-api/ or apps/cna-web/ (the only
     # azure-monitor dependency is azure-monitor-query, used for traffic analytics, not for export).
     "APPLICATIONINSIGHTS_CONNECTION_STRING": "no telemetry exporter is initialised in this repo",
+    # Provisioned by the Azure appliance's Terraform; no CNA code opens a Key Vault.
+    "AZURE_KEY_VAULT_URL": _REMOVED_AUTH_STUB,
+    # Discovery takes role ARNs and the external ID per engagement from the web app, not from
+    # these process variables; the names stay for the publish workflow secret of the same name.
+    "CNA_AWS_EXTERNAL_ID": _REMOVED_AUTH_STUB,
+    "CNA_AWS_ROLE_ARN": _REMOVED_AUTH_STUB,
 }
 
 # Documented in apps/cna-web/.env.example and read by a web dependency rather than by the web app's

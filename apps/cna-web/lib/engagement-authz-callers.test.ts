@@ -29,6 +29,8 @@ const mocks = vi.hoisted(() => ({
   member: vi.fn(),
   // mutating sinks — if any of these is touched by a denied role, the gate failed
   credentialUpsert: vi.fn(),
+  credentialUpdateMany: vi.fn(),
+  credentialCreate: vi.fn(),
   credentialDeleteMany: vi.fn(),
   jobCreate: vi.fn(),
   deliverableCreate: vi.fn(),
@@ -70,6 +72,7 @@ vi.mock("@/lib/prisma", () => ({
     engagementMember: { findUnique: mocks.member, findFirst: mocks.memberFindFirst },
     cloudCredential: {
       upsert: mocks.credentialUpsert, deleteMany: mocks.credentialDeleteMany,
+      updateMany: mocks.credentialUpdateMany, create: mocks.credentialCreate,
       findMany: mocks.credentialFindMany, findFirst: mocks.credentialFindFirst,
       findUnique: mocks.credentialFindUnique,
     },
@@ -229,7 +232,8 @@ const CASES: Case[] = [
   { name: "addCloudCredential", capability: "credential:manage", denialError: "Access denied.",
     run: () => addCloudCredential(null, form()), mutators: () => [mocks.credentialUpsert] },
   { name: "addAwsCredential", capability: "credential:manage", denialError: "Access denied.",
-    run: () => addAwsCredential(null, form()), mutators: () => [mocks.credentialUpsert] },
+    run: () => addAwsCredential(null, form()),
+    mutators: () => [mocks.credentialUpsert, mocks.credentialUpdateMany, mocks.credentialCreate] },
   { name: "addBulkCredentials", capability: "credential:manage", denialError: "Access denied.",
     run: () => addBulkCredentials({
       engagementId: ENGAGEMENT, tenantId: "t", spClientId: "c", spClientSecret: PLACEHOLDER,
@@ -632,19 +636,32 @@ describe("createEngagement", () => {
   });
 });
 
-// ── credential test probes take no engagement id ─────────────────────────────
+// ── credential test probes ───────────────────────────────────────────────────
+// The Azure probe takes no engagement id and is gated on the capability
+// anywhere. The AWS probe is engagement-scoped (board CORE #193, security
+// review F3): it is gated on credential:manage for THAT engagement.
 
 describe("credential test probes", () => {
   const azure = () => testAzureConnection({ tenantId: "t", spClientId: "c", spClientSecret: PLACEHOLDER });
-  const aws = () => testAwsConnection({ roleArn: "arn:aws:iam::123456789012:role/R", accessKeyId: "k", secretAccessKey: PLACEHOLDER });
+  const aws = () => testAwsConnection({
+    engagementId: "eng-1", roleArn: "arn:aws:iam::123456789012:role/R", accessKeyId: "k", secretAccessKey: PLACEHOLDER,
+  });
 
-  it.each([["azure", azure], ["aws", aws]] as const)(
-    "refuses the %s probe to a user who manages credentials nowhere", async (_n, call) => {
-      mocks.auth.mockResolvedValue({ user: { id: "user-a", role: "CLIENT" } });
-      mocks.memberFindFirst.mockResolvedValue(null);
-      await expect(call()).resolves.toMatchObject({ ok: false, error: "Access denied." });
-      expect(mocks.fetch).not.toHaveBeenCalled();
-    });
+  it("refuses the azure probe to a user who manages credentials nowhere", async () => {
+    mocks.auth.mockResolvedValue({ user: { id: "user-a", role: "CLIENT" } });
+    mocks.memberFindFirst.mockResolvedValue(null);
+    await expect(azure()).resolves.toMatchObject({ ok: false, error: "Access denied." });
+    expect(mocks.fetch).not.toHaveBeenCalled();
+  });
+
+  it("refuses the aws probe to a non-member of the engagement", async () => {
+    mocks.auth.mockResolvedValue({ user: { id: "user-a", role: "ANALYST" } });
+    // A credential manager elsewhere is not enough: the probe is engagement-scoped.
+    mocks.memberFindFirst.mockResolvedValue({ role: "ANALYST" });
+    mocks.member.mockResolvedValue(null);
+    await expect(aws()).resolves.toMatchObject({ ok: false, error: "Access denied." });
+    expect(mocks.fetch).not.toHaveBeenCalled();
+  });
 
   it.each([["azure", azure], ["aws", aws]] as const)(
     "refuses the %s probe to a signed-out caller", async (_n, call) => {
@@ -653,9 +670,9 @@ describe("credential test probes", () => {
       expect(mocks.fetch).not.toHaveBeenCalled();
     });
 
-  it("allows the aws probe for a credential manager", async () => {
+  it("allows the aws probe for a credential manager of the engagement", async () => {
     mocks.auth.mockResolvedValue({ user: { id: "user-a", role: "ANALYST" } });
-    mocks.memberFindFirst.mockResolvedValue({ role: "ANALYST" });
+    mocks.member.mockResolvedValue({ role: "ANALYST" });
     const result = await aws();
     expect(result).not.toMatchObject({ error: "Access denied." });
   });

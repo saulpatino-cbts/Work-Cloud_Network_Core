@@ -152,7 +152,7 @@ enrichment = [
 # enrichment extra remains optional.
 api = [
     "fastapi>=0.168.3",
-    "uvicorn[standard]>=0.56.0",
+    "uvicorn[standard]>=0.58.0",
     "psycopg2-binary>=2.9",
     # Must agree with the `enrichment` bound above — same package, same reason.
     # This image is where the observability scan actually runs, so a mismatch

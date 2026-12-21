@@ -44,6 +44,7 @@ vi.mock("@/lib/prisma", () => {
       engagement: {
         findUnique: async () => ({ id: "eng-1", name: "E", clientOrg: "Org" }),
         update: rec("engagement.update", (...a: unknown[]) => mocks.engagementUpdate(...a)),
+        updateMany: rec("engagement.updateMany", (...a: unknown[]) => mocks.engagementUpdate(...a)),
       },
       $executeRaw: rec("lock", (...a: unknown[]) => mocks.executeRaw(...a)),
     };
@@ -196,10 +197,10 @@ describe("completion and engagement → REVIEW commit together (review finding 2
     liveRunOf(null);
     await generateDeliverable(null, form("EXECUTIVE_SUMMARY"));
     const tx = completionTx();
-    expect(tx?.ops).toEqual(["deliverable.updateMany", "engagement.update"]);
+    expect(tx?.ops).toEqual(["deliverable.updateMany", "engagement.updateMany"]);
     expect(tx?.committed).toBe(true);
     expect(mocks.rootOps).not.toContain("engagement.update");
-    expect(mocks.engagementUpdate.mock.calls[0][0]).toEqual({ where: { id: "eng-1" }, data: { status: "REVIEW" } });
+    expect(mocks.engagementUpdate.mock.calls[0][0]).toEqual({ where: { id: "eng-1", status: { not: "DELIVERED" } }, data: { status: "REVIEW" } });
   });
 
   it("single-shot: a lost lease (0 rows) rolls back and never touches the engagement", async () => {
@@ -216,7 +217,7 @@ describe("completion and engagement → REVIEW commit together (review finding 2
     await generateDeliverable(null, form("COMPREHENSIVE_ASSESSMENT"));
     const run = mocks.after.mock.calls[0][0] as () => Promise<void>;
     await run();
-    expect(completionTx()?.ops).toEqual(["deliverable.updateMany", "engagement.update"]);
+    expect(completionTx()?.ops).toEqual(["deliverable.updateMany", "engagement.updateMany"]);
     expect(mocks.rootOps).not.toContain("engagement.update");
 
     vi.clearAllMocks();
@@ -287,10 +288,10 @@ describe("generate-all moves the engagement to REVIEW on completion only (PRRT_k
     expect(mocks.engagementUpdate).not.toHaveBeenCalled();
 
     await (mocks.after.mock.calls[0][0] as () => Promise<void>)();
-    const completions = mocks.txLog.filter((t) => t.ops.includes("engagement.update"));
+    const completions = mocks.txLog.filter((t) => t.ops.includes("engagement.updateMany"));
     expect(completions).toHaveLength(5); // comprehensive + 4 single-shot
     for (const tx of completions) {
-      expect(tx.ops).toEqual(["deliverable.updateMany", "engagement.update"]);
+      expect(tx.ops).toEqual(["deliverable.updateMany", "engagement.updateMany"]);
       expect(tx.committed).toBe(true);
     }
     expect(mocks.rootOps).not.toContain("engagement.update");
@@ -336,7 +337,7 @@ describe("encyclopedia editions use the leased claim (PRRT_kwDOUbVS1c7HIWq9)", (
     });
     await expect(generateDeliverable(null, form("ENCYCLOPEDIA_CONDENSED"))).resolves.toEqual({ success: true });
     expect(mocks.deliverableCreate.mock.calls[0][0].data).toMatchObject({ status: "RUNNING", type: "ENCYCLOPEDIA_CONDENSED" });
-    expect(completionTx()?.ops).toEqual(["deliverable.updateMany", "engagement.update"]);
+    expect(completionTx()?.ops).toEqual(["deliverable.updateMany", "engagement.updateMany"]);
     expect(mocks.rootOps).not.toContain("deliverable.create");
   });
 

@@ -168,18 +168,23 @@ class LeaseLostError extends Error {
  * Guarded COMPLETED plus the engagement update, in ONE transaction: the
  * engagement changes only if this process still owned the row (exactly one row
  * updated); otherwise everything rolls back and false is returned (lost lease).
+ * A DELIVERED engagement is never moved back: a generation that completes after
+ * the engagement was published leaves its status alone.
  */
 export async function completeDeliverableWithEngagement(
   id: string,
   data: Omit<Prisma.DeliverableUpdateManyMutationInput, "status">,
   engagementId: string,
-  engagementData: Prisma.EngagementUpdateInput,
+  engagementData: Prisma.EngagementUpdateManyMutationInput,
 ): Promise<boolean> {
   try {
     await prisma.$transaction(async (tx) => {
       const res = await tx.deliverable.updateMany({ where: ownedWhere(id), data: { ...data, status: "COMPLETED" } });
       if (res.count !== 1) throw new LeaseLostError(id);
-      await tx.engagement.update({ where: { id: engagementId }, data: engagementData });
+      await tx.engagement.updateMany({
+        where: { id: engagementId, status: { not: "DELIVERED" } },
+        data: engagementData,
+      });
     });
     return true;
   } catch (err) {

@@ -579,8 +579,13 @@ jobs:
       - name: Smoke test — /api/health over HTTPS (CNA_WEB_TLS_MODE=self-signed)
         env:
           WEB_DIGEST: ${{ steps.build_web.outputs.digest }}
+          CONTAINER: cna-web-smoke-tls
+          SMOKE_DEADLINE_SECONDS: "90"
+          SMOKE_POLL_SECONDS: "2"
         run: |
-          docker run -d --name cna-web-smoke-tls \
+          cleanup() { docker rm -f "$CONTAINER" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          docker run -d --name "$CONTAINER" \
             -e CNA_WEB_TLS_MODE=self-signed \
             -e DATABASE_URL="postgresql://test:test@localhost:5432/test?sslmode=disable" \
             -e NEXTAUTH_URL="https://localhost:3000" \
@@ -590,15 +595,22 @@ jobs:
             -e AZURE_AD_TENANT_ID="00000000-0000-0000-0000-000000000000" \
             -p 127.0.0.1:3000:3000 \
             "docker.io/${DOCKERHUB_NAMESPACE}/cna@${WEB_DIGEST}"
-          sleep 15
+          # Poll until /api/health answers over HTTPS, the container stops, or
+          # the deadline passes — no fixed sleep.
+          STATUS=000
+          DEADLINE=$((SECONDS + SMOKE_DEADLINE_SECONDS))
+          while [ "$SECONDS" -lt "$DEADLINE" ]; do
+            STATUS=$(curl -sk --max-time 5 -o /dev/null -w "%{http_code}" https://127.0.0.1:3000/api/health || true)
+            case "$STATUS" in 200|503) break ;; esac
+            [ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null)" = "true" ] || break
+            sleep "$SMOKE_POLL_SECONDS"
+          done
+          PLAIN=$(curl -s --max-time 5 -o /dev/null -w "%{http_code}" http://127.0.0.1:3000/api/health || true)
           echo "--- container status ---"
-          docker ps -a --filter name=cna-web-smoke-tls --format "table {{.Status}}\t{{.Ports}}"
+          docker ps -a --filter "name=$CONTAINER" --format "table {{.Status}}\t{{.Ports}}"
           echo "--- container logs ---"
-          docker logs cna-web-smoke-tls || true
+          docker logs "$CONTAINER" || true
           echo "--- end logs ---"
-          STATUS=$(curl -sk -o /dev/null -w "%{http_code}" https://127.0.0.1:3000/api/health || true)
-          PLAIN=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:3000/api/health || true)
-          docker rm -f cna-web-smoke-tls
           if [ "$STATUS" != "200" ] && [ "$STATUS" != "503" ]; then
             echo "::error::TLS smoke test got status '${STATUS}' over HTTPS — the container did not serve /api/health."
             exit 1

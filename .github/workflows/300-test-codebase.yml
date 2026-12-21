@@ -405,16 +405,28 @@ jobs:
       # checks on the published digest before signing.
       - name: Smoke test — web /api/health over HTTP (default) and HTTPS (self-signed)
         if: matrix.key == 'web'
+        env:
+          SMOKE_DEADLINE_SECONDS: "90"
+          SMOKE_POLL_SECONDS: "2"
         run: |
+          CONTAINERS=(cna-web-smoke-off cna-web-smoke-tls cna-web-smoke-bad)
+          cleanup() { docker rm -f "${CONTAINERS[@]}" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
           probe() {
-            local name="$1" mode="$2" url="$3" status
+            local name="$1" mode="$2" url="$3" status=000 deadline
             docker run -d --name "$name" -e CNA_WEB_TLS_MODE="$mode" \
               -e DATABASE_URL="postgresql://smoke@127.0.0.1:5432/none?sslmode=disable" \
               -e NEXTAUTH_SECRET="ci-smoke-secret-not-real" \
               -p 127.0.0.1:3000:3000 cna-ci:web >/dev/null
-            sleep 15
+            # Poll until it answers, the container stops, or the deadline passes.
+            deadline=$((SECONDS + SMOKE_DEADLINE_SECONDS))
+            while [ "$SECONDS" -lt "$deadline" ]; do
+              status=$(curl -sk --max-time 5 -o /dev/null -w "%{http_code}" "$url" || true)
+              case "$status" in 200|503) break ;; esac
+              [ "$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null)" = "true" ] || break
+              sleep "$SMOKE_POLL_SECONDS"
+            done
             docker logs "$name" || true
-            status=$(curl -sk -o /dev/null -w "%{http_code}" "$url" || true)
             docker rm -f "$name" >/dev/null
             if [ "$status" != "200" ] && [ "$status" != "503" ]; then
               echo "::error::web smoke (CNA_WEB_TLS_MODE='${mode}') got status '${status}' from ${url}"

@@ -210,6 +210,6 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
 
 # runtime/start.mjs loads the standalone server (/app/app/server.js, due to
 # outputFileTracingRoot path mirroring) unchanged when CNA_WEB_TLS_MODE is unset
-# or `off`; with `self-signed` it generates a per-start certificate under /tmp and
+# or `off`; with `self-signed` it generates a per-start certificate in memory and
 # terminates TLS on PORT in front of it (design note in runtime/tls.mjs, CORE #251).
 CMD ["node", "runtime/start.mjs"]

@@ -1,25 +1,24 @@
 import { X509Certificate, createPrivateKey, createPublicKey } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import type { AddressInfo } from "node:net";
-import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CERT_VALIDITY_DAYS,
-  TLS_DIR_PREFIX,
+  TLS_HANDSHAKE_TIMEOUT_MS,
+  TLS_MAX_CONNECTIONS,
   TLS_MODE_ENV,
+  createHandshakeErrorLog,
   certificateDnsNames,
   generateSelfSignedCertificate,
   parseTlsMode,
   resolveListenPort,
   startTlsForwarder,
-  writeTlsMaterial,
 } from "./tls.mjs";
 
-const APP_DIR = path.resolve(__dirname, "..");
-const POSIX = process.platform !== "win32";
+const RUNTIME_DIR = __dirname;
 
 describe("parseTlsMode (CNA_WEB_TLS_MODE)", () => {
   it("defaults to off when unset or blank", () => {
@@ -106,47 +105,49 @@ describe("generateSelfSignedCertificate", () => {
   });
 });
 
-describe("writeTlsMaterial", () => {
-  let base: string | undefined;
+describe("key material stays in memory", () => {
+  it.each(["tls.mjs", "start.mjs"])("%s never touches the filesystem", (file) => {
+    const source = readFileSync(path.join(RUNTIME_DIR, file), "utf8");
+    expect(source).not.toMatch(/from "node:fs(\/promises)?"|require\("(node:)?fs/);
+    expect(source).not.toMatch(/writeFile|mkdtemp|tmpdir/);
+  });
+});
+
+describe("createHandshakeErrorLog", () => {
   afterEach(() => {
-    if (base) rmSync(base, { recursive: true, force: true });
-    base = undefined;
+    vi.useRealTimers();
   });
 
-  it("writes into a fresh temp directory, outside the app directory", () => {
-    base = mkdtempSync(path.join(os.tmpdir(), "cna-web-tls-test-"));
-    const material = generateSelfSignedCertificate();
-    const files = writeTlsMaterial(material, base);
-    expect(path.basename(files.dir).startsWith(TLS_DIR_PREFIX)).toBe(true);
-    expect(path.dirname(files.dir)).toBe(base);
-    expect(path.relative(APP_DIR, files.dir).startsWith("..")).toBe(true);
-    expect(readFileSync(files.keyPath, "utf8")).toBe(material.keyPem);
-    expect(readFileSync(files.certPath, "utf8")).toBe(material.certPem);
-    files.cleanup();
-    expect(existsSync(files.dir)).toBe(false);
+  it("logs the first failure at once, then at most one aggregated line per interval", () => {
+    vi.useFakeTimers();
+    const log = vi.fn();
+    const record = createHandshakeErrorLog(log, 1_000);
+    record("ERR_SSL_HTTP_REQUEST");
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(log.mock.calls[0][0]).toBe("TLS handshake failed 1 time(s): ERR_SSL_HTTP_REQUEST×1");
+
+    for (let i = 0; i < 500; i++) record(i % 2 ? "ECONNRESET" : "ERR_SSL_HTTP_REQUEST");
+    expect(log).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(1_000);
+    expect(log).toHaveBeenCalledTimes(2);
+    expect(log.mock.calls[1][0]).toBe("TLS handshake failed 500 time(s): ERR_SSL_HTTP_REQUEST×250, ECONNRESET×250");
+
+    vi.advanceTimersByTime(5_000); // a quiet interval logs nothing…
+    expect(log).toHaveBeenCalledTimes(2);
+    record("ECONNRESET"); // …and the next failure is logged at once again
+    expect(log).toHaveBeenCalledTimes(3);
   });
 
-  it("defaults to the OS temp directory", () => {
-    const files = writeTlsMaterial(generateSelfSignedCertificate());
-    try {
-      expect(path.dirname(files.dir)).toBe(path.resolve(os.tmpdir()));
-    } finally {
-      files.cleanup();
-    }
-  });
-
-  it.skipIf(!POSIX)("uses mode 0700 for the directory and 0600 for the key", () => {
-    base = mkdtempSync(path.join(os.tmpdir(), "cna-web-tls-test-"));
-    const files = writeTlsMaterial(generateSelfSignedCertificate(), base);
-    expect(statSync(files.dir).mode & 0o777).toBe(0o700);
-    expect(statSync(files.keyPath).mode & 0o777).toBe(0o600);
-    expect(statSync(files.certPath).mode & 0o022).toBe(0);
-  });
-
-  it("refuses an unparseable key before writing anything", () => {
-    base = mkdtempSync(path.join(os.tmpdir(), "cna-web-tls-test-"));
-    expect(() => writeTlsMaterial({ keyPem: "not a key", certPem: "x" }, base)).toThrow();
-    expect(readdirSync(base)).toEqual([]);
+  it("bounds the number of distinct codes per line", () => {
+    vi.useFakeTimers();
+    const log = vi.fn();
+    const record = createHandshakeErrorLog(log, 1_000);
+    record("FIRST");
+    for (let i = 0; i < 100; i++) record(`CODE_${i}`);
+    vi.advanceTimersByTime(1_000);
+    const line = String(log.mock.calls[1][0]);
+    expect(line).toContain("other×");
+    expect(line.split(",").length).toBeLessThanOrEqual(17);
   });
 });
 
@@ -158,16 +159,11 @@ describe("startTlsForwarder", () => {
   const close = (s: http.Server | import("node:tls").Server) =>
     closers.push(() => new Promise<void>((r) => s.close(() => r())));
 
-  it("serves the upstream over TLS, passing headers through unchanged and never logging the key", async () => {
-    const upstream = http.createServer((req, res) => {
-      res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify({ path: req.url, proto: req.headers["x-forwarded-proto"] ?? null }));
-    });
+  async function startPair(handler: http.RequestListener, log = vi.fn()) {
+    const upstream = http.createServer(handler);
     await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", () => r()));
     close(upstream);
-
     const material = generateSelfSignedCertificate();
-    const log = vi.fn();
     const server = await startTlsForwarder({
       key: material.keyPem,
       cert: material.certPem,
@@ -178,7 +174,14 @@ describe("startTlsForwarder", () => {
       log,
     });
     close(server);
-    const port = (server.address() as AddressInfo).port;
+    return { server, material, log, port: (server.address() as AddressInfo).port };
+  }
+
+  it("serves the upstream over TLS, passing headers through unchanged and never logging the key", async () => {
+    const { material, log, port } = await startPair((req, res) => {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ path: req.url, proto: req.headers["x-forwarded-proto"] ?? null }));
+    });
 
     const { body, peerFingerprint } = await new Promise<{ body: string; peerFingerprint: string }>((resolve, reject) => {
       const req = https.get(
@@ -195,12 +198,94 @@ describe("startTlsForwarder", () => {
     expect(JSON.parse(body)).toEqual({ path: "/api/health", proto: "https" });
     expect(peerFingerprint).toBe(new X509Certificate(material.certPem).fingerprint256);
 
-    // A plain-HTTP client gets no response from the TLS port.
-    await new Promise<void>((resolve) => {
-      const req = http.get({ host: "127.0.0.1", port, path: "/" }, () => resolve());
-      req.on("error", () => resolve());
-    });
     const keyBody = material.keyPem.split("\n")[1];
     for (const call of log.mock.calls) expect(String(call[0])).not.toContain(keyBody);
+  });
+
+  it("gives a plain-HTTP client no HTTP response, and logs only the error code", async () => {
+    const { port, log } = await startPair((_req, res) => res.end("must not be reached"));
+    const outcome = await new Promise<{ status?: number; error?: string }>((resolve) => {
+      const req = http.get({ host: "127.0.0.1", port, path: "/" }, (res) => resolve({ status: res.statusCode }));
+      req.on("error", (err: NodeJS.ErrnoException) => resolve({ error: err.code ?? err.message }));
+    });
+    expect(outcome.status).toBeUndefined();
+    expect(outcome.error).toBeDefined();
+    await vi.waitFor(() => expect(log).toHaveBeenCalled());
+    expect(String(log.mock.calls[0][0])).toMatch(/^TLS handshake failed 1 time\(s\): [A-Z_]+×1$/);
+  });
+
+  it("forwards a client half-close and still delivers the answer (a transparent byte pipe)", async () => {
+    // A raw upstream that answers only after it has seen the client's half-close.
+    // (Next.js's own http server does not keep half-open connections — it has
+    // `httpAllowHalfOpen` off — so it behaves the same with TLS on or off.)
+    const net = await import("node:net");
+    const upstream = net.createServer({ allowHalfOpen: true }, (sock) => {
+      let request = "";
+      sock.on("data", (c) => (request += c));
+      sock.on("end", () => setTimeout(() => sock.end(`echo:${request.length}:late answer`), 50));
+    });
+    await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", () => r()));
+    closers.push(() => new Promise<void>((r) => upstream.close(() => r())));
+    const material = generateSelfSignedCertificate();
+    const server = await startTlsForwarder({
+      key: material.keyPem,
+      cert: material.certPem,
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      upstreamHost: "127.0.0.1",
+      upstreamPort: (upstream.address() as AddressInfo).port,
+    });
+    close(server);
+    const port = (server.address() as AddressInfo).port;
+
+    const tlsMod = await import("node:tls");
+    const payload = "GET /half HTTP/1.1\r\nHost: test\r\n\r\n";
+    const reply = await new Promise<string>((resolve, reject) => {
+      const socket = tlsMod.connect({ host: "127.0.0.1", port, rejectUnauthorized: false }, () => {
+        socket.write(payload);
+        socket.end(); // half-close: no more bytes from the client
+      });
+      let data = "";
+      socket.on("data", (c) => (data += c));
+      socket.on("end", () => resolve(data));
+      socket.on("error", reject);
+    });
+    expect(reply).toBe(`echo:${payload.length}:late answer`);
+  });
+
+  it("bounds connections and handshakes, and survives a listener error", async () => {
+    const { server, log } = await startPair((_req, res) => res.end());
+    expect(server.maxConnections).toBe(TLS_MAX_CONNECTIONS);
+    expect(TLS_HANDSHAKE_TIMEOUT_MS).toBe(60_000);
+    const err = Object.assign(new Error("accept failed"), { code: "EMFILE" });
+    expect(() => server.emit("error", err)).not.toThrow();
+    expect(log).toHaveBeenCalledWith("TLS listener error: EMFILE");
+  });
+
+  it("drops a client that never completes its handshake", async () => {
+    const net = await import("node:net");
+    const log = vi.fn();
+    const material = generateSelfSignedCertificate();
+    const server = await startTlsForwarder({
+      key: material.keyPem,
+      cert: material.certPem,
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      upstreamHost: "127.0.0.1",
+      upstreamPort: 1,
+      handshakeTimeoutMs: 200,
+      log,
+    });
+    close(server);
+    const started = Date.now();
+    await new Promise<void>((resolve) => {
+      const idle = net.connect((server.address() as AddressInfo).port, "127.0.0.1"); // sends nothing
+      idle.on("error", () => {});
+      idle.on("close", () => resolve());
+    });
+    expect(Date.now() - started).toBeLessThan(5_000);
+    await vi.waitFor(() =>
+      expect(log).toHaveBeenCalledWith("TLS handshake failed 1 time(s): ERR_TLS_HANDSHAKE_TIMEOUT×1"),
+    );
   });
 });

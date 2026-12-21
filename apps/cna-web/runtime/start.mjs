@@ -3,11 +3,10 @@
 //
 // CNA_WEB_TLS_MODE unset/blank/`off` (the default): loads the Next.js standalone
 // server.js exactly as `node app/server.js` did before — same PORT, same HOSTNAME,
-// same plain HTTP. `self-signed`: generates a key and certificate into a fresh
-// mode-0700 directory under the OS temp dir, moves Next.js to loopback, and
-// serves TLS on the original PORT through the forwarder in ./tls.mjs (the design
-// note is there). Any other value fails closed: the container exits non-zero
-// before anything listens.
+// same plain HTTP. `self-signed`: generates a key and certificate in memory (never
+// written to disk), moves Next.js to loopback, and serves TLS on the original
+// PORT through the forwarder in ./tls.mjs (the design note is there). Any other
+// value fails closed: the container exits non-zero before anything listens.
 import { createRequire } from "node:module";
 import {
   DEFAULT_LISTEN_HOST,
@@ -20,12 +19,15 @@ import {
   parseTlsMode,
   resolveListenPort,
   startTlsForwarder,
-  writeTlsMaterial,
 } from "./tls.mjs";
 
 /** The standalone server, relative to this file (/app/runtime → /app/app/server.js). */
 const STANDALONE_SERVER = "../app/server.js";
 const LOG_PREFIX = "[cna-web]";
+/** Signals on which the forwarder stops accepting (Next.js drains on the same ones). */
+const SHUTDOWN_SIGNALS = /** @type {const} */ (["SIGTERM", "SIGINT"]);
+/** 128 + signal number: the exit status a default signal death would give. */
+const SIGNAL_EXIT_CODES = { SIGTERM: 143, SIGINT: 130 };
 
 const require = createRequire(import.meta.url);
 
@@ -46,18 +48,13 @@ async function main() {
   }
 
   const material = generateSelfSignedCertificate();
-  const files = writeTlsMaterial(material);
-  // Best effort: runs on a normal exit. A SIGTERM ends the process by default
-  // (exit 143, as with `node app/server.js`) and skips it; /tmp is container
-  // scratch space and goes with the container either way.
-  process.on("exit", files.cleanup);
 
   // Next.js reads PORT/HOSTNAME when server.js loads: loopback only from here on.
   process.env.PORT = String(TLS_UPSTREAM_PORT);
   process.env.HOSTNAME = TLS_UPSTREAM_HOST;
   require(STANDALONE_SERVER);
 
-  await startTlsForwarder({
+  const forwarder = await startTlsForwarder({
     key: material.keyPem,
     cert: material.certPem,
     listenHost,
@@ -66,10 +63,22 @@ async function main() {
     upstreamPort: TLS_UPSTREAM_PORT,
     log,
   });
+  // On shutdown, stop accepting TLS connections at once; open ones keep flowing
+  // while Next.js drains. Next.js (16.5.1, start-server.js) installs its own
+  // SIGTERM/SIGINT handlers once it is ready, closes its server and exits — 143
+  // on SIGTERM, as with `node app/server.js`. If a signal arrives before Next.js
+  // has installed them, this handler is the only one and would otherwise swallow
+  // the signal, so it exits with the default signal status itself.
+  for (const signal of SHUTDOWN_SIGNALS) {
+    process.once(signal, () => {
+      forwarder.close();
+      if (process.listenerCount(signal) === 0) process.exit(SIGNAL_EXIT_CODES[signal]);
+    });
+  }
   log(
     `${TLS_MODE_ENV}=${mode}: TLS on ${listenHost}:${listenPort} → Next.js on ${TLS_UPSTREAM_HOST}:${TLS_UPSTREAM_PORT}; ` +
-      `certificate ${certificateFingerprint(material.certPem)} for ${material.dnsNames.join(", ")}, ` +
-      `valid until ${material.notAfter.toISOString()}, written to ${files.dir}`,
+      `in-memory certificate ${certificateFingerprint(material.certPem)} for ${material.dnsNames.join(", ")}, ` +
+      `valid until ${material.notAfter.toISOString()}`,
   );
 }
 

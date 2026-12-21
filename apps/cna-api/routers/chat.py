@@ -16,6 +16,7 @@ leave this process and are never logged.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sys
@@ -49,6 +50,21 @@ DATABASE_URL = os.environ.get("DATABASE_URL", "")
 # Keep in sync with apps/cna-web/lib/ai-engine.ts AI_ENGINE_SETTING_KEY and
 # lib/ai-byo-credentials.ts byoSettingKey()
 AI_ENGINE_SETTING_KEY = "ai.activeEngine"
+
+# Keep in sync with apps/cna-web/lib/ai-byo-credentials.ts
+# BYO_DATA_EGRESS_ACK_KEY (CORE #179, F-01). In byo-api mode no completion runs
+# until an admin has recorded that the customer accepts sending assessment data
+# to the third-party provider.
+BYO_DATA_EGRESS_ACK_KEY = "ai.byo.dataEgressAck"
+BYO_DATA_EGRESS_ACK_REQUIRED_MESSAGE = (
+    "Bring-your-own AI is blocked until an admin acknowledges on the AI Engine page that "
+    "assessment data (tenant and subscription ids, network ranges, public IPs, firewall "
+    "rules, findings, and document excerpts) will be sent to the selected third-party provider. "
+    "Saving or clearing a key, or changing the enabled providers, requires a new acknowledgement."
+)
+
+# Log line for configuration refusals: the exception class name only (CORE #179, F-13).
+CHAT_NOT_CONFIGURED_LOG = "chat refused: AI engine not configured (%s)"
 
 
 def _byo_setting_key(provider: str, field: str) -> str:
@@ -165,6 +181,8 @@ def _load_ai_settings(byo_providers: tuple[str, ...] = ()) -> dict[str, str]:
         setting_keys.extend(
             (_byo_setting_key(provider, "apiKey"), _byo_setting_key(provider, "model"))
         )
+    if allowed_providers:
+        setting_keys.append(BYO_DATA_EGRESS_ACK_KEY)
     try:
         with _get_db() as conn:
             with conn.cursor() as cur:
@@ -179,18 +197,45 @@ def _load_ai_settings(byo_providers: tuple[str, ...] = ()) -> dict[str, str]:
         return {}
 
 
+def _byo_data_egress_acknowledged(settings: dict[str, str], providers: tuple[str, ...]) -> bool:
+    """True when the ack row holds what the web tier writes: a JSON object
+    with a non-empty actorId and acknowledgedAt, and a provider list equal to
+    the configured CNA_BYO_AI_PROVIDERS (CORE #179, M-2) — an ack recorded for
+    another provider set does not cover this one. Anything else fails closed."""
+    raw = settings.get(BYO_DATA_EGRESS_ACK_KEY)
+    if not raw:
+        return False
+    try:
+        ack = json.loads(raw)
+    except ValueError:
+        return False
+    if not isinstance(ack, dict):
+        return False
+    if not all(
+        isinstance(ack.get(field), str) and ack[field] for field in ("actorId", "acknowledgedAt")
+    ):
+        return False
+    acked = ack.get("providers")
+    if not isinstance(acked, list) or not all(isinstance(item, str) for item in acked):
+        return False
+    return sorted(acked) == sorted(set(providers))
+
+
 def _load_byo_credentials(
     settings: dict[str, str],
     byo_providers: tuple[str, ...],
 ) -> tuple[dict[str, str | None], dict[str, str | None]]:
     """Decrypt the admin-entered BYO keys — only in byo-api mode, so a saas
-    appliance never needs CREDENTIAL_ENCRYPTION_KEY in the API container."""
+    appliance never needs CREDENTIAL_ENCRYPTION_KEY in the API container.
+    Refuses before any decrypt until the data-egress acknowledgement exists."""
     if resolve_ai_mode() != MODE_BYO_API:
         return {}, {}
     configured_providers = configured_byo_ai_providers()
     requested_providers = validate_byo_ai_providers(byo_providers)
     if requested_providers != configured_providers:
         raise ChatConfigError("BYO provider configuration must match CNA_BYO_AI_PROVIDERS.")
+    if not _byo_data_egress_acknowledged(settings, configured_providers):
+        raise ChatConfigError(BYO_DATA_EGRESS_ACK_REQUIRED_MESSAGE)
     keys = {
         provider: (
             decrypt(blob) if (blob := settings.get(_byo_setting_key(provider, "apiKey"))) else None
@@ -254,7 +299,10 @@ def chat(engagement_id: str, request: ChatRequest) -> dict:
         result = agent.answer(messages, context)
     except (ChatConfigError, CredentialCryptoError) as exc:
         # Both are operator configuration problems (no engine / no key / bad
-        # encryption key), not caller errors and not upstream failures.
+        # encryption key), not caller errors and not upstream failures. Only
+        # the class name is logged; the web tier shows the detail to admins
+        # and a generic message to everyone else (CORE #179, F-13).
+        logger.warning(CHAT_NOT_CONFIGURED_LOG, type(exc).__name__)
         raise HTTPException(
             status_code=status_for(Outcome.NOT_CONFIGURED), detail=str(exc)
         ) from exc

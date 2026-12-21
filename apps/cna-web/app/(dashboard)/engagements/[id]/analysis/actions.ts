@@ -1,9 +1,45 @@
 "use server";
 
-import { authorizeEngagement, denialMessage } from "@/lib/engagement-authz";
+import { assertAiEngineReady } from "@/lib/ai-engine";
+import { AiEngineUnavailableError } from "@/lib/ai-engine-rules";
+import { authorizeEngagement, denialMessage, requireSession } from "@/lib/engagement-authz";
 import { prisma } from "@/lib/prisma";
 import { analyzeEngagement, type AnalysisFocus } from "@/lib/openai";
+import { checkRateLimit } from "@/lib/rate-limit";
+import { safeErrorFields } from "@/lib/safe-error-log";
 import { revalidatePath } from "next/cache";
+
+const ANALYSIS_RATE_LIMITED_MESSAGE = "Too many analysis requests. Please wait a minute and try again.";
+// Non-admins get this instead of the engine's configuration detail (CORE #179,
+// L-3) — the same contract as the copilot chat route.
+const ANALYSIS_UNAVAILABLE_MESSAGE =
+  "AI analysis is not available right now. Contact an administrator.";
+const ANALYSIS_FAILED_MESSAGE =
+  "AI analysis failed. Check that the active AI engine is reachable, then try again — the error class and status have been logged.";
+
+/**
+ * Engine configuration messages (no key, missing data-egress acknowledgement)
+ * are written for the operator and carry no secrets, but they describe the
+ * appliance's AI configuration — show them to platform admins only.
+ */
+async function unavailableMessage(err: AiEngineUnavailableError): Promise<string> {
+  const caller = await requireSession();
+  return caller?.platformRole === "ADMIN"
+    ? `AI analysis is unavailable: ${err.message}`
+    : ANALYSIS_UNAVAILABLE_MESSAGE;
+}
+
+/** Preflight (CORE #179, M-1): null when a completion can run, else the error to return. */
+async function engineNotReady(scope: string): Promise<string | null> {
+  try {
+    await assertAiEngineReady();
+    return null;
+  } catch (err) {
+    if (err instanceof AiEngineUnavailableError) return unavailableMessage(err);
+    console.error(`[${scope}][preflight]`, safeErrorFields(err));
+    return ANALYSIS_FAILED_MESSAGE;
+  }
+}
 
 const ALL_FOCUSES: AnalysisFocus[] = [
   "general",
@@ -29,6 +65,15 @@ export async function runAnalysis(
 
   const gate = await authorizeEngagement(engagementId, "analysis:run");
   if (!gate.ok) return { error: denialMessage(gate) };
+
+  // CORE #179 (F-05): every run is a paid AI call carrying assessment data;
+  // same 5-per-60s default as deliverable generation.
+  if (!(await checkRateLimit(gate.userId, "runAnalysis"))) {
+    return { error: ANALYSIS_RATE_LIMITED_MESSAGE };
+  }
+
+  const notReady = await engineNotReady("runAnalysis");
+  if (notReady) return { error: notReady };
 
   // Gather all three data sources in parallel
   const [documents, existingFindings, latestJob] = await Promise.all([
@@ -69,11 +114,16 @@ export async function runAnalysis(
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    console.error("[runAnalysis][error]", err);
+    // CORE #179 (F-12): SDK errors can carry request metadata; log only the
+    // error class and HTTP status, never the whole object.
+    console.error("[runAnalysis][error]", safeErrorFields(err));
     if (msg.includes("401") || msg.includes("PermissionDenied") || msg.includes("lacks the required")) {
       return { error: "AI analysis failed: the web app is missing the required 'Cognitive Services User' access on the active AI resource." };
     }
-    return { error: "AI analysis failed. Check that the active AI engine is reachable, then try again — the full error has been logged." };
+    if (err instanceof AiEngineUnavailableError) {
+      return { error: await unavailableMessage(err) };
+    }
+    return { error: ANALYSIS_FAILED_MESSAGE };
   }
 
   const existingTitles = new Set(existingFindings.map((f) => f.title.toLowerCase().trim()));
@@ -112,18 +162,25 @@ export async function runAllAnalysis(
   const gate = await authorizeEngagement(engagementId, "analysis:run");
   if (!gate.ok) return { error: denialMessage(gate) };
 
-  // Delete stale AI findings before re-running — gives replace semantics
-  await prisma.finding.deleteMany({
-    where: { engagementId, aiGenerated: true },
-  });
+  // Checked before anything below, so a refused run changes nothing.
+  if (!(await checkRateLimit(gate.userId, "runAllAnalysis"))) {
+    return { error: ANALYSIS_RATE_LIMITED_MESSAGE };
+  }
+
+  // CORE #179 (M-1): refuse before reading or replacing anything when no
+  // completion can run (no BYO acknowledgement, no key, engine unconfigured).
+  const notReady = await engineNotReady("runAllAnalysis");
+  if (notReady) return { error: notReady };
 
   const [documents, existingFindings, latestJob] = await Promise.all([
     prisma.ingestedDocument.findMany({
       where: { engagementId, parsedText: { not: null } },
       select: { fileName: true, parsedText: true },
     }),
+    // Only analyst findings: the AI findings are replaced below, so they must
+    // neither steer the prompt nor suppress their own regenerated titles.
     prisma.finding.findMany({
-      where: { engagementId },
+      where: { engagementId, aiGenerated: false },
       select: { title: true, severity: true, category: true, description: true },
     }),
     prisma.discoveryJob
@@ -150,8 +207,24 @@ export async function runAllAnalysis(
   );
 
   const allRaw = settled.flatMap((r) => (r.status === "fulfilled" ? r.value : []));
+  const failed = settled.filter((r) => r.status === "rejected").length;
 
-  // Deduplicate by title (case-insensitive) against each other + existing
+  // Every focus failed: leave the existing AI findings and the engagement
+  // status exactly as they were (CORE #179, M-1).
+  if (failed === settled.length) {
+    const unavailable = settled.find(
+      (r): r is PromiseRejectedResult =>
+        r.status === "rejected" && r.reason instanceof AiEngineUnavailableError,
+    );
+    if (unavailable) {
+      return { error: await unavailableMessage(unavailable.reason as AiEngineUnavailableError) };
+    }
+    const first = settled.find((r): r is PromiseRejectedResult => r.status === "rejected");
+    console.error("[runAllAnalysis][error]", safeErrorFields(first?.reason));
+    return { error: `All ${failed} analysis types failed. Check active AI engine connectivity.` };
+  }
+
+  // Deduplicate by title (case-insensitive) against each other + analyst findings
   const seen = new Set(existingFindings.map((f) => f.title.toLowerCase()));
   const unique = allRaw.filter((f) => {
     const key = f.title.toLowerCase();
@@ -160,8 +233,11 @@ export async function runAllAnalysis(
     return true;
   });
 
-  if (unique.length > 0) {
-    await prisma.finding.createMany({
+  // Replace semantics, atomically: the stale AI findings go only in the same
+  // transaction that writes their replacements.
+  await prisma.$transaction([
+    prisma.finding.deleteMany({ where: { engagementId, aiGenerated: true } }),
+    prisma.finding.createMany({
       data: unique.map((f) => ({
         engagementId,
         title: f.title,
@@ -171,18 +247,12 @@ export async function runAllAnalysis(
         recommendation: f.recommendation,
         aiGenerated: true,
       })),
-    });
-  }
-
-  await prisma.engagement.update({
-    where: { id: engagementId },
-    data: { status: "ANALYSIS" },
-  });
-
-  const failed = settled.filter((r) => r.status === "rejected").length;
-  if (failed > 0 && unique.length === 0) {
-    return { error: `All ${failed} analysis types failed. Check active AI engine connectivity.` };
-  }
+    }),
+    prisma.engagement.update({
+      where: { id: engagementId },
+      data: { status: "ANALYSIS" },
+    }),
+  ]);
 
   revalidatePath(`/engagements/${engagementId}`);
   return { success: true, count: unique.length };

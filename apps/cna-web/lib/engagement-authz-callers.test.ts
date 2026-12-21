@@ -161,6 +161,8 @@ import { GET as jobGET } from "../app/api/discovery-jobs/[jobId]/route";
 import { POST as chatPOST } from "../app/api/engagements/[id]/chat/route";
 
 import { requireEngagement } from "./engagement-authz";
+import { checkRateLimit } from "@/lib/rate-limit";
+import { analyzeEngagement } from "@/lib/openai";
 
 const ALL_ROLES: UserRole[] = ["CLIENT", "ANALYST", "REVIEWER", "ADMIN"];
 const ENGAGEMENT = "eng-a";
@@ -679,4 +681,33 @@ describe("credential test probes", () => {
     const result = await aws();
     expect(result).not.toMatchObject({ error: "Access denied." });
   });
+});
+
+// CORE #179 (M-3): the AI-calling compliance and interactive-assessment
+// actions are throttled per user after the gate and before any AI call,
+// read of assessment data, or write.
+describe("AI-calling actions refuse an over-limit caller before any work", () => {
+  const throttled = [
+    { name: "runComplianceCheck", run: () => runComplianceCheck(null, form()), message: /Too many compliance checks/,
+      sinks: () => [mocks.findingCreateMany, mocks.findingDeleteMany, mocks.documentFindMany] },
+    { name: "runAllComplianceChecks", run: () => runAllComplianceChecks(null, form()), message: /Too many compliance checks/,
+      sinks: () => [mocks.findingCreateMany, mocks.findingDeleteMany, mocks.documentFindMany] },
+    { name: "createInteractiveAssessment", run: () => createInteractiveAssessment(ENGAGEMENT), message: /Too many assessment requests/,
+      sinks: () => [mocks.deliverableCreate, mocks.deliverableDeleteMany, mocks.findingFindMany] },
+  ];
+
+  for (const { name, run, message, sinks } of throttled) {
+    it(`${name} is rate limited per user`, async () => {
+      signInAs("ADMIN");
+      vi.mocked(checkRateLimit).mockResolvedValue(false);
+
+      const result = await run();
+
+      expect(result).toMatchObject({ error: expect.stringMatching(message) });
+      expect(checkRateLimit).toHaveBeenCalledWith("user-a", name);
+      expect(analyzeEngagement).not.toHaveBeenCalled();
+      expect(mocks.fetch).not.toHaveBeenCalled();
+      for (const sink of sinks()) expect(sink, `${name} touched a sink`).not.toHaveBeenCalled();
+    });
+  }
 });

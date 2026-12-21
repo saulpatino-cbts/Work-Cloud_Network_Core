@@ -1,0 +1,166 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+// CORE #179 R-1: AI generation actions that create or replace deliverable rows
+// check the engine before any write. Without this, a BYO engine missing its
+// data-egress acknowledgement deleted the published interactive assessment and
+// the orchestrator published an all-placeholder replacement.
+
+const mocks = vi.hoisted(() => ({
+  requireSession: vi.fn(),
+  authorizeEngagement: vi.fn(),
+  checkRateLimit: vi.fn(),
+  assertAiEngineReady: vi.fn(),
+  after: vi.fn(),
+  deliverableDeleteMany: vi.fn(),
+  deliverableCreate: vi.fn(),
+  deliverableFindMany: vi.fn(),
+  engagementFindUnique: vi.fn(),
+  engagementUpdate: vi.fn(),
+  findingFindMany: vi.fn(),
+  transaction: vi.fn(),
+  generateComprehensiveReport: vi.fn(),
+  generateDeliverableContent: vi.fn(),
+  uploadDeliverable: vi.fn(),
+}));
+
+vi.mock("@/lib/engagement-authz", () => ({
+  requireSession: mocks.requireSession,
+  authorizeEngagement: mocks.authorizeEngagement,
+  denialMessage: () => "denied",
+  recordRefusedGate: vi.fn(),
+}));
+vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: mocks.checkRateLimit }));
+vi.mock("@/lib/ai-engine", () => ({ assertAiEngineReady: mocks.assertAiEngineReady }));
+vi.mock("@/lib/prisma", () => ({
+  prisma: {
+    deliverable: {
+      deleteMany: mocks.deliverableDeleteMany,
+      create: mocks.deliverableCreate,
+      findMany: mocks.deliverableFindMany,
+      update: vi.fn(),
+    },
+    engagement: { findUnique: mocks.engagementFindUnique, update: mocks.engagementUpdate },
+    finding: { findMany: mocks.findingFindMany },
+    ingestedDocument: { findMany: vi.fn().mockResolvedValue([]) },
+    cloudCredential: { findMany: vi.fn().mockResolvedValue([]) },
+    discoveryJob: { findFirst: vi.fn().mockResolvedValue(null), findMany: vi.fn().mockResolvedValue([]) },
+    auditEvent: { create: vi.fn() },
+    $transaction: mocks.transaction,
+  },
+}));
+vi.mock("@/lib/storage", () => ({
+  isBlobStorageAvailable: () => true,
+  isPortalPublishingAvailable: () => true,
+  STORAGE_UNAVAILABLE_MESSAGE: "storage unavailable",
+  PORTAL_UNAVAILABLE_MESSAGE: "portal unavailable",
+}));
+vi.mock("@/lib/blob", () => ({ deleteBlob: vi.fn(), uploadDeliverable: mocks.uploadDeliverable }));
+vi.mock("@/lib/openai", () => ({ generateDeliverableContent: mocks.generateDeliverableContent }));
+vi.mock("@/lib/report-orchestrator", () => ({ generateComprehensiveReport: mocks.generateComprehensiveReport }));
+vi.mock("@/lib/api-client", () => ({ apiHeaders: (h: Record<string, string>) => h }));
+vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
+vi.mock("next/server", () => ({ after: mocks.after }));
+
+import { createInteractiveAssessment } from "../app/(dashboard)/engagements/[id]/client-deliverables/actions";
+import {
+  generateAllAssessments,
+  generateDeliverable,
+} from "../app/(dashboard)/engagements/[id]/deliverables/actions";
+import { AiEngineUnavailableError } from "@/lib/ai-engine-rules";
+
+const ACK_DETAIL = "Bring-your-own AI is blocked until an admin records the data-egress acknowledgement.";
+
+function form(type?: string) {
+  const fd = new FormData();
+  fd.set("engagementId", "e1");
+  if (type) fd.set("type", type);
+  return fd;
+}
+
+function expectNothingWritten() {
+  expect(mocks.deliverableDeleteMany).not.toHaveBeenCalled();
+  expect(mocks.deliverableCreate).not.toHaveBeenCalled();
+  expect(mocks.transaction).not.toHaveBeenCalled();
+  expect(mocks.engagementUpdate).not.toHaveBeenCalled();
+  expect(mocks.after).not.toHaveBeenCalled();
+  expect(mocks.generateComprehensiveReport).not.toHaveBeenCalled();
+  expect(mocks.generateDeliverableContent).not.toHaveBeenCalled();
+  expect(mocks.uploadDeliverable).not.toHaveBeenCalled();
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  mocks.requireSession.mockResolvedValue({ id: "u1", email: "u1@example.test", platformRole: "USER" });
+  mocks.authorizeEngagement.mockResolvedValue({ ok: true, userId: "u1" });
+  mocks.checkRateLimit.mockResolvedValue(true);
+  mocks.assertAiEngineReady.mockRejectedValue(new AiEngineUnavailableError(ACK_DETAIL));
+  mocks.engagementFindUnique.mockResolvedValue({ id: "e1", clientOrg: "Contoso", name: "Eng" });
+  mocks.findingFindMany.mockResolvedValue([{ id: "f1", severity: "HIGH" }]);
+  mocks.deliverableFindMany.mockResolvedValue([]);
+  mocks.deliverableCreate.mockResolvedValue({ id: "d1" });
+  mocks.transaction.mockResolvedValue([{ id: "d1" }]);
+});
+
+describe("AI generation preflight (CORE #179, R-1)", () => {
+  it("createInteractiveAssessment keeps the published assessment when the ack is missing", async () => {
+    const result = await createInteractiveAssessment("e1");
+
+    expect(result).toEqual({ error: "AI generation is not available right now. Contact an administrator." });
+    expectNothingWritten();
+  });
+
+  it("shows admins the engine configuration detail", async () => {
+    mocks.requireSession.mockResolvedValue({ id: "a1", email: "a1@example.test", platformRole: "ADMIN" });
+
+    const result = await createInteractiveAssessment("e1");
+
+    expect(result.error).toBe(`AI generation is unavailable: ${ACK_DETAIL}`);
+    expectNothingWritten();
+  });
+
+  it("checks the throttle before the engine preflight", async () => {
+    mocks.checkRateLimit.mockResolvedValue(false);
+
+    await createInteractiveAssessment("e1");
+
+    expect(mocks.assertAiEngineReady).not.toHaveBeenCalled();
+    expectNothingWritten();
+  });
+
+  it.each(["COMPREHENSIVE_ASSESSMENT", "EXECUTIVE_SUMMARY"])(
+    "generateDeliverable(%s) creates no row when the engine is not ready",
+    async (type) => {
+      const result = await generateDeliverable(null, form(type));
+
+      expect(result.error).toMatch(/AI generation is not available/);
+      expectNothingWritten();
+    },
+  );
+
+  it("generateDeliverable leaves encyclopedia editions (no AI call) unaffected", async () => {
+    delete process.env.CNA_API_INTERNAL_URL;
+
+    const result = await generateDeliverable(null, form("ENCYCLOPEDIA_CONDENSED"));
+
+    expect(mocks.assertAiEngineReady).not.toHaveBeenCalled();
+    expect(result.error).toMatch(/Report API is not configured/);
+  });
+
+  it("generateAllAssessments creates no rows when the engine is not ready", async () => {
+    const result = await generateAllAssessments(null, form());
+
+    expect(result.error).toMatch(/AI generation is not available/);
+    expectNothingWritten();
+  });
+
+  it("proceeds to replace the assessment once the engine is ready", async () => {
+    mocks.assertAiEngineReady.mockResolvedValue("anthropic");
+
+    const result = await createInteractiveAssessment("e1");
+
+    expect(result).toMatchObject({ success: true, deliverableId: "d1" });
+    expect(mocks.deliverableDeleteMany).toHaveBeenCalledTimes(1);
+    expect(mocks.deliverableCreate).toHaveBeenCalledTimes(1);
+    expect(mocks.after).toHaveBeenCalledTimes(1);
+  });
+});

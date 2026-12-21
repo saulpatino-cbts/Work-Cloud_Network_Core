@@ -7,6 +7,7 @@
 // ──────────────────────────────────────────────────────────────────────────────
 
 import { generateAiCompletion } from "@/lib/ai-engine";
+import { safeErrorFields } from "@/lib/safe-error-log";
 import type { DeliverableContext } from "@/lib/openai";
 import { fetchMsLearnContext, summarizeTopology } from "@/lib/openai";
 import {
@@ -91,7 +92,7 @@ async function runSection(
         await delay(RETRY_DELAY_MS);
         continue;
       }
-      console.error(`[report-orchestrator] section ${spec.id} failed twice:`, err);
+      console.error(`[report-orchestrator] section ${spec.id} failed twice:`, safeErrorFields(err));
       await onProgress?.({ stepId: spec.id, label: spec.title, status: "failed" });
       return {
         spec,
@@ -242,7 +243,7 @@ export async function generateComprehensiveReport(
     if (!execSummary) throw new Error("empty completion");
     await onProgress?.({ stepId: "executive", label: "Executive Summary", status: "done" });
   } catch (err) {
-    console.error("[report-orchestrator] executive summary failed:", err);
+    console.error("[report-orchestrator] executive summary failed:", safeErrorFields(err));
     execSummary = `## 1. Executive Summary\n\n[REVIEW REQUIRED] Automated synthesis of the executive summary failed. Author this section manually from the domain sections below before publishing.`;
     await onProgress?.({ stepId: "executive", label: "Executive Summary", status: "failed" });
   }

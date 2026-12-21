@@ -3,6 +3,7 @@ import type { FindingSeverity } from "@prisma/client";
 import { generateAiCompletion } from "@/lib/ai-engine";
 import { promptSafeFindingDescription } from "@/lib/discovery-block";
 import { blockReasonCategory } from "@/lib/summarize-error";
+import { createUntrustedFraming } from "@/lib/prompt-delimiters";
 
 // Sent instead of a block_reason stored by a run before CORE #312: those hold
 // raw provider text (account/subscription ids, ARNs, request ids) that must not
@@ -285,6 +286,7 @@ export async function analyzeEngagement(
 ): Promise<RawFinding[]> {
   const { topologyJson, documents = [], existingFindings = [], focus, extraInstruction } = options;
   const focusInstruction = FOCUS_PROMPTS[focus];
+  const untrusted = createUntrustedFraming();
 
   const systemPrompt = `You are a senior Azure cloud network security architect performing a Cloud Network Assessment (CNA) for a CBTS customer engagement.
 You have access to three data sources: live-discovered topology, uploaded documents, and existing findings from automated rules.
@@ -300,18 +302,23 @@ CRITICAL REQUIREMENTS:
 
 ${MS_LEARN_INSTRUCTION}
 
+${untrusted.instruction}
+
 ${FINDING_SCHEMA}`;
 
   const parts: string[] = [];
 
   if (topologyJson) {
-    parts.push(summarizeTopology(topologyJson));
+    parts.push(untrusted.wrap("discovered-topology", summarizeTopology(topologyJson)));
   }
 
   if (existingFindings.length > 0) {
     parts.push(
       "\n=== EXISTING FINDINGS (do NOT duplicate these) ===\n" +
-      existingFindings.map((f) => `- [${f.severity}] ${f.title}: ${f.category}`).join("\n"),
+      untrusted.wrap(
+        "existing-findings",
+        existingFindings.map((f) => `- [${f.severity}] ${f.title}: ${f.category}`).join("\n"),
+      ),
     );
   }
 
@@ -319,7 +326,12 @@ ${FINDING_SCHEMA}`;
     parts.push(
       "\n=== UPLOADED DOCUMENTS ===\n" +
       documents
-        .map((d, i) => `--- Document ${i + 1}: ${d.fileName} ---\n${d.text.slice(0, 8000)}`)
+        .map((d, i) =>
+          untrusted.wrap(
+            `uploaded-document-${i + 1}`,
+            `--- Document ${i + 1}: ${d.fileName} ---\n${d.text.slice(0, 8000)}`,
+          ),
+        )
         .join("\n\n"),
     );
   }
@@ -522,10 +534,16 @@ export async function generateDeliverableContent(
   const outputInstruction = `OUTPUT: Return only the Markdown document content. No JSON wrapper. Start directly with the report heading.
 Include a professional header: Client, Engagement, Date, Report Type, Prepared By: CBTS Cloud Security Practice.`;
 
+  // CORE #179 (F-11): every engagement field, finding, topology name, and
+  // document excerpt below is customer-influenceable.
+  const untrusted = createUntrustedFraming();
+
   const systemPrompt = `You are a senior CBTS cloud network security consultant generating a professional client deliverable.
 ${typePrompt}
 
-${outputInstruction}`;
+${outputInstruction}
+
+${untrusted.instruction}`;
 
   // ── Build context parts ───────────────────────────────────────────────────
 
@@ -600,11 +618,12 @@ ${outputInstruction}`;
   // 7. Live MS Learn enrichment — fetch best-effort, silent on failure
   const categories = [...new Set(ctx.findings.map((f) => f.category))];
   const msLearnContext = await fetchMsLearnContext(categories);
+  const dataBlocks = [untrusted.wrap("engagement-data", parts.join("\n"))];
   if (msLearnContext) {
-    parts.push(msLearnContext);
+    dataBlocks.push(untrusted.wrap("ms-learn-reference", msLearnContext));
   }
 
-  const userPrompt = `Generate the ${ctx.type.replace(/_/g, " ")} for this assessment.\n\nIMPORTANT: This report covers ${ctx.credentialsInfo?.length ?? 1} subscription(s). The data below is current as of ${date}. Include ALL ${ctx.findings.length} findings without omission.\n\n${parts.join("\n")}`;
+  const userPrompt = `Generate the ${ctx.type.replace(/_/g, " ")} for this assessment.\n\nIMPORTANT: This report covers ${ctx.credentialsInfo?.length ?? 1} subscription(s). The data below is current as of ${date}. Include ALL ${ctx.findings.length} findings without omission.\n\n${dataBlocks.join("\n\n")}`;
 
   const content = await generateAiCompletion({
     messages: [

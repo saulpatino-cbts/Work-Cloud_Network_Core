@@ -1335,6 +1335,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   change in what the AWS appliance provisions; the product owner is handling that
   notification (review item F5).
 
+- **Bring-your-own AI: pinned provider endpoints, request budgets, throttling and a data-egress acknowledgement (CORE #179).**
+  Fixes from the BYO AI key path and provider egress review.
+  - **F-07, pinned endpoints.** Every Anthropic and OpenAI client in both tiers (the save-time key probe and completions in `apps/cna-web/lib/ai-provider-clients.ts`, and chat in `cna/ai_engine/chat_agent.py`) now passes a declared base URL (`https://api.anthropic.com`, `https://api.openai.com/v1`). Before this, an `ANTHROPIC_BASE_URL` or `OPENAI_BASE_URL` variable in a container could send an admin-entered key to another host. Tests in each tier set those variables to a hostile host and assert that the constants win.
+  - **F-08, request budgets.** The key probe now has a 10 s timeout and no retries. Web completions have a 300 s timeout and one retry, where the SDK default was 10 minutes and two retries. All of these are declared constants. The Python chat path already had a deadline-bounded timeout and `max_retries=0`, and tests now assert both.
+  - **F-05, per-user rate limits.** The existing `checkRateLimit` helper now runs on:
+    - the copilot chat route, at 20 per minute, returning 429 before `cna-api` is called;
+    - both analysis actions, at the default 5 per minute;
+    - both compliance-check actions and the interactive assessment, at the default 5 per minute;
+    - the BYO key save, at 5 per 15 minutes, checked before the provider probe.
+  - **F-01, data-egress acknowledgement.** Admins now record an acknowledgement on the AI Engine page through a server-enforced, audited action that sets or clears it. It is stored in the AppSetting `ai.byo.dataEgressAck` as actor id, email, timestamp and the sorted provider set it covers, with the audit actions `ai.byo-egress-ack.set` and `ai.byo-egress-ack.clear`. No migration is needed. Until the acknowledgement exists, BYO engines are refused in the web tier (`generateAiCompletion`) and in `cna-api` chat (`_load_byo_credentials`), before any key is decrypted, with a message that tells the admin what to do. The byo-api copy now states plainly what is sent (tenant and subscription ids, network ranges, public IPs, firewall rules, findings, document excerpts) and to whom. saas mode never reads the acknowledgement.
+    - The acknowledgement is bound to the provider set. Both tiers refuse it unless its providers equal the configured `CNA_BYO_AI_PROVIDERS` once sorted, so adding a provider needs a fresh acknowledgement. Saving or clearing a key also withdraws it, and that withdrawal is audited as `ai.byo-egress-ack.clear` with reason `key-change`.
+    - Analysis checks that the engine is ready before it writes anything: for BYO, the acknowledgement and a stored key. `runAllAnalysis` replaces AI findings and updates the engagement in one transaction, and only once at least one focus succeeds. If the engine is not ready or every focus fails, findings and engagement status stay as they were.
+    - The interactive assessment and AI deliverable generation run the same check before deleting or creating any deliverable row. A run without the acknowledgement no longer replaces the published interactive assessment with an all-placeholder report. Encyclopedia editions, which make no AI call, are unaffected.
+  - **F-06, revocation guidance.** The Replace and Clear UI now tells the admin that the old key must be revoked in the provider's console.
+  - **F-09, key hints.** The last-four key hint is shown to admins only. Callers must opt in with `includeKeyHints: true`; hints are redacted by default.
+  - **F-11, prompt injection.**
+    - Customer-controlled prompt content is wrapped in delimited `<untrusted_customer_data_<nonce>>` blocks, and the model is told to treat them as data. The nonce is random per request in both tiers, so data cannot forge its own closing tag. Content is NFKC-normalised and stripped of Unicode format characters, then tag look-alikes are defanged.
+    - This covers the analysis topology summary, existing findings and uploaded documents; the deliverable prompts; the report section and synthesis prompts (snapshot, engagement data, Microsoft Learn reference, section verdicts); and the chat findings, stats summary and topology rationale.
+    - Copilot answers render links only for same-origin paths and allowlisted documentation hosts, and never load images.
+  - **F-12 and F-13, logging and errors.**
+    - Analysis, compliance-check, interactive-assessment, deliverable and report-orchestrator failures log only the error class and HTTP status.
+    - Non-admins get a generic message when analysis cannot run because of the engine configuration.
+    - `sanitize_downstream_error` masks anything shaped like an Anthropic or OpenAI key in the logged traceback and context.
+    - `cna-api` chat configuration refusals log only the exception class.
+    - Non-admins get a generic message for an engine configuration error. Admins still see the detail.
+
+  **Owner and appliance work that remains:**
+  - the F-01 customer data-handling sign-off;
+  - the F-02 AWS egress control;
+  - the F-03 separation of the BYO key from the shared credential encryption key, together with the keyring and AAD binding (F-04/F-10), which belong to CORE #165;
+  - the R-021 deploy flag in the appliances;
+  - purging stored `ai.byo.*` settings (keys, hints, acknowledgement) when the mode is switched away from byo-api, as an audited admin action. Today the stored keys stay encrypted at rest and are unused outside byo-api;
+  - the analyst-entered client organisation and engagement name, which still appear outside the untrusted blocks in some system prompts.
+
+  Not verified: no live provider call was made.
 - **CI secret scanning now reads git history and the two key shapes this platform actually handles (#230).** `pre-commit run detect-secrets --all-files` scans the **working tree only**, so a credential committed and deleted again was caught by nothing; the gitleaks job that nominally covered that gap was removed in #161 for reporting "0 commits scanned", "no leaks found" and exit 0 over a repository it had never read. `scripts/ci/scan_git_history_secrets.py` replaces it with no container, no bind mount and no uid: it materialises every file version reachable from `HEAD` and runs `detect_secrets.scan_file` over it, so history gets exactly the semantics the working-tree gate has. It cannot report a clean result it has not earned — it compares what it read against `git rev-list`, and it plants a fabricated key in its own temp tree and fails if it cannot find it, which is the one thing the gitleaks job got wrong. It takes its plugin set from `.secrets.baseline` and its path scope from the `.pre-commit-config.yaml` `exclude:` regex, so the two gates cannot drift apart. The new `detect-secrets-history` job in `300-test-codebase` runs it with `fetch-depth: 0` and gates; nothing about it is `continue-on-error`.
 
   On formats, `.secrets.baseline` now arms `Base64HighEntropyString`, the `OpenAIDetector` that detect-secrets 1.5.0 already ships, and a custom `AnthropicKeyDetector` for `sk-ant-api03-` and `sk-ant-admin01-` (1.5.0 has no Anthropic rule; the two patterns are gitleaks', transcribed with their source). Per `CLAUDE.md` the admin-entered Anthropic and OpenAI keys are the only secrets this platform takes through its own UI, and an `sk-ant-…` string is not hex, so until now detection rested on `KeywordDetector` happening to see a keyword on the same line. Arming `Base64HighEntropyString` fired on 757 npm Subresource-Integrity hashes in `apps/cna-web/package-lock.json`; rather than exclude the file the baseline carries a line filter for its `"integrity": "sha…"` rows only, so the file stays in scope. The audited working-tree findings are unchanged at 19 — nothing was added to silence anything.

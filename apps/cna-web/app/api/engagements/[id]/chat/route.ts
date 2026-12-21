@@ -1,5 +1,6 @@
 import { authorizeEngagement, requireSession } from "@/lib/engagement-authz";
 import { prisma } from "@/lib/prisma";
+import { checkRateLimit } from "@/lib/rate-limit";
 import { sanitizeBackendDetail } from "@/lib/summarize-error";
 import { apiHeaders } from "@/lib/api-client";
 import { NextResponse } from "next/server";
@@ -9,6 +10,20 @@ import { NextResponse } from "next/server";
 // (same pattern as lib/metrics-api.ts).
 
 type ChatMessage = { role: "user" | "assistant"; content: string };
+
+/**
+ * Each copilot turn is a paid provider call that carries assessment data off
+ * the appliance in byo-api mode, so turns are throttled per user (CORE #179,
+ * F-05). Generous for a person typing; tight for a script.
+ */
+const CHAT_RATE_LIMIT = { limit: 20, windowMs: 60_000 } as const;
+
+/**
+ * A 503 from cna-api is an engine configuration problem (no key, no
+ * acknowledgement, bad encryption key). Its detail is for admins; everyone
+ * else gets this (CORE #179, F-13).
+ */
+const CHAT_UNAVAILABLE_MESSAGE = "The AI copilot is not available right now. Contact an administrator.";
 
 export async function POST(
   req: Request,
@@ -33,6 +48,13 @@ export async function POST(
   const gate = await authorizeEngagement(id, "engagement:readInternal", caller);
   if (!gate.ok) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+  }
+
+  if (!(await checkRateLimit(caller.id, "copilotChat", CHAT_RATE_LIMIT.limit, CHAT_RATE_LIMIT.windowMs))) {
+    return NextResponse.json(
+      { error: "Too many copilot requests. Wait a minute and try again." },
+      { status: 429 },
+    );
   }
 
   const apiUrl = process.env.CNA_API_INTERNAL_URL;
@@ -67,6 +89,9 @@ export async function POST(
 
     const data: unknown = await res.json().catch(() => null);
     if (!res.ok) {
+      if (res.status === 503 && caller.platformRole !== "ADMIN") {
+        return NextResponse.json({ error: CHAT_UNAVAILABLE_MESSAGE }, { status: 503 });
+      }
       const rawDetail =
         data && typeof data === "object" && "detail" in data
           ? String((data as { detail: unknown }).detail)

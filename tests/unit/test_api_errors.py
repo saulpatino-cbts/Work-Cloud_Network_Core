@@ -18,6 +18,7 @@ from cna.api_errors import (
     SanitizedError,
     classify_downstream_error,
     sanitize_downstream_error,
+    scrub_provider_keys,
 )
 from cna.api_status import Outcome, OutcomeClass, class_for
 
@@ -149,3 +150,50 @@ def test_context_is_never_returned_to_client():
         context="test-connection for tenant super-secret-tenant-id",
     )
     assert "super-secret-tenant-id" not in sanitized.client_message
+
+
+# ── provider-key scrubbing (CORE #179, L-2) ──────────────────────────────────
+# Fake keys are assembled at runtime so no key-shaped literal sits in source.
+_FAKE_ANTHROPIC_KEY = "sk-ant-" + "a1" * 20
+_FAKE_OPENAI_KEY = "sk-" + "proj-" + "b2" * 20
+
+
+@pytest.mark.parametrize("key", [_FAKE_ANTHROPIC_KEY, _FAKE_OPENAI_KEY])
+def test_scrub_provider_keys_masks_key_shapes(key: str):
+    out = scrub_provider_keys(f"Authorization: Bearer {key} rejected")
+    assert key not in out
+    assert "sk-***REDACTED***" in out
+    assert out.startswith("Authorization: Bearer ")
+
+
+def test_scrub_provider_keys_leaves_ordinary_text_alone():
+    text = "risk-assessment sk-test task-1234 desk-lamp"
+    assert scrub_provider_keys(text) == text
+
+
+def test_key_in_exception_is_scrubbed_from_server_log(caplog: pytest.LogCaptureFixture):
+    logger = logging.getLogger("cna-api.test.scrub")
+    with caplog.at_level(logging.ERROR, logger="cna-api.test.scrub"):
+        try:
+            raise RuntimeError(f"401 invalid x-api-key {_FAKE_ANTHROPIC_KEY}")
+        except RuntimeError as exc:
+            sanitized = sanitize_downstream_error(exc, logger=logger, context="chat answer")
+    record = next(r for r in caplog.records if r.levelno == logging.ERROR)
+    assert record.exc_info is None
+    assert _FAKE_ANTHROPIC_KEY not in record.getMessage()
+    assert _FAKE_ANTHROPIC_KEY not in caplog.text
+    assert "sk-***REDACTED***" in record.getMessage()
+    assert "chat answer" in record.getMessage()
+    assert "RuntimeError" in record.getMessage()
+    assert _FAKE_ANTHROPIC_KEY not in sanitized.client_message
+
+
+def test_key_in_context_is_scrubbed_from_server_log(caplog: pytest.LogCaptureFixture):
+    logger = logging.getLogger("cna-api.test.scrub-ctx")
+    with caplog.at_level(logging.ERROR, logger="cna-api.test.scrub-ctx"):
+        try:
+            raise RuntimeError("boom")
+        except RuntimeError as exc:
+            sanitize_downstream_error(exc, logger=logger, context=f"probe {_FAKE_OPENAI_KEY}")
+    assert _FAKE_OPENAI_KEY not in caplog.text
+    assert "sk-***REDACTED***" in caplog.text

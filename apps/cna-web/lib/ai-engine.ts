@@ -1,21 +1,24 @@
-import Anthropic from "@anthropic-ai/sdk";
 import {
   BedrockRuntimeClient,
   ConverseCommand,
   type Message as BedrockMessage,
 } from "@aws-sdk/client-bedrock-runtime";
 import { DefaultAzureCredential, getBearerTokenProvider } from "@azure/identity";
-import OpenAI, { AzureOpenAI } from "openai";
+import type Anthropic from "@anthropic-ai/sdk";
+import { AzureOpenAI } from "openai";
 
 import { prisma } from "@/lib/prisma";
 
 import {
   type ByoCredentialPresence,
+  type ByoDataEgressAck,
   emptyByoPresence,
   getByoCredentialPresence,
+  getByoDataEgressAck,
   getDecryptedByoApiKey,
   PROVIDER_LABELS,
 } from "./ai-byo-credentials";
+import { BYO_COMPLETION_BUDGET, createAnthropicClient, createOpenAiClient } from "./ai-provider-clients";
 import {
   type AiEngineId,
   type AiMode,
@@ -24,6 +27,7 @@ import {
   type ApplianceCloud,
   allowedEngines,
   BYO_ENGINES,
+  type ByoProvider,
   byoToggleEnabled,
   clean,
   configuredByoAiProviders,
@@ -330,7 +334,20 @@ export async function setActiveAiEngine(engine: AiEngineId, updatedBy?: string):
   });
 }
 
-export async function getAiEngineDashboardState(): Promise<{
+/**
+ * Strips the last-four key hints (CORE #179, F-09). Only admins manage keys,
+ * so only admins see the hint; everyone else sees configured/not configured.
+ */
+export function redactByoHints(presence: ByoCredentialPresence): ByoCredentialPresence {
+  return {
+    anthropic: { ...presence.anthropic, hint: null },
+    openai: { ...presence.openai, hint: null },
+  };
+}
+
+export async function getAiEngineDashboardState(
+  options: { includeKeyHints?: boolean } = {},
+): Promise<{
   mode: AiMode;
   cloud: ApplianceCloud;
   saasEngine: AiEngineId;
@@ -338,10 +355,17 @@ export async function getAiEngineDashboardState(): Promise<{
   defaultEngine: AiEngineId;
   engines: AiEngineStatus[];
   byo: ByoCredentialPresence;
+  byoDataEgressAck: ByoDataEgressAck | null;
   byoToggleEnabled: boolean;
   mcpServers: McpServerStatus[];
 }> {
-  const [activeEngine, byo] = await Promise.all([resolveActiveAiEngine(), readByoPresence()]);
+  const [activeEngine, presence, byoDataEgressAck] = await Promise.all([
+    resolveActiveAiEngine(),
+    readByoPresence(),
+    getAiMode() === "byo-api" ? getByoDataEgressAck() : Promise.resolve(null),
+  ]);
+  // Key hints are opt-in (CORE #179, L-4): only an admin caller asks for them.
+  const byo = options.includeKeyHints === true ? presence : redactByoHints(presence);
   const cloud = getApplianceCloud();
   return {
     mode: getAiMode(),
@@ -351,6 +375,7 @@ export async function getAiEngineDashboardState(): Promise<{
     defaultEngine: getConfiguredDefaultAiEngine(),
     engines: getAiEngineStatuses(activeEngine, byo),
     byo,
+    byoDataEgressAck,
     byoToggleEnabled: byoToggleEnabled(getConfiguredEngines(byo)),
     mcpServers: getMcpServerStatuses(),
   };
@@ -396,7 +421,7 @@ async function completeWithOpenAi(options: AiCompletionOptions, byo: ByoCredenti
   const apiKey = await getDecryptedByoApiKey("openai");
   if (!apiKey) throw new AiEngineUnavailableError("OpenAI API key is not configured.");
 
-  const client = new OpenAI({ apiKey });
+  const client = createOpenAiClient(apiKey, BYO_COMPLETION_BUDGET);
   const response = await client.chat.completions.create({
     model: byoModel("openai", byo),
     messages: options.messages,
@@ -423,7 +448,7 @@ async function completeWithAnthropic(options: AiCompletionOptions, byo: ByoCrede
   if (!apiKey) throw new AiEngineUnavailableError("Anthropic API key is not configured.");
 
   const { system, turns } = splitSystem(options);
-  const client = new Anthropic({ apiKey });
+  const client = createAnthropicClient(apiKey, BYO_COMPLETION_BUDGET);
   const response = await client.messages.create({
     model: byoModel("anthropic", byo),
     max_tokens: options.maxCompletionTokens,
@@ -456,9 +481,59 @@ async function completeWithBedrock(options: AiCompletionOptions): Promise<string
   return (response.output?.message?.content ?? []).map((block) => block.text ?? "").join("");
 }
 
-export async function generateAiCompletion(options: AiCompletionOptions): Promise<string> {
+/**
+ * Refuses a BYO completion until an admin has recorded the data-egress
+ * acknowledgement (CORE #179, F-01). Only called for BYO engines, so saas
+ * engines never read the setting.
+ */
+export const BYO_DATA_EGRESS_ACK_REQUIRED_MESSAGE =
+  "Bring-your-own AI is blocked until an admin acknowledges on the AI Engine page that assessment data (tenant and subscription ids, network ranges, public IPs, firewall rules, findings, and document excerpts) will be sent to the selected third-party provider. Saving or clearing a key, or changing the enabled providers, requires a new acknowledgement.";
+
+async function assertByoDataEgressAcknowledged(): Promise<void> {
+  const ack = await getByoDataEgressAck();
+  if (!ack) throw new AiEngineUnavailableError(BYO_DATA_EGRESS_ACK_REQUIRED_MESSAGE);
+}
+
+const BYO_KEY_MISSING_MESSAGE: Record<ByoProvider, string> = {
+  anthropic: "Anthropic API key is not configured.",
+  openai: "OpenAI API key is not configured.",
+};
+
+const AZURE_NOT_CONFIGURED_MESSAGE =
+  "Azure OpenAI is not configured. Set AZURE_OPENAI_ENDPOINT (and AZURE_OPENAI_DEPLOYMENT) before running analysis.";
+
+async function resolveReadyEngine(): Promise<{ engine: AiEngineId; byo: ByoCredentialPresence }> {
   const engine = await getActiveAiEngine();
   const byo = await readByoPresence();
+  switch (engine) {
+    case "anthropic":
+    case "openai":
+      await assertByoDataEgressAcknowledged();
+      if (!byo[engine].configured) throw new AiEngineUnavailableError(BYO_KEY_MISSING_MESSAGE[engine]);
+      break;
+    case "bedrock":
+      if (!bedrockModelId()) throw new AiEngineUnavailableError("CNA_BEDROCK_MODEL_ID is not set");
+      break;
+    default:
+      if (!clean(process.env.AZURE_OPENAI_ENDPOINT)) {
+        throw new AiEngineUnavailableError(AZURE_NOT_CONFIGURED_MESSAGE);
+      }
+  }
+  return { engine, byo };
+}
+
+/**
+ * Preflight for callers that must not change state when no completion can run
+ * (CORE #179, M-1): resolves the active engine and, for BYO engines, requires
+ * the data-egress acknowledgement and a stored key. Throws
+ * AiEngineUnavailableError otherwise. Never decrypts or returns a key.
+ */
+export async function assertAiEngineReady(): Promise<AiEngineId> {
+  return (await resolveReadyEngine()).engine;
+}
+
+export async function generateAiCompletion(options: AiCompletionOptions): Promise<string> {
+  const { engine, byo } = await resolveReadyEngine();
 
   switch (engine) {
     case "anthropic":
@@ -468,11 +543,6 @@ export async function generateAiCompletion(options: AiCompletionOptions): Promis
     case "bedrock":
       return completeWithBedrock(options);
     default:
-      if (!clean(process.env.AZURE_OPENAI_ENDPOINT)) {
-        throw new AiEngineUnavailableError(
-          "Azure OpenAI is not configured. Set AZURE_OPENAI_ENDPOINT (and AZURE_OPENAI_DEPLOYMENT) before running analysis.",
-        );
-      }
       return completeWithAzure(options);
   }
 }

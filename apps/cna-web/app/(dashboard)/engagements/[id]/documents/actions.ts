@@ -5,10 +5,16 @@ import { prisma } from "@/lib/prisma";
 import { uploadEngagementFile } from "@/lib/blob";
 import { isBlobStorageAvailable, STORAGE_UNAVAILABLE_MESSAGE } from "@/lib/storage";
 import { analyzeEngagement, type AnalysisFocus } from "@/lib/openai";
+import { checkRateLimit } from "@/lib/rate-limit";
+import { safeErrorFields } from "@/lib/safe-error-log";
 import { revalidatePath } from "next/cache";
 import type { DocumentType } from "@prisma/client";
 
 // ─── Compliance check ─────────────────────────────────────────────────────────
+
+// CORE #179 (F-05): each check is a paid AI call carrying assessment data;
+// same 5-per-60s default as analysis and deliverable generation.
+const COMPLIANCE_RATE_LIMITED_MESSAGE = "Too many compliance checks. Please wait a minute and try again.";
 
 const ALL_FRAMEWORKS = ["nist", "cis", "soc2", "hipaa", "pci", "waf"] as const;
 
@@ -42,6 +48,10 @@ export async function runComplianceCheck(
 
   const gate = await authorizeEngagement(engagementId, "analysis:run");
   if (!gate.ok) return { error: denialMessage(gate) };
+
+  if (!(await checkRateLimit(gate.userId, "runComplianceCheck"))) {
+    return { error: COMPLIANCE_RATE_LIMITED_MESSAGE };
+  }
 
   const [documents, existingFindings, latestJob] = await Promise.all([
     prisma.ingestedDocument.findMany({
@@ -79,11 +89,11 @@ export async function runComplianceCheck(
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    console.error("[runComplianceCheck][error]", err);
+    console.error("[runComplianceCheck][error]", safeErrorFields(err));
     if (msg.includes("401") || msg.includes("PermissionDenied") || msg.includes("lacks the required")) {
       return { error: "AI analysis failed: the web app is missing the required 'Cognitive Services User' access on the active AI resource." };
     }
-    return { error: "Compliance check failed. Check that the active AI engine is reachable, then try again — the full error has been logged." };
+    return { error: "Compliance check failed. Check that the active AI engine is reachable, then try again — the error class and status have been logged." };
   }
 
   if (rawFindings.length > 0) {
@@ -113,6 +123,10 @@ export async function runAllComplianceChecks(
 
   const gate = await authorizeEngagement(engagementId, "analysis:run");
   if (!gate.ok) return { error: denialMessage(gate) };
+
+  if (!(await checkRateLimit(gate.userId, "runAllComplianceChecks"))) {
+    return { error: COMPLIANCE_RATE_LIMITED_MESSAGE };
+  }
 
   const [documents, existingFindings, latestJob] = await Promise.all([
     prisma.ingestedDocument.findMany({

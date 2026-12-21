@@ -29,6 +29,8 @@ const mocks = vi.hoisted(() => ({
   member: vi.fn(),
   // mutating sinks — if any of these is touched by a denied role, the gate failed
   credentialUpsert: vi.fn(),
+  credentialUpdateMany: vi.fn(),
+  credentialCreate: vi.fn(),
   credentialDeleteMany: vi.fn(),
   jobCreate: vi.fn(),
   deliverableCreate: vi.fn(),
@@ -70,6 +72,7 @@ vi.mock("@/lib/prisma", () => ({
     engagementMember: { findUnique: mocks.member, findFirst: mocks.memberFindFirst },
     cloudCredential: {
       upsert: mocks.credentialUpsert, deleteMany: mocks.credentialDeleteMany,
+      updateMany: mocks.credentialUpdateMany, create: mocks.credentialCreate,
       findMany: mocks.credentialFindMany, findFirst: mocks.credentialFindFirst,
       findUnique: mocks.credentialFindUnique,
     },
@@ -229,7 +232,8 @@ const CASES: Case[] = [
   { name: "addCloudCredential", capability: "credential:manage", denialError: "Access denied.",
     run: () => addCloudCredential(null, form()), mutators: () => [mocks.credentialUpsert] },
   { name: "addAwsCredential", capability: "credential:manage", denialError: "Access denied.",
-    run: () => addAwsCredential(null, form()), mutators: () => [mocks.credentialUpsert] },
+    run: () => addAwsCredential(null, form()),
+    mutators: () => [mocks.credentialUpsert, mocks.credentialUpdateMany, mocks.credentialCreate] },
   { name: "addBulkCredentials", capability: "credential:manage", denialError: "Access denied.",
     run: () => addBulkCredentials({
       engagementId: ENGAGEMENT, tenantId: "t", spClientId: "c", spClientSecret: PLACEHOLDER,

@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   findFirst: vi.fn(),
   create: vi.fn(),
   update: vi.fn(),
+  updateMany: vi.fn(),
   audit: vi.fn(),
   refused: vi.fn(),
   fetch: vi.fn(),
@@ -31,6 +32,7 @@ vi.mock("@/lib/prisma", () => ({
       findFirst: mocks.findFirst,
       create: mocks.create,
       update: mocks.update,
+      updateMany: mocks.updateMany,
     },
   },
 }));
@@ -183,11 +185,28 @@ function auditCalls(action: string) {
   return mocks.audit.mock.calls.map((c) => c[0]).filter((e) => e.action === action);
 }
 
+// No credential row was written by any route.
+function expectNoCredentialWrite() {
+  expect(mocks.upsert).not.toHaveBeenCalled();
+  expect(mocks.updateMany).not.toHaveBeenCalled();
+  expect(mocks.create).not.toHaveBeenCalled();
+  expect(mocks.update).not.toHaveBeenCalled();
+}
+
+// Prisma's unique-constraint error, by code only, as the action matches it.
+function uniqueViolation() {
+  return Object.assign(new Error("Unique constraint failed"), { code: "P2002" });
+}
+
+const KEY_ROW_WHERE = { engagementId: ENGAGEMENT, label: LABEL, platform: "AWS", awsAuthMode: "ACCESS_KEY" };
+
 beforeEach(() => {
   mocks.upsert.mockReset().mockResolvedValue({});
   mocks.findFirst.mockReset().mockResolvedValue(null);
   mocks.create.mockReset().mockResolvedValue({});
   mocks.update.mockReset().mockResolvedValue({});
+  // No existing access-key row unless a test says so.
+  mocks.updateMany.mockReset().mockResolvedValue({ count: 0 });
   mocks.audit.mockReset().mockResolvedValue(undefined);
   mocks.refused.mockReset().mockResolvedValue(undefined);
   mocks.fetch.mockReset();
@@ -237,7 +256,9 @@ describe("addAwsCredential (access key only)", () => {
       form({ awsAccessKeyId: KEY_ID, awsSecretAccessKey: STATIC_VALUE, awsExternalId: "client-ext" }),
     );
     expect(result).toEqual({ success: true });
-    const { create } = mocks.upsert.mock.calls[0][0];
+    expect(mocks.updateMany.mock.calls[0][0].where).toEqual(KEY_ROW_WHERE);
+    const { data: create } = mocks.create.mock.calls[0][0];
+    expect(create.platform).toBe("AWS");
     expect(create.awsAuthMode).toBe("ACCESS_KEY");
     expect(create.awsAccessKeyId).toBe(KEY_ID);
     expect(create.awsSecretEnc).toBe(`enc:${STATIC_VALUE}`);
@@ -248,14 +269,14 @@ describe("addAwsCredential (access key only)", () => {
     vi.stubEnv("CNA_APPLIANCE_CLOUD", "aws");
     const result = await addAwsCredential(null, form({ awsAuthMode: "APPLIANCE_IDENTITY" }));
     expect(result.error).toMatch(/Generate external ID/);
-    expect(mocks.upsert).not.toHaveBeenCalled();
+    expectNoCredentialWrite();
   });
 
   it.each(["azure", "", "AWS", "unknown"])("refuses appliance identity when the appliance cloud is %j", async (cloud) => {
     vi.stubEnv("CNA_APPLIANCE_CLOUD", cloud);
     const result = await addAwsCredential(null, form({ awsAuthMode: "APPLIANCE_IDENTITY" }));
     expect(result.error).toMatch(/only available on an AWS-hosted appliance/);
-    expect(mocks.upsert).not.toHaveBeenCalled();
+    expectNoCredentialWrite();
   });
 
   it("refuses a key sent with appliance identity instead of dropping it", async () => {
@@ -266,14 +287,14 @@ describe("addAwsCredential (access key only)", () => {
     );
     expect(result.error).toMatch(/does not use an access key/);
     expect(result.error).not.toContain(STATIC_VALUE);
-    expect(mocks.upsert).not.toHaveBeenCalled();
+    expectNoCredentialWrite();
   });
 
   it("does not fall back to appliance identity when the key is missing", async () => {
     vi.stubEnv("CNA_APPLIANCE_CLOUD", "aws");
     const result = await addAwsCredential(null, form({ awsAuthMode: "ACCESS_KEY" }));
     expect(result.error).toMatch(/Access Key ID and Secret Access Key are required/);
-    expect(mocks.upsert).not.toHaveBeenCalled();
+    expectNoCredentialWrite();
   });
 
   it.each([
@@ -286,7 +307,7 @@ describe("addAwsCredential (access key only)", () => {
       form({ awsRoleArn: arn, awsAccessKeyId: KEY_ID, awsSecretAccessKey: STATIC_VALUE }),
     );
     expect(result.error).toMatch(/Role ARN must look like/);
-    expect(mocks.upsert).not.toHaveBeenCalled();
+    expectNoCredentialWrite();
   });
 
   it("refuses a malformed external ID", async () => {
@@ -295,7 +316,7 @@ describe("addAwsCredential (access key only)", () => {
       form({ awsAccessKeyId: KEY_ID, awsSecretAccessKey: STATIC_VALUE, awsExternalId: "has space" }),
     );
     expect(result.error).toMatch(/External ID must be/);
-    expect(mocks.upsert).not.toHaveBeenCalled();
+    expectNoCredentialWrite();
   });
 
   it("refuses to turn an appliance-identity row into a key row", async () => {
@@ -305,7 +326,42 @@ describe("addAwsCredential (access key only)", () => {
       form({ awsAccessKeyId: KEY_ID, awsSecretAccessKey: STATIC_VALUE }),
     );
     expect(result.error).toMatch(/uses appliance identity/);
+    expectNoCredentialWrite();
+  });
+
+  it("updates an existing access-key row only through the mode-conditional write", async () => {
+    mocks.updateMany.mockResolvedValue({ count: 1 });
+    const result = await addAwsCredential(null, form({ awsAccessKeyId: KEY_ID, awsSecretAccessKey: STATIC_VALUE }));
+    expect(result).toEqual({ success: true });
+    const { where, data } = mocks.updateMany.mock.calls[0][0];
+    expect(where).toEqual(KEY_ROW_WHERE);
+    expect(data.awsAccessKeyId).toBe(KEY_ID);
+    expect(data.awsSecretEnc).toBe(`enc:${STATIC_VALUE}`);
+    expect(mocks.create).not.toHaveBeenCalled();
     expect(mocks.upsert).not.toHaveBeenCalled();
+  });
+
+  it("never converts a row made appliance identity after the mode check (PR #307 race)", async () => {
+    // The early check saw no appliance row; by the write, a concurrent
+    // generation has created one. The conditional update matches nothing and
+    // the insert hits the label's unique index.
+    mocks.findFirst.mockResolvedValue(null);
+    mocks.updateMany.mockResolvedValue({ count: 0 });
+    mocks.create.mockRejectedValue(uniqueViolation());
+    const result = await addAwsCredential(null, form({ awsAccessKeyId: KEY_ID, awsSecretAccessKey: STATIC_VALUE }));
+    expect(result.error).toMatch(/already exists in another mode, or was changed while saving/);
+    expect(result.error).not.toContain(STATIC_VALUE);
+    expect(mocks.upsert).not.toHaveBeenCalled();
+    expect(mocks.update).not.toHaveBeenCalled();
+    expect(auditCalls("credential.save")).toHaveLength(0);
+  });
+
+  it("does not report a database failure other than a conflict as a conflict", async () => {
+    mocks.create.mockRejectedValue(Object.assign(new Error("connection lost"), { code: "P1001" }));
+    await expect(
+      addAwsCredential(null, form({ awsAccessKeyId: KEY_ID, awsSecretAccessKey: STATIC_VALUE })),
+    ).rejects.toThrow("connection lost");
+    expect(auditCalls("credential.save")).toHaveLength(0);
   });
 });
 
@@ -348,6 +404,33 @@ describe("prepareAwsApplianceCredential (F1)", () => {
     expect(mocks.create).not.toHaveBeenCalled();
   });
 
+  it("never converts an access-key row saved during generation (reverse race)", async () => {
+    vi.stubEnv("CNA_APPLIANCE_CLOUD", "aws");
+    mocks.findFirst
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ platform: "AWS", awsAuthMode: "ACCESS_KEY", awsApplianceExternalId: null });
+    mocks.create.mockRejectedValue(uniqueViolation());
+    const result = await prepareAwsApplianceCredential({ engagementId: ENGAGEMENT, label: LABEL });
+    expect(result.ok).toBe(false);
+    expect(result.error).toMatch(/already exists in another mode, or was changed while saving/);
+    expect(result.externalId).toBeUndefined();
+    expect(mocks.upsert).not.toHaveBeenCalled();
+    expect(mocks.update).not.toHaveBeenCalled();
+    expect(mocks.updateMany).not.toHaveBeenCalled();
+    expect(auditCalls("credential.save")).toHaveLength(0);
+  });
+
+  it("returns the winner's value when a concurrent generation took the label", async () => {
+    vi.stubEnv("CNA_APPLIANCE_CLOUD", "aws");
+    mocks.findFirst
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ platform: "AWS", awsAuthMode: "APPLIANCE_IDENTITY", awsApplianceExternalId: GENERATED });
+    mocks.create.mockRejectedValue(uniqueViolation());
+    const result = await prepareAwsApplianceCredential({ engagementId: ENGAGEMENT, label: LABEL });
+    expect(result).toEqual({ ok: true, externalId: GENERATED });
+    expect(auditCalls("credential.save")).toHaveLength(0);
+  });
+
   it.each(["azure", "AWS", ""])("refuses when the appliance cloud is %j", async (cloud) => {
     vi.stubEnv("CNA_APPLIANCE_CLOUD", cloud);
     const result = await prepareAwsApplianceCredential({ engagementId: ENGAGEMENT, label: LABEL });
@@ -374,6 +457,7 @@ describe("verifyAwsApplianceCredential (F2: save requires a successful test)", (
   beforeEach(() => {
     vi.stubEnv("CNA_APPLIANCE_CLOUD", "aws");
     mocks.findFirst.mockResolvedValue(APPLIANCE_ROW);
+    mocks.updateMany.mockResolvedValue({ count: 1 });
   });
 
   it("sends the STORED external ID and no key, then saves and audits the test", async () => {
@@ -390,8 +474,8 @@ describe("verifyAwsApplianceCredential (F2: save requires a successful test)", (
       access_key_id: null,
       secret_access_key: null,
     });
-    expect(mocks.update).toHaveBeenCalledWith({
-      where: { id: "cred-1" },
+    expect(mocks.updateMany).toHaveBeenCalledWith({
+      where: { id: "cred-1", platform: "AWS", awsAuthMode: "APPLIANCE_IDENTITY", awsApplianceExternalId: GENERATED },
       data: { awsRoleArn: ROLE_ARN, awsRegions: ["us-east-1", "eu-west-1"], awsVerifiedAt: expect.any(Date) },
     });
     const [test] = auditCalls("credential.test");
@@ -421,7 +505,7 @@ describe("verifyAwsApplianceCredential (F2: save requires a successful test)", (
     });
     const result = await verify();
     expect(result.ok).toBe(false);
-    expect(mocks.update).not.toHaveBeenCalled();
+    expect(mocks.updateMany).not.toHaveBeenCalled();
     expect(auditCalls("credential.save")).toHaveLength(0);
     const [test] = auditCalls("credential.test");
     expect(test).toMatchObject({ outcome: "failure", metadata: { errorCategory: category } });
@@ -432,7 +516,21 @@ describe("verifyAwsApplianceCredential (F2: save requires a successful test)", (
     mocks.fetch.mockRejectedValue(new Error("connect ECONNREFUSED"));
     expect((await verify()).ok).toBe(false);
     expect(auditCalls("credential.test")[0].metadata.errorCategory).toBe("unreachable");
+    expect(mocks.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("does not save a test result onto a row changed during the probe (PR #307 race)", async () => {
+    mocks.fetch.mockResolvedValue({
+      ok: true, json: async () => ({ caller_account: "111111111111", assumed_role_arn: "r" }),
+    });
+    mocks.updateMany.mockResolvedValue({ count: 0 });
+    const result = await verify();
+    expect(result).toEqual({
+      ok: false,
+      error: expect.stringMatching(/already exists in another mode, or was changed while saving/),
+    });
     expect(mocks.update).not.toHaveBeenCalled();
+    expect(auditCalls("credential.save")).toHaveLength(0);
   });
 
   it("refuses before calling AWS when no external ID was generated for the label", async () => {

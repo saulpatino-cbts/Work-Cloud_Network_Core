@@ -1159,6 +1159,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     identity. `AWS` and `Aws` were already refused; this keeps it so if that normaliser
     changes. The help dialog now says to copy the generated, read-only external ID into the
     trust policy's `StringEquals` condition, not to enter one.
+  - **Saving a credential cannot change its mode in a race.** Saving an access key no longer
+    checks the mode and then upserts. It updates only an existing AWS access-key row, in one
+    conditional statement, or else inserts. An insert that loses to a concurrent save of the
+    same label hits the label's unique index and is refused as a conflict, so a row that
+    became appliance identity meanwhile is never given a key. In the other direction,
+    generating an external ID only ever inserts: if an access-key row took the label
+    meanwhile, it is refused as a conflict and the key row is left as it is. If a concurrent
+    generation took the label, the action returns that generation's ID. Test and save writes
+    only to the row it tested, still appliance identity with the same external ID; if that
+    row changed during the probe, nothing is saved.
   - **IAM role paths follow IAM's rule** (printable ASCII, `/`-delimited, at most 512
     characters; `*` and `?` still refused) in both tiers, pinned by new shared vectors.
   - **Access-key and CLI configurations keep their member-role behaviour.** With a pathed

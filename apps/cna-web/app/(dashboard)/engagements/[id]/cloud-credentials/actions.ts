@@ -410,6 +410,18 @@ async function findApplianceCredential(engagementId: string, label: string) {
   });
 }
 
+// PR #307 review: shown when a conditional write finds the label taken by
+// another mode or platform, or changed by a concurrent request. Names no
+// stored value.
+const CREDENTIAL_LABEL_CONFLICT_ERROR =
+  "A credential with this label already exists in another mode, or was changed while saving. Reload the page, then delete it or choose another label.";
+
+// Prisma's unique-constraint error (P2002), matched by code so the check does
+// not depend on the client's runtime error classes.
+function isUniqueViolation(err: unknown): boolean {
+  return typeof err === "object" && err !== null && (err as { code?: unknown }).code === "P2002";
+}
+
 // ─── Add AWS credential (access key) ─────────────────────────────────────────
 // Board CORE #193: this action saves ACCESS_KEY credentials only. An
 // appliance-identity credential is created by prepareAwsApplianceCredential
@@ -468,7 +480,8 @@ export async function addAwsCredential(
   const awsRegions = parsedRegions.regions;
 
   // An appliance-identity row is never turned into a key row in place: its
-  // generated external ID is bound to it for life.
+  // generated external ID is bound to it for life. This early check only gives
+  // the clear message; the conditional write below is what enforces it.
   if (await findApplianceCredential(engagementId, label)) {
     return {
       error:
@@ -477,29 +490,33 @@ export async function addAwsCredential(
   }
 
   const awsSecretEnc = encrypt(awsSecretAccessKey);
+  const keyFields = {
+    awsRoleArn,
+    awsExternalId: awsExternalId || null,
+    awsRegions,
+    awsAccessKeyId,
+    awsSecretEnc,
+  };
 
-  await prisma.cloudCredential.upsert({
-    where: { engagementId_label: { engagementId, label } },
-    create: {
-      engagementId,
-      platform: "AWS",
-      label,
-      awsRoleArn,
-      awsExternalId: awsExternalId || null,
-      awsRegions,
-      awsAuthMode: "ACCESS_KEY",
-      awsAccessKeyId,
-      awsSecretEnc,
-    },
-    update: {
-      awsRoleArn,
-      awsExternalId: awsExternalId || null,
-      awsRegions,
-      awsAuthMode: "ACCESS_KEY",
-      awsAccessKeyId,
-      awsSecretEnc,
-    },
+  // PR #307 review: no check-then-upsert. The update matches only an AWS
+  // access-key row, in one statement, so a row that a concurrent request made
+  // appliance identity (or any other platform's row) is never rewritten with
+  // a key. With no such row, the insert relies on the (engagementId, label)
+  // unique index: losing that race is a conflict, never an overwrite.
+  const { count } = await prisma.cloudCredential.updateMany({
+    where: { engagementId, label, platform: "AWS", awsAuthMode: "ACCESS_KEY" },
+    data: keyFields,
   });
+  if (count === 0) {
+    try {
+      await prisma.cloudCredential.create({
+        data: { engagementId, platform: "AWS", label, awsAuthMode: "ACCESS_KEY", ...keyFields },
+      });
+    } catch (err: unknown) {
+      if (!isUniqueViolation(err)) throw err;
+      return { error: CREDENTIAL_LABEL_CONFLICT_ERROR };
+    }
+  }
 
   await recordAuditEvent({
     action: "credential.save",
@@ -573,9 +590,27 @@ export async function prepareAwsApplianceCredential(params: {
         awsRegions: [],
       },
     });
-  } catch {
+  } catch (err: unknown) {
     // A concurrent create of the same label, or (vanishingly unlikely) the
-    // same random value: the unique indexes refused it. Nothing was saved.
+    // same random value: the unique indexes refused it. Nothing was saved, and
+    // create never converts an existing row, so a key row saved meanwhile
+    // stays a key row. Re-read to answer for what won the race.
+    if (!isUniqueViolation(err)) {
+      return { ok: false, error: "Could not generate the external ID. Please try again." };
+    }
+    const winner = await prisma.cloudCredential.findFirst({
+      where: { engagementId, label },
+      select: { platform: true, awsAuthMode: true, awsApplianceExternalId: true },
+    });
+    if (
+      winner?.platform === "AWS" &&
+      winner.awsAuthMode === "APPLIANCE_IDENTITY" &&
+      winner.awsApplianceExternalId
+    ) {
+      // A concurrent generation for the same label: same answer as a repeat.
+      return { ok: true, externalId: winner.awsApplianceExternalId };
+    }
+    if (winner) return { ok: false, error: CREDENTIAL_LABEL_CONFLICT_ERROR };
     return { ok: false, error: "Could not generate the external ID. Please try again." };
   }
 
@@ -663,10 +698,19 @@ export async function verifyAwsApplianceCredential(params: {
   });
   if (!result.ok) return { ok: false, error: result.error };
 
-  await prisma.cloudCredential.update({
-    where: { id: cred.id },
+  // Save only onto the row that was tested: still appliance identity, with the
+  // same external ID. If it was deleted or replaced during the probe, the
+  // result belongs to nothing and is not saved.
+  const saved = await prisma.cloudCredential.updateMany({
+    where: {
+      id: cred.id,
+      platform: "AWS",
+      awsAuthMode: "APPLIANCE_IDENTITY",
+      awsApplianceExternalId: cred.awsApplianceExternalId,
+    },
     data: { awsRoleArn: roleArn, awsRegions: parsedRegions.regions, awsVerifiedAt: new Date() },
   });
+  if (saved.count === 0) return { ok: false, error: CREDENTIAL_LABEL_CONFLICT_ERROR };
   await recordAuditEvent({
     action: "credential.save",
     actorId: gate.userId,

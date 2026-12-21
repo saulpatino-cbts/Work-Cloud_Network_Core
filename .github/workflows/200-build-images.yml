@@ -116,9 +116,10 @@ jobs:
       # signed digests these jobs push: refuse before any registry token is
       # requested. A dispatched branch run executes the branch's copy of this
       # file, so this step only stops an accidental dispatch; the control that
-      # holds against an edited copy is the Docker Hub OIDC connection's ruleset,
-      # whose subject claim must name `...:ref:refs/heads/main` (GitHub mints the
-      # `sub` claim, so a branch run cannot present it).
+      # holds against an edited copy is the Docker Hub OIDC connection's
+      # rulesets: no ruleset may grant Image Push to a branch other than
+      # `...:ref:refs/heads/main` (GitHub mints the `sub` claim, so a branch run
+      # cannot present it). 310's `v*` tag pushes need their own tag ruleset.
       - name: Require the default branch
         env:
           RUN_REF: ${{ github.ref }}

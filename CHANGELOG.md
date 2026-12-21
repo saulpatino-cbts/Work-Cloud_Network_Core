@@ -19,11 +19,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   job that logs in has neither a main-only job condition nor a guard ahead of its
   first login. A branch run executes the branch's copy of the file, so this stops an
   accidental dispatch only: the control that holds is the Docker Hub OIDC
-  connection's ruleset, whose subject claim must be
+  connection's rulesets. The owner action recorded on #175: the push ruleset's
+  subject claim becomes
   `repo:saulpatino-cbts@170048591/Work-Cloud_Network_Core@1370837717:ref:refs/heads/main`
-  (this repository uses GitHub's immutable subject claims; Docker docs,
+  (this repository uses GitHub's immutable subject claims), and because
+  `310-release-version` logs in on `v*` tag pushes, a second ruleset
+  `…:ref:refs/tags/v*` with Image Push keeps releases working, paired with a GitHub
+  tag ruleset restricting who may create `v*` tags (Docker docs,
   <https://docs.docker.com/security/authentication/oidc-connections/rulesets-claims/>,
-  checked 2026-12-21). That console change is the owner's and is recorded on #175.
+  checked 2026-12-21).
 
 - **A release tag must match the tree before anything is built (`310-release-version`).**
   310 used to build and push an image for any `v*.*.*` tag on any commit. A new

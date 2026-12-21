@@ -9,7 +9,7 @@ algorithm parameters. ``tests/unit/test_credential_crypto.py`` and
 
 Keyring (CORE #165, DATA-006): ``CREDENTIAL_ENCRYPTION_KEY`` is the current key
 (every new value is encrypted with it); ``CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS``
-is an optional comma-separated list of retired, decrypt-only keys. Every key is
+is an optional comma-separated list of decrypt-only keys (retired, or staged before a switch). Every key is
 base64 decoding to exactly 32 bytes; a malformed, empty or duplicate entry fails
 closed, and no error message ever contains a key.
 

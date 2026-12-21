@@ -9,7 +9,7 @@ import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "crypto"
  * -----------------------------
  * `CREDENTIAL_ENCRYPTION_KEY` is the CURRENT key: every new value is encrypted
  * with it. `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` (optional, comma-separated,
- * empty or unset = none) holds retired keys that are only ever used to
+ * empty or unset = none) holds decrypt-only keys (retired, or staged before a switch) only ever used to
  * DECRYPT. Every key is base64 decoding to exactly 32 bytes; a malformed,
  * empty or duplicate entry fails closed. Error messages name the variable and
  * the entry position, never a key.

@@ -28,10 +28,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   value; a later release (Phase 2, tracked as core #304) flips the constant to
   `v2` once the oldest rollback-reachable image reads v2. The v2 writer is
   implemented and tested now. Rolling the image back during a rotation is
-  unsupported (an older image reads only `CREDENTIAL_ENCRYPTION_KEY`); to revert
-  safely, swap the keys (old key back as current, new key into PREVIOUS, web and
-  api together), deploy, re-run `--apply` until the dry run exits 0 with
-  `stale=0` and `failed=0`, and only then roll the image back.
+  unsupported (an older image reads only `CREDENTIAL_ENCRYPTION_KEY`). To revert
+  safely, and only if the old key is not suspected compromised (if it may be,
+  finish re-encryption under the new key instead): first withdraw every
+  unexpired portal link issued before the switch, because restoring the old key
+  makes links signed under it valid again; then swap the keys (old key back as
+  current, new key into PREVIOUS, web and api together), deploy and wait until no
+  replica still has the new key current, then re-run `--apply` until the dry run exits 0 with `stale=0` and `failed=0`, and only
+  then roll the image back; links issued under the new key are then invalid and
+  must be reissued.
   The new optional **`CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS`** holds comma-separated
   base64 32-byte decrypt-only keys. A malformed, empty or duplicate entry fails
   closed on both the encrypt and decrypt paths, and no error contains a key. The
@@ -42,15 +47,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tests. In Phase 1 it moves only values the current key cannot open (those under
   a retired key) and leaves current-key values byte-for-byte untouched. It pages by
   keyset, so a row deleted mid-run cannot end the scan early. It is idempotent,
-  writes row by row only where the stored value is still
-  the one it read (a concurrent write is counted as a conflict, never clobbered),
-  keeps `updatedAt`, verifies each new value decrypts, and prints counts only.
-  Exit 0 = clean, 1 = failures or conflicts (re-run), 2 = refused. Runbook in
-  `.env.example`: new key as current, old key to PREVIOUS (web and api together),
-  deploy, dry run, `--apply`, then a dry run again; remove the old key only when it
-  exits 0 with `stale=0` and `failed=0`. Client-portal links are signed
-  with a key derived from the current key only, so a rotation invalidates them and
-  they must be reissued. Node and Python vectors are pinned in both directions, and
+  writes row by row only where the stored value AND the row's `updatedAt` are still
+  the ones it read (any concurrent save to the row, even one to the other secret
+  or a non-secret field, is counted as a conflict, never clobbered), keeps
+  `updatedAt`, decrypts every nonempty value it scans (so a corrupted current-key
+  value is counted failed, never current), verifies each new value decrypts, and
+  prints counts only. Exit 0 = clean, 1 = failures or conflicts (re-run),
+  2 = refused. Runbook in `.env.example`, rolling and decrypt-only first: add the
+  new key to PREVIOUS everywhere, deploy and wait until every web and api replica
+  runs it; then make it current with the old
+  key in PREVIOUS (web and api together) and deploy; wait until every old-key
+  replica is stopped and its in-flight writes have drained; then dry run,
+  `--apply`, and a dry run again; remove the old key only when that last run
+  exits 0 with `stale=0` and `failed=0`. Client-portal links are signed with a
+  key derived from the current key only, so a rotation invalidates them and they
+  must be republished; the Client deliverables panel still labels a publication
+  from before the switch "Portal live" until it expires (it does not yet record
+  the signing key). Node and Python vectors are pinned in both directions, and
   tests pin that what `encrypt()` writes is readable by the pre-keyring decrypt
   logic. The web image smoke test in `300-test-codebase.yml` runs the job's `--help`
   so the image path is exercised, and asserts the job exits 2 (refused) when

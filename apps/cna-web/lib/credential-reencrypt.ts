@@ -12,14 +12,19 @@ import type { PrismaClient } from "@prisma/client";
  * a format a rollback image cannot read. Runner: scripts/reencrypt-credentials.mjs,
  * shipped in the web image (see the Dockerfile runner stage and .env.example).
  *
- * - Dry run by default: counts what would change and proves every stale value
- *   decrypts with the configured keyring. `apply: true` writes.
+ * - Dry run by default: counts what would change and proves every nonempty
+ *   value decrypts with the configured keyring, current-key values included
+ *   (a corrupted value is counted as failed, never as current). `apply: true`
+ *   writes.
  * - Idempotent: a value already under the current key is left alone.
  * - Keyset pagination (`> last key seen`, ascending): a row deleted between
  *   batches cannot end the scan early, as a cursor on that row would.
- * - Optimistic: each write is `updateMany` guarded by the value that was read,
- *   so a concurrent write by the app wins and is counted as a conflict, never
- *   clobbered. `updatedAt` is kept, because the secret itself did not change.
+ * - Optimistic: each write is `updateMany` guarded by the value AND the
+ *   `updatedAt` that were read, so any concurrent save to the row (including
+ *   one that changed only the other secret or a non-secret field) wins and is
+ *   counted as a conflict, never clobbered. `updatedAt` is kept, because the
+ *   secret itself did not change; the timestamp guard is what stops that from
+ *   restoring an older `updatedAt` over a newer save.
  * - Reports counts only. Plaintext and ciphertext are never returned or
  *   logged; failures are aggregated by error message, which the crypto module
  *   guarantees contains neither (at most a non-secret key id).
@@ -43,7 +48,8 @@ type StoredValue = { ref: string; value: string | null; updatedAt: Date };
 type EncryptedField = {
   label: string;
   list(db: ReencryptDb, after: string | undefined, take: number): Promise<StoredValue[]>;
-  /** Write `next` only if the row still holds `row.value`; true if it did. */
+  /** Write `next` only if the row still holds `row.value` AND `row.updatedAt`;
+   *  true if it did. */
   write(db: ReencryptDb, row: StoredValue, next: string): Promise<boolean>;
 };
 
@@ -84,7 +90,7 @@ export const ENCRYPTED_FIELDS: readonly EncryptedField[] = [
     },
     async write(db, row, next) {
       const { count } = await db.cloudCredential.updateMany({
-        where: { id: row.ref, spSecretEnc: row.value },
+        where: { id: row.ref, spSecretEnc: row.value, updatedAt: row.updatedAt },
         data: { spSecretEnc: next, updatedAt: row.updatedAt },
       });
       return count === 1;
@@ -103,7 +109,7 @@ export const ENCRYPTED_FIELDS: readonly EncryptedField[] = [
     },
     async write(db, row, next) {
       const { count } = await db.cloudCredential.updateMany({
-        where: { id: row.ref, awsSecretEnc: row.value },
+        where: { id: row.ref, awsSecretEnc: row.value, updatedAt: row.updatedAt },
         data: { awsSecretEnc: next, updatedAt: row.updatedAt },
       });
       return count === 1;
@@ -129,7 +135,7 @@ export const ENCRYPTED_FIELDS: readonly EncryptedField[] = [
     async write(db, row, next) {
       if (row.value === null) return false;
       const { count } = await db.appSetting.updateMany({
-        where: { key: row.ref, value: row.value },
+        where: { key: row.ref, value: row.value, updatedAt: row.updatedAt },
         data: { value: next, updatedAt: row.updatedAt },
       });
       return count === 1;
@@ -142,7 +148,7 @@ export type FieldReport = {
   scanned: number;
   empty: number;
   current: number;
-  stale: number; // not held by the current key (see needsReencryption), and decryptable
+  stale: number; // decryptable, but not held by the current key (see needsReencryption)
   rewritten: number;
   conflicts: number;
   failed: number;
@@ -199,11 +205,14 @@ export async function reencryptStoredCredentials(
         }
         let plaintext: string;
         try {
+          // Decrypt first: needsReencryption() classifies a v2 value by its key
+          // id alone, so a corrupted current-key value would otherwise count as
+          // current and the completion check would read clean.
+          plaintext = cipher.decrypt(value);
           if (!cipher.needsReencryption(value)) {
             report.current += 1;
             continue;
           }
-          plaintext = cipher.decrypt(value);
         } catch (error) {
           fail(report, error);
           continue;

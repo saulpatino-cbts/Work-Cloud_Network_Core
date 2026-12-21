@@ -36,11 +36,16 @@ type KeysetArgs = { take: number; orderBy: Record<string, "asc">; cursor?: unkno
 
 /**
  * Just enough of Prisma's findMany/updateMany semantics for the job's queries:
- * `where` equality / `not: null` / `startsWith` / `endsWith` / `gt`, ascending
+ * `where` equality (Dates by instant) / `not: null` / `startsWith` / `endsWith` / `gt`, ascending
  * order, `take`. `cursor`/`skip` are refused: the job must page by keyset.
  * `beforeFind` runs before each findMany (call number from 1), so a test can
  * mutate the table between batches.
  */
+/** Prisma `where` equality: a Date matches by instant, everything else by value. */
+function sameValue(a: unknown, b: unknown): boolean {
+  return a instanceof Date && b instanceof Date ? a.getTime() === b.getTime() : a === b;
+}
+
 function fakeDb(
   creds: CredRow[],
   settings: SettingRow[],
@@ -63,10 +68,12 @@ function fakeDb(
         const live = creds.filter((r) => r[column] !== null);
         return pageOf(live, (r) => r.id, args.where.id?.gt, args).map((r) => ({ ...r }));
       }),
-      updateMany: vi.fn(async (args: { where: Record<string, string | null>; data: Record<string, unknown> }) => {
+      updateMany: vi.fn(async (args: { where: Record<string, unknown>; data: Record<string, unknown> }) => {
         hooks.onWrite?.();
         const { id, ...guard } = args.where;
-        const row = creds.find((r) => r.id === id && Object.entries(guard).every(([k, v]) => r[k as keyof CredRow] === v));
+        const row = creds.find(
+          (r) => r.id === id && Object.entries(guard).every(([k, v]) => sameValue(r[k as keyof CredRow], v)),
+        );
         if (!row) return { count: 0 };
         Object.assign(row, args.data);
         return { count: 1 };
@@ -79,9 +86,12 @@ function fakeDb(
         const live = settings.filter((r) => r.key.startsWith(startsWith) && r.key.endsWith(endsWith));
         return pageOf(live, (r) => r.key, gt, args).map((r) => ({ ...r }));
       }),
-      updateMany: vi.fn(async (args: { where: { key: string; value: string }; data: Partial<SettingRow> }) => {
+      updateMany: vi.fn(async (args: { where: Partial<SettingRow> & { key: string }; data: Partial<SettingRow> }) => {
         hooks.onWrite?.();
-        const row = settings.find((r) => r.key === args.where.key && r.value === args.where.value);
+        const { key, ...guard } = args.where;
+        const row = settings.find(
+          (r) => r.key === key && Object.entries(guard).every(([k, v]) => sameValue(r[k as keyof SettingRow], v)),
+        );
         if (!row) return { count: 0 };
         Object.assign(row, args.data);
         return { count: 1 };
@@ -189,6 +199,71 @@ describe("credential re-encrypt job", () => {
     expect(report.fields[0].conflicts).toBe(1);
     expect(creds[0].spSecretEnc).toBe(concurrent);
     expect(reportExitCode(report)).toBe(1);
+  });
+
+  it("guards updatedAt: a concurrent save that leaves this ciphertext alone is still a conflict", async () => {
+    const { creds, settings } = seed();
+    setKeys(NEW_KEY, OLD_KEY);
+    const T1 = new Date("2026-06-01T00:00:00Z");
+    const otherSecret = crypto.encrypt("aws-secret-saved-by-admin");
+    let writes = 0;
+    const db = fakeDb(creds, settings, {
+      onWrite: () => {
+        writes += 1;
+        // Between the job's read and its write of c1.spSecretEnc, an admin saves
+        // the row's OTHER secret (the app bumps updatedAt); spSecretEnc is unchanged.
+        if (writes === 1) Object.assign(creds[0], { awsSecretEnc: otherSecret, updatedAt: T1 });
+        // Between the read and the write of the BYO key, its row is saved with the
+        // same value (only updatedAt moves).
+        if (writes === 3) settings[0].updatedAt = T1;
+      },
+    });
+    const spBefore = creds[0].spSecretEnc;
+    const byoBefore = settings[0].value;
+    const report = await reencryptStoredCredentials(db as unknown as ReencryptDb, cipher, { apply: true });
+    expect(report.fields.map((f) => [f.rewritten, f.conflicts])).toEqual([[0, 1], [1, 0], [0, 1]]);
+    // Nothing was written over the newer save: its updatedAt and values stand.
+    expect(creds[0]).toMatchObject({ spSecretEnc: spBefore, awsSecretEnc: otherSecret, updatedAt: T1 });
+    expect(settings[0]).toMatchObject({ value: byoBefore, updatedAt: T1 });
+    expect(db.cloudCredential.updateMany.mock.calls[0][0].where).toMatchObject({ updatedAt: T0 });
+    // Every write (all three fields) guards on, and preserves, the updatedAt it read.
+    const calls = [...db.cloudCredential.updateMany.mock.calls, ...db.appSetting.updateMany.mock.calls];
+    expect(calls).toHaveLength(3);
+    for (const [args] of calls) {
+      expect(args.where.updatedAt).toBeInstanceOf(Date);
+      expect(args.data.updatedAt).toEqual(args.where.updatedAt);
+    }
+    expect(reportExitCode(report)).toBe(1);
+
+    // The documented response to a conflict — re-run — converges.
+    const again = await reencryptStoredCredentials(db as unknown as ReencryptDb, cipher, { apply: true });
+    expect(again.fields.map((f) => f.conflicts)).toEqual([0, 0, 0]);
+    expect(creds[0].updatedAt).toBe(T1);
+    expect(reportExitCode(again)).toBe(0);
+  });
+
+  it("decrypt-verifies current-key v2 values: a corrupted tag is failed, not current", async () => {
+    setKeys(NEW_KEY);
+    const good = crypto.encryptAs("v2", "current-v2-fixture");
+    // v2:<kid>:<iv>:<tag>:<ct> — flip one bit of the tag; the kid still names the current key.
+    const parts = good.split(":");
+    const tag = Buffer.from(parts[3], "base64");
+    tag[0] ^= 0x01;
+    const corrupted = [...parts.slice(0, 3), tag.toString("base64"), parts[4]].join(":");
+    expect(crypto.needsReencryption(corrupted)).toBe(false); // classified by kid alone
+    const creds: CredRow[] = [
+      { id: "a", spSecretEnc: good, awsSecretEnc: null, updatedAt: T0 },
+      { id: "b", spSecretEnc: corrupted, awsSecretEnc: null, updatedAt: T0 },
+    ];
+    for (const apply of [false, true]) {
+      const db = fakeDb(creds, []);
+      const report = await reencryptStoredCredentials(db as unknown as ReencryptDb, cipher, { apply });
+      expect(report.fields[0]).toMatchObject({ scanned: 2, current: 1, stale: 0, failed: 1, rewritten: 0 });
+      expect(report.failures).toEqual({ "Ciphertext is tampered or the key is wrong": 1 });
+      expect(reportExitCode(report)).toBe(1);
+      expect(db.cloudCredential.updateMany).not.toHaveBeenCalled();
+    }
+    expect(creds[1].spSecretEnc).toBe(corrupted);
   });
 
   it("counts undecryptable values as failures without printing any value", async () => {

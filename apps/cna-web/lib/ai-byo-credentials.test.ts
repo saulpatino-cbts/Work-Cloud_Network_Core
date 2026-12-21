@@ -373,6 +373,61 @@ describe("BYO data-egress acknowledgement store (CORE #179, F-01)", () => {
     await expect(getByoDataEgressAck()).resolves.toBeNull();
   });
 
+  it("refuses an ack inserted while a key save was in flight (PR #305 review)", async () => {
+    // In-memory AppSetting table with READ COMMITTED visibility. Prisma batch
+    // operations are lazy, so each op is a thenable that applies on await
+    // (a standalone call) or when the transaction applies it (a batch).
+    const table = new Map<string, string>([["ai.byo.anthropic.apiKey", ANTHROPIC_BLOB]]);
+    type Op = { kind: "upsert" | "deleteMany"; apply: () => unknown };
+    const lazy = (op: Op) =>
+      Object.assign(
+        {
+          then: (ok: (v: unknown) => unknown, no: (e: unknown) => unknown) =>
+            Promise.resolve().then(op.apply).then(ok, no),
+        },
+        op,
+      );
+    appSetting.upsert.mockImplementation(((args: { where: { key: string }; create: { value: string } }) =>
+      lazy({ kind: "upsert", apply: () => table.set(args.where.key, args.create.value) })) as never);
+    appSetting.deleteMany.mockImplementation(((args: { where: { key: string } }) =>
+      lazy({ kind: "deleteMany", apply: () => ({ count: table.delete(args.where.key) ? 1 : 0 }) })) as never);
+    appSetting.findMany.mockImplementation((async (args: { where: { key: { in: string[] } } }) =>
+      args.where.key.in
+        .filter((key) => table.has(key))
+        .map((key) => ({ key, value: table.get(key) }))) as never);
+
+    let commitKeySave!: () => void;
+    const keySaveCommitted = new Promise<void>((resolve) => (commitKeySave = resolve));
+    vi.mocked(prisma.$transaction).mockImplementation((async (ops: Op[]) => {
+      // The ack delete runs first and finds no row; the writes stay invisible
+      // to other sessions until the transaction commits.
+      const results: unknown[] = ops.map((op) => (op.kind === "deleteMany" ? op.apply() : undefined));
+      await keySaveCommitted;
+      ops.forEach((op, index) => {
+        if (op.kind === "upsert") results[index] = op.apply();
+      });
+      return results;
+    }) as never);
+
+    // 1. No ack row exists; the key save starts and its delete removes nothing.
+    const keySave = setByoApiKey("anthropic", "not-a-real-key", "admin-1", { probe: false });
+    await vi.waitFor(() => expect(prisma.$transaction).toHaveBeenCalled());
+    // 2. The admin acknowledges the key they saw: the upsert inserts with the old version.
+    await setByoDataEgressAck("admin-1", null, { providers: ["anthropic"], credentialVersion: ANTHROPIC_VERSION });
+    expect(JSON.parse(table.get(BYO_DATA_EGRESS_ACK_KEY) ?? "{}")).toMatchObject({
+      credentialVersion: ANTHROPIC_VERSION,
+    });
+    // 3. The new key commits, leaving the ack row in place.
+    commitKeySave();
+    await expect(keySave).resolves.toEqual({ ackWithdrawn: false });
+    expect(table.get("ai.byo.anthropic.apiKey")).not.toBe(ANTHROPIC_BLOB);
+    expect(table.has(BYO_DATA_EGRESS_ACK_KEY)).toBe(true);
+
+    // 4. Every read refuses it: the ack is bound to the old blob, not the new key.
+    await expect(getByoDataEgressAck()).resolves.toBeNull();
+    await expect(getAcknowledgedByoKeyBlob("anthropic")).resolves.toEqual({ ack: null, encryptedKey: null });
+  });
+
   it("voids an acknowledgement recorded for a different provider set (CORE #179, M-2)", async () => {
     process.env.CNA_BYO_AI_PROVIDERS = '["anthropic","openai"]';
     stored(ackJson(["anthropic"], ANTHROPIC_VERSION));

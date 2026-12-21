@@ -87,6 +87,16 @@ const BYO_EGRESS_DATA = [
   "Copilot chat questions and answers",
 ] as const;
 
+/**
+ * The one other recipient report generation contacts (CORE #179). Only fixed
+ * per-category keyword queries are sent; see fetchMsLearnContext in lib/openai.ts.
+ */
+const MS_LEARN_EGRESS_NOTE =
+  "Report generation also searches Microsoft Learn, Microsoft's public documentation site, " +
+  "using fixed keyword queries for the finding categories only (for example \"azure network " +
+  "security firewall best practices\"). No customer names, identifiers, addresses or finding text " +
+  "are sent to Microsoft Learn.";
+
 function formatAckTime(iso: string): string {
   const date = new Date(iso);
   return Number.isNaN(date.getTime()) ? iso : date.toUTCString();
@@ -157,6 +167,7 @@ export default async function AiEnginePage() {
                 <li key={item}>{item}</li>
               ))}
             </ul>
+            <p className="mt-3 text-sm text-navy-700 dark:text-navy-200">{MS_LEARN_EGRESS_NOTE}</p>
             {ack ? (
               <p className="mt-4 text-sm font-semibold text-teal-800 dark:text-teal-300">
                 {isAdmin

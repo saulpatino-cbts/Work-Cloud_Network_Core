@@ -419,13 +419,19 @@ const CATEGORY_QUERIES: Record<string, string> = {
 /**
  * Fetch live Microsoft Learn documentation for the given finding categories.
  * Silent on error — enrichment is best-effort and never blocks generation.
+ *
+ * Only the fixed CATEGORY_QUERIES strings ever leave the appliance (CORE #179):
+ * a category without a mapped query may be customer-derived text, so it is
+ * dropped rather than interpolated into the search URL.
  */
 export async function fetchMsLearnContext(categories: string[]): Promise<string> {
-  const unique = [...new Set(categories)].slice(0, 6);
+  const unique = [...new Set(categories)]
+    .filter((cat) => Object.hasOwn(CATEGORY_QUERIES, cat))
+    .slice(0, 6);
   const lines: string[] = [];
 
   for (const cat of unique) {
-    const query = CATEGORY_QUERIES[cat] ?? `azure ${cat.toLowerCase()} security`;
+    const query = CATEGORY_QUERIES[cat];
     try {
       const res = await fetch(
         `https://learn.microsoft.com/api/search?search=${encodeURIComponent(query)}&locale=en-us&%24top=3`,

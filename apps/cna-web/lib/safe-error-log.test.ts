@@ -19,6 +19,20 @@ describe("safeErrorFields", () => {
     expect(JSON.stringify(fields)).not.toContain("assessment data");
   });
 
+  it("names a bare Error subclass by its constructor, keeping assigned names", () => {
+    class BareSubclassError extends Error {}
+    class NamedSubclassError extends Error {
+      constructor(message: string) {
+        super(message);
+        this.name = "AssignedName";
+      }
+    }
+
+    expect(safeErrorFields(new BareSubclassError("details"))).toEqual({ name: "BareSubclassError", status: null });
+    expect(safeErrorFields(new NamedSubclassError("details"))).toEqual({ name: "AssignedName", status: null });
+    expect(safeErrorFields(new Error("details"))).toEqual({ name: "Error", status: null });
+  });
+
   it("handles non-Error values without echoing them", () => {
     expect(safeErrorFields("secret-ish text")).toEqual({ name: "string", status: null });
     expect(safeErrorFields(null)).toEqual({ name: "object", status: null });

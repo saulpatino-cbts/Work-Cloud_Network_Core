@@ -15,14 +15,20 @@ from __future__ import annotations
 
 import json
 import logging
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import botocore.exceptions
 import pytest
-from azure.core.exceptions import HttpResponseError, ServiceRequestError
+from azure.core.exceptions import (
+    ClientAuthenticationError,
+    HttpResponseError,
+    ServiceRequestError,
+)
 
 from cna.core.auth import AwsCredentialSource
 from cna.core.exceptions import CNAAuthError
+from cna.core.throttle import BOTO_THROTTLE_CODES
 from cna.core.topology_schema import AWSAccount, AWSTopology, AzureTopology, NetworkMetrics
 from cna.modules.network.discovery.aws_discovery import (
     AWS_REGION_BLOCK_REMEDIATION,
@@ -39,10 +45,12 @@ from cna.modules.network.discovery.azure_discovery import (
 )
 from cna.modules.network.discovery.provider_errors import (
     ACCESS_DENIED,
+    AUTH_FAILED,
     OPT_IN_REQUIRED,
     OTHER,
     THROTTLED,
     format_block_reason,
+    log_safe,
     primary_category,
 )
 
@@ -57,9 +65,11 @@ def _logged(caplog: pytest.LogCaptureFixture) -> str:
     return "\n".join(r.getMessage() for r in caplog.records)
 
 
-def _http(status: int) -> HttpResponseError:
-    err = HttpResponseError(message=SENTINEL)
+def _http(status: int, code: str | None = None, message: str = SENTINEL) -> HttpResponseError:
+    err = HttpResponseError(message=message)
     err.status_code = status
+    if code is not None:
+        err.error = SimpleNamespace(code=code)
     return err
 
 
@@ -177,6 +187,10 @@ class TestCategories:
             ("UnauthorizedOperation", ACCESS_DENIED),
             ("OptInRequired", OPT_IN_REQUIRED),
             ("Throttling", THROTTLED),
+            # Codes the retry wrapper treats as throttling (review L1).
+            ("ThrottledException", THROTTLED),
+            ("EC2ThrottledException", THROTTLED),
+            ("ProvisionedThroughputExceededException", THROTTLED),
             ("", OTHER),
             ("SomethingNew", OTHER),
         ],
@@ -184,11 +198,24 @@ class TestCategories:
     def test_aws_region_error_category(self, code, category):
         assert aws_region_error_category(code) == category
 
+    def test_aws_region_throttle_codes_are_the_retry_wrappers(self):
+        assert all(aws_region_error_category(c) == THROTTLED for c in BOTO_THROTTLE_CODES)
+
+    def test_aws_access_denied_remediation_names_scp_and_region_restrictions(self):
+        remediation = AWS_REGION_BLOCK_REMEDIATION[ACCESS_DENIED]
+        assert "SCP or region restriction" in remediation
+        assert "remove the region from the discovery regions" in remediation
+
     @pytest.mark.parametrize(
         ("exc", "category"),
         [
-            (_http(401), ACCESS_DENIED),
+            # 401 means the credential was rejected, not an RBAC denial (review L3).
+            (_http(401), AUTH_FAILED),
+            (ClientAuthenticationError(message=SENTINEL), AUTH_FAILED),
             (_http(403), ACCESS_DENIED),
+            # The ARM code decides, whatever the status.
+            (_http(400, code="LinkedAuthorizationFailed"), ACCESS_DENIED),
+            (_http(401, code="AuthorizationFailed"), ACCESS_DENIED),
             (_http(429), THROTTLED),
             (_http(404), OTHER),
             (RuntimeError("x"), OTHER),
@@ -198,12 +225,19 @@ class TestCategories:
         assert azure_error_category(exc) == category
 
     def test_primary_category_prefers_the_most_actionable(self):
+        assert primary_category([ACCESS_DENIED, AUTH_FAILED]) == AUTH_FAILED
         assert primary_category([OTHER, THROTTLED, ACCESS_DENIED]) == ACCESS_DENIED
         assert primary_category([OTHER, THROTTLED]) == THROTTLED
         assert primary_category([]) == OTHER
 
     def test_every_azure_category_has_remediation(self):
-        assert set(AZURE_BLOCK_REMEDIATION) == {ACCESS_DENIED, THROTTLED, OTHER}
+        assert set(AZURE_BLOCK_REMEDIATION) == {AUTH_FAILED, ACCESS_DENIED, THROTTLED, OTHER}
+        assert "credential" in AZURE_BLOCK_REMEDIATION[AUTH_FAILED]
+        assert "role" not in AZURE_BLOCK_REMEDIATION[AUTH_FAILED]
+
+    def test_log_safe_escapes_line_breaks(self):
+        assert log_safe("a\r\nb\nc") == "a\\r\\nb\\nc"
+        assert log_safe(RuntimeError("x\ny")) == "x\\ny"
 
 
 # -------------------------------------------------------------------- Azure
@@ -430,3 +464,108 @@ class TestAzureCollectionError:
         assert item.collection_error == "BGP peers: access_denied; Learned routes: throttled"
         assert SENTINEL_MARKER not in item.model_dump_json()
         assert SENTINEL in _logged(caplog)
+
+
+# ------------------------------------------------- CNAAuthError texts (review L4)
+
+
+def _assert_fixed_auth_error(excinfo, cause: BaseException, caplog) -> None:
+    assert SENTINEL_MARKER not in str(excinfo.value)
+    assert "See the discovery logs" in str(excinfo.value)
+    assert excinfo.value.__cause__ is cause
+    assert SENTINEL in _logged(caplog)
+
+
+class TestAzureAuthErrorText:
+    def test_token_failure(self, azure_discovery, caplog):
+        caplog.set_level(logging.WARNING, logger="cna.discovery.azure")
+        cause = RuntimeError(SENTINEL)
+        azure_discovery._credential.get_token.side_effect = cause
+
+        with (
+            patch.object(azure_discovery, "_init_credentials"),
+            pytest.raises(CNAAuthError, match="cannot obtain ARM token") as excinfo,
+        ):
+            azure_discovery.validate_access()
+
+        _assert_fixed_auth_error(excinfo, cause, caplog)
+
+    def test_preflight_subscription_rejected(self, azure_discovery, caplog):
+        caplog.set_level(logging.WARNING, logger="cna.discovery.azure")
+        cause = ClientAuthenticationError(message=SENTINEL)
+        azure_discovery._sub_client = MagicMock()
+        azure_discovery._sub_client.subscriptions.get.side_effect = cause
+
+        with (
+            patch.object(azure_discovery, "_init_credentials"),
+            pytest.raises(CNAAuthError, match="sub-0001") as excinfo,
+        ):
+            azure_discovery.validate_access()
+
+        _assert_fixed_auth_error(excinfo, cause, caplog)
+
+    def test_collector_credential_rejected(self, azure_discovery, caplog):
+        caplog.set_level(logging.WARNING, logger="cna.discovery.azure")
+        cause = ClientAuthenticationError(message=SENTINEL)
+
+        with (
+            _stub_subscription(azure_discovery, phase1_raises={"_collect_vnets": cause}),
+            pytest.raises(CNAAuthError, match="vnets") as excinfo,
+        ):
+            azure_discovery._discover_subscription("sub-0001", "Prod")
+
+        _assert_fixed_auth_error(excinfo, cause, caplog)
+
+    def test_arm_client_credential_rejected(self, azure_discovery, caplog):
+        caplog.set_level(logging.WARNING, logger="cna.discovery.azure")
+        cause = ClientAuthenticationError(message=SENTINEL)
+
+        with (
+            patch("azure.mgmt.network.NetworkManagementClient", side_effect=cause),
+            pytest.raises(CNAAuthError, match="sub-0001") as excinfo,
+        ):
+            azure_discovery._discover_subscription("sub-0001", "Prod")
+
+        _assert_fixed_auth_error(excinfo, cause, caplog)
+
+
+# --------------------------------------------------- log line forging (review L5)
+
+FORGED = "denied\nERROR cna.api: forged entry\r\nmore"
+
+
+def _assert_single_line_logs(caplog) -> None:
+    messages = [r.getMessage() for r in caplog.records if "forged entry" in r.getMessage()]
+    assert messages, "the raw text must still be logged"
+    assert all("\n" not in m and "\r" not in m for m in messages)
+    assert all("\\nERROR cna.api: forged entry\\r\\n" in m for m in messages)
+
+
+class TestLogLinesCannotBeForged:
+    def test_aws_region_error(self, aws_discovery, caplog):
+        caplog.set_level(logging.WARNING, logger="cna.discovery.aws")
+        session = MagicMock()
+        session.client.return_value.get_paginator.side_effect = botocore.exceptions.ClientError(
+            {"Error": {"Code": "AccessDenied", "Message": FORGED}}, "DescribeVpcs"
+        )
+
+        aws_discovery._discover_region(session, "123456789012", "us-east-1")
+
+        _assert_single_line_logs(caplog)
+
+    def test_azure_collector_error(self, azure_discovery, caplog):
+        caplog.set_level(logging.WARNING, logger="cna.discovery.azure")
+        raises = {"_collect_vnets": _http(403, message=FORGED)}
+
+        with _stub_subscription(azure_discovery, phase1_raises=raises):
+            azure_discovery._discover_subscription("sub-0001", "Prod")
+
+        _assert_single_line_logs(caplog)
+
+    def test_azure_optional_scan_error(self, azure_discovery, caplog):
+        caplog.set_level(logging.WARNING, logger="cna.discovery.azure")
+
+        with _stub_subscription(azure_discovery, phase2_raises=_http(500, message=FORGED)):
+            azure_discovery._discover_subscription("sub-0001", "Prod")
+
+        _assert_single_line_logs(caplog)

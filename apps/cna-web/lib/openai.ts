@@ -1,6 +1,18 @@
 import type { FindingSeverity } from "@prisma/client";
 
 import { generateAiCompletion } from "@/lib/ai-engine";
+import { isCategorizedBlockReason } from "@/lib/summarize-error";
+
+// Sent instead of a block_reason stored by a run before CORE #312: those hold
+// raw provider text (account/subscription ids, ARNs, request ids) that must not
+// reach a third-party model. Categorised reasons carry only static text.
+export const LEGACY_BLOCK_REASON_PLACEHOLDER = "blocked (see discovery logs)";
+const MISSING_BLOCK_REASON = "insufficient permissions";
+
+export function promptSafeBlockReason(reason: unknown): string {
+  if (typeof reason !== "string" || !reason.trim()) return MISSING_BLOCK_REASON;
+  return isCategorizedBlockReason(reason) ? reason : LEGACY_BLOCK_REASON_PLACEHOLDER;
+}
 
 export interface RawFinding {
   title: string;
@@ -106,7 +118,7 @@ export function summarizeTopology(topologyJson: string): string {
     for (const sub of subs) {
       lines.push(`\nSubscription: ${sub.subscription_name ?? sub.subscription_id}`);
       if (sub.discovery_blocked) {
-        lines.push(`  [BLOCKED: ${sub.block_reason ?? "insufficient permissions"}]`);
+        lines.push(`  [BLOCKED: ${promptSafeBlockReason(sub.block_reason)}]`);
         continue;
       }
       const vnets = sub.vnets ?? [];

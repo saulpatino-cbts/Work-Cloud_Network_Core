@@ -42,7 +42,7 @@ from cna.core.auth import (
 )
 from cna.core.exceptions import CNAAuthError
 from cna.core.persistence import EngagementStore
-from cna.core.throttle import PaginationCursor, with_retry
+from cna.core.throttle import BOTO_THROTTLE_CODES, PaginationCursor, with_retry
 from cna.core.topology_schema import (
     NACL,
     VPC,
@@ -76,6 +76,7 @@ from cna.modules.network.discovery.provider_errors import (
     OTHER,
     THROTTLED,
     format_block_reason,
+    log_safe,
 )
 
 logger = logging.getLogger("cna.discovery.aws")
@@ -118,16 +119,8 @@ _REGION_ACCESS_DENIED_CODES = frozenset(
     {"UnauthorizedOperation", "AccessDenied", "AccessDeniedException"}
 )
 _REGION_OPT_IN_CODES = frozenset({"OptInRequired"})
-_REGION_THROTTLE_CODES = frozenset(
-    {
-        "Throttling",
-        "ThrottlingException",
-        "RequestLimitExceeded",
-        "TooManyRequestsException",
-        "RequestThrottled",
-        "RequestThrottledException",
-    }
-)
+#: Same list the retry wrapper treats as throttling (``cna.core.throttle``).
+_REGION_THROTTLE_CODES = BOTO_THROTTLE_CODES
 #: The code AWS returns for an invalid or expired credential: fatal, not per region.
 _AUTH_FAILURE_CODE = "AuthFailure"
 
@@ -135,7 +128,9 @@ _AUTH_FAILURE_CODE = "AuthFailure"
 AWS_REGION_BLOCK_REMEDIATION: dict[str, str] = {
     ACCESS_DENIED: (
         "The discovery role may not read this region's network resources. Grant it "
-        "read access to EC2, Direct Connect, Network Firewall and WAF, then re-run discovery."
+        "read access to EC2, Direct Connect, Network Firewall and WAF, then re-run "
+        "discovery. Otherwise an SCP or region restriction denies it; remove the region "
+        "from the discovery regions if so."
     ),
     OPT_IN_REQUIRED: (
         "The region is not enabled for this account. Enable it, or remove it from the "
@@ -755,7 +750,7 @@ class AWSDiscovery:
             # AWS's own text can carry account ids, ARNs, policy fragments and
             # request ids: server-side log only, never the stored topology or
             # the exception the job may surface (CORE #312).
-            raw_message = error.get("Message", "")
+            raw_message = log_safe(error.get("Message", ""))
             if code == _AUTH_FAILURE_CODE:
                 logger.error(
                     "Auth failure in %s/%s: %s — %s", account_id, region, code, raw_message

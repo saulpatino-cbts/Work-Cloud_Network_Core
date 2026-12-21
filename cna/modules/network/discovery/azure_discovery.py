@@ -100,9 +100,11 @@ from cna.modules.network.discovery.azure_permissions import (
 )
 from cna.modules.network.discovery.provider_errors import (
     ACCESS_DENIED,
+    AUTH_FAILED,
     OTHER,
     THROTTLED,
     format_block_reason,
+    log_safe,
     primary_category,
 )
 
@@ -112,12 +114,18 @@ logger = logging.getLogger("cna.discovery.azure")
 #: Stored fields (``block_reason``, ``collection_error``) and the progress log
 #: carry only the category; ``str(exc)`` — which can hold subscription and
 #: tenant ids, resource ids and correlation ids — goes to the logger alone.
-_AZURE_ACCESS_DENIED_STATUSES = frozenset({HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN})
+_AZURE_AUTH_FAILED_STATUSES = frozenset({HTTPStatus.UNAUTHORIZED})
+_AZURE_ACCESS_DENIED_STATUSES = frozenset({HTTPStatus.FORBIDDEN})
 _AZURE_ACCESS_DENIED_CODES = frozenset({"AuthorizationFailed", "LinkedAuthorizationFailed"})
 _AZURE_THROTTLE_STATUSES = frozenset({HTTPStatus.TOO_MANY_REQUESTS})
 
 #: Static remediation per category, stored in ``AzureSubscriptionTopology.block_reason``.
 AZURE_BLOCK_REMEDIATION: dict[str, str] = {
+    AUTH_FAILED: (
+        "Azure rejected the discovery credential. Check the service principal's "
+        "client secret or certificate is current and belongs to this tenant, then "
+        "re-run discovery."
+    ),
     ACCESS_DENIED: (
         f"Grant the service principal the {AZURE_DISCOVERY_REQUIRED_ROLE} role on this "
         f"{AZURE_DISCOVERY_REQUIRED_ROLE_SCOPE}, then re-run discovery."
@@ -132,15 +140,38 @@ AZURE_BLOCK_REMEDIATION: dict[str, str] = {
 
 def azure_error_category(exc: BaseException) -> str:
     """The fixed category for ``exc``; never its text."""
+    if isinstance(exc, ClientAuthenticationError):
+        return AUTH_FAILED
     if isinstance(exc, HttpResponseError):
         error_code = getattr(getattr(exc, "error", None), "code", None)
-        if exc.status_code in _AZURE_ACCESS_DENIED_STATUSES or (
-            error_code in _AZURE_ACCESS_DENIED_CODES
-        ):
+        if error_code in _AZURE_ACCESS_DENIED_CODES:
+            return ACCESS_DENIED
+        if exc.status_code in _AZURE_AUTH_FAILED_STATUSES:
+            return AUTH_FAILED
+        if exc.status_code in _AZURE_ACCESS_DENIED_STATUSES:
             return ACCESS_DENIED
         if exc.status_code in _AZURE_THROTTLE_STATUSES:
             return THROTTLED
     return OTHER
+
+
+#: Fixed ``CNAAuthError`` texts (CORE #312): the SDK's message stays in the
+#: server-side log and on the chained ``__cause__``, never in the exception text
+#: the API or CLI may surface.
+_AUTH_LOG_DETAIL = "See the discovery logs for details."
+AZURE_TOKEN_FAILED_MESSAGE = (
+    f"SP authentication failed — cannot obtain ARM token. {_AUTH_LOG_DETAIL}"
+)
+AZURE_CREDENTIAL_REJECTED_SUBSCRIPTION = (
+    "Azure credential rejected reading subscription {sub_id}. " + _AUTH_LOG_DETAIL
+)
+AZURE_CREDENTIAL_REJECTED_COLLECTOR = (
+    "Azure credential rejected while collecting {attr} in subscription {sub_id}. "
+    + _AUTH_LOG_DETAIL
+)
+AZURE_CREDENTIAL_REJECTED_CLIENTS = (
+    "Azure credential rejected building ARM clients for subscription {sub_id}. " + _AUTH_LOG_DETAIL
+)
 
 
 @dataclass
@@ -368,7 +399,8 @@ class AzureDiscovery:
             token = self._cred.get_token("https://management.azure.com/.default")
             self._progress(f"Pre-check: token OK (expires ~{token.expires_on})")
         except Exception as e:  # deliberate: any token failure is a fatal auth failure
-            raise CNAAuthError(f"SP authentication failed — cannot obtain ARM token: {e}") from e
+            logger.error("Pre-check: ARM token request failed: %s", log_safe(e))
+            raise CNAAuthError(AZURE_TOKEN_FAILED_MESSAGE) from e
 
         # 2. For each requested subscription, call subscriptions.get() directly.
         #    This tells us: is the sub accessible? What state is it in?
@@ -390,16 +422,20 @@ class AzureDiscovery:
             except ClientAuthenticationError as e:
                 # Not an RBAC problem — do not send the operator after a role
                 # assignment when the credential itself was rejected (T-404).
+                logger.error(
+                    "Pre-check: credential rejected reading subscription %s: %s",
+                    sub_id,
+                    log_safe(e),
+                )
                 raise CNAAuthError(
-                    f"Azure credential rejected reading subscription {sub_id}: {e}"
+                    AZURE_CREDENTIAL_REJECTED_SUBSCRIPTION.format(sub_id=sub_id)
                 ) from e
             except Exception as e:  # deliberate: one bad subscription must not abort pre-flight
                 category = azure_error_category(e)
-                logger.warning("Pre-check: subscription %s not accessible: %s", sub_id, e)
+                logger.warning("Pre-check: subscription %s not accessible: %s", sub_id, log_safe(e))
                 self._progress(
                     f"Pre-check: subscription {sub_id} NOT accessible ({category}). "
-                    f"Verify SP has the {AZURE_DISCOVERY_REQUIRED_ROLE} role on this "
-                    f"{AZURE_DISCOVERY_REQUIRED_ROLE_SCOPE}."
+                    f"{AZURE_BLOCK_REMEDIATION[category]}"
                 )
 
     # ------------------------------------------------------------------ subscriptions
@@ -536,7 +572,7 @@ class AzureDiscovery:
         def _record_collector_error(attr: str, exc: Exception) -> None:
             # The raw SDK text stays in the server-side log (CORE #312).
             category = azure_error_category(exc)
-            logger.warning("[%s] %s failed (%s): %s", sub_id, attr, category, exc)
+            logger.warning("[%s] %s failed (%s): %s", sub_id, attr, category, log_safe(exc))
             msg = f"{attr}: {category}"
             self._progress(f"[{sub_name}] WARNING — {msg}")
             errors.append(msg)
@@ -551,9 +587,11 @@ class AzureDiscovery:
                 # resource type is unreadable. Carrying on would checkpoint an
                 # all-but-empty topology as a discovered subscription. AWS
                 # raises CNAAuthError on AuthFailure; match it (T-404).
+                logger.error(
+                    "[%s] credential rejected while collecting %s: %s", sub_id, attr, log_safe(e)
+                )
                 raise CNAAuthError(
-                    f"Azure credential rejected while collecting {attr} "
-                    f"in subscription {sub_id}: {e}"
+                    AZURE_CREDENTIAL_REJECTED_COLLECTOR.format(attr=attr, sub_id=sub_id)
                 ) from e
             except Exception as e:  # deliberate: one collector must not lose the subscription
                 _record_collector_error(attr, e)
@@ -566,12 +604,11 @@ class AzureDiscovery:
             # A rejected credential is tenant-wide: blocking only this
             # subscription would repeat the same failure for every other one
             # and report the run as complete (T-404).
-            raise CNAAuthError(
-                f"Azure credential rejected building ARM clients for subscription {sub_id}: {e}"
-            ) from e
+            logger.error("[%s] credential rejected building ARM clients: %s", sub_id, log_safe(e))
+            raise CNAAuthError(AZURE_CREDENTIAL_REJECTED_CLIENTS.format(sub_id=sub_id)) from e
         except Exception as e:  # deliberate: without an ARM client the subscription is blocked
             category = azure_error_category(e)
-            logger.warning("[%s] ARM clients unavailable (%s): %s", sub_id, category, e)
+            logger.warning("[%s] ARM clients unavailable (%s): %s", sub_id, category, log_safe(e))
             topo.discovery_blocked = True
             topo.block_reason = format_block_reason(category, AZURE_BLOCK_REMEDIATION[category])
             return topo
@@ -633,7 +670,7 @@ class AzureDiscovery:
     def _report_skipped(self, sub_id: str, sub_name: str, label: str, exc: Exception) -> None:
         """Report an optional scan that failed: category in progress, raw text in the log."""
         category = azure_error_category(exc)
-        logger.warning("[%s] %s (%s): %s", sub_id, label, category, exc)
+        logger.warning("[%s] %s (%s): %s", sub_id, label, category, log_safe(exc))
         self._progress(f"[{sub_name}] {label} ({category})")
 
     def _run_nva_scan(self, topo, net, sub_id: str, sub_name: str) -> None:
@@ -1881,7 +1918,7 @@ class AzureDiscovery:
                         )
                     )
             except AzureError as e:
-                logger.warning("[%s] BGP peers for %s failed: %s", sub_id, gw_name, e)
+                logger.warning("[%s] BGP peers for %s failed: %s", sub_id, gw_name, log_safe(e))
                 item.collection_error = f"BGP peers: {azure_error_category(e)}"
 
             # Learned routes
@@ -1893,7 +1930,9 @@ class AzureDiscovery:
                 item.learned_routes_count = len(all_routes)
                 item.learned_routes = [r.network for r in all_routes[:50] if r.network]
             except AzureError as e:
-                logger.warning("[%s] Learned routes for %s failed: %s", sub_id, gw_name, e)
+                logger.warning(
+                    "[%s] Learned routes for %s failed: %s", sub_id, gw_name, log_safe(e)
+                )
                 err = f"Learned routes: {azure_error_category(e)}"
                 item.collection_error = (
                     f"{item.collection_error}; {err}" if item.collection_error else err
@@ -2246,7 +2285,7 @@ class AzureDiscovery:
             self._collect_er_metrics(ctx.sub_id, ctx.er_circuits, monitor, timespan, metrics)
             self._collect_ddos_metrics(ctx.sub_id, ctx.public_ips, monitor, timespan, metrics)
         except AzureError as e:
-            logger.warning("[%s] Network metrics collection failed: %s", ctx.sub_id, e)
+            logger.warning("[%s] Network metrics collection failed: %s", ctx.sub_id, log_safe(e))
             metrics.collection_error = azure_error_category(e)
 
         self._compute_vnet_utilization(ctx.vnets, metrics)

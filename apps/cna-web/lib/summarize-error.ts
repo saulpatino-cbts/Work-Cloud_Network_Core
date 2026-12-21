@@ -8,11 +8,22 @@ import type { ApplianceCloud } from "./ai-engine-rules";
 const MAX_LEN = 220;
 // cna/api_errors.py deliberately omits the SDK cause from this message.
 const AWS_SANITIZED_DOWNSTREAM_ERROR = "A downstream AWS service request failed. See the API logs for details.";
-// `access[ _]denied` also matches the fixed `access_denied` category discovery
-// now stores in block_reason instead of provider text (CORE #312).
-const AWS_AUTHORIZATION_ERROR = /\b(?:AccessDenied(?:Exception)?|UnauthorizedOperation)\b|not authorized to perform|access[ _]denied/i;
+const AWS_AUTHORIZATION_ERROR = /\b(?:AccessDenied(?:Exception)?|UnauthorizedOperation)\b|not authorized to perform|access denied/i;
 // Legacy free-text Azure reasons, and the `access_denied` category (CORE #312).
 const AZURE_AUTHORIZATION_ERROR = /AuthorizationFailed|does not have authorization|\baccess_denied\b/i;
+// A discovery block_reason in the "<category>: <static remediation>" form
+// (cna/modules/network/discovery/provider_errors.py, CORE #312). Reasons stored
+// by earlier runs are free provider text and do not match.
+export const DISCOVERY_REASON_CATEGORY = /^(?:access_denied|opt_in_required|throttled|auth_failed|other): /;
+
+export function isCategorizedBlockReason(reason: string): boolean {
+  return DISCOVERY_REASON_CATEGORY.test(reason);
+}
+
+function boundedFirstLine(text: string): string {
+  const firstLine = text.split("\n")[0].trim();
+  return firstLine.length > MAX_LEN ? `${firstLine.slice(0, MAX_LEN)}…` : firstLine;
+}
 
 export function summarizeErrorText(reason: string, cloud: ApplianceCloud = "azure"): string {
   let text = reason;
@@ -27,13 +38,18 @@ export function summarizeErrorText(reason: string, cloud: ApplianceCloud = "azur
   if (firstLine === AWS_SANITIZED_DOWNSTREAM_ERROR) {
     return `${AWS_SANITIZED_DOWNSTREAM_ERROR} Check AWS service health and region settings before retrying.`;
   }
+  // An AWS region was blocked after the role was assumed: its stored
+  // remediation is the right advice, not the assume-role trust-policy text.
+  if (cloud === "aws" && isCategorizedBlockReason(firstLine)) {
+    return boundedFirstLine(firstLine);
+  }
   if (cloud === "aws" && AWS_AUTHORIZATION_ERROR.test(text)) {
     return "Access denied by AWS — check the discovery role’s trust policy and the caller’s permission to assume it. If role assumption succeeds, check the role’s read permissions for the denied operation.";
   }
   if (cloud === "azure" && AZURE_AUTHORIZATION_ERROR.test(text)) {
     return `Access denied by Azure — grant the service principal ${AZURE_DISCOVERY_REQUIRED_ROLE} on this subscription, then re-run discovery.`;
   }
-  return firstLine.length > MAX_LEN ? `${firstLine.slice(0, MAX_LEN)}…` : firstLine;
+  return boundedFirstLine(firstLine);
 }
 
 // Sanitize a backend-supplied `detail` string before it reaches a client surface.

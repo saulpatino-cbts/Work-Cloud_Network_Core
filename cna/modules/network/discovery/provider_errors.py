@@ -14,6 +14,9 @@ its remediation text; this module holds what the two share.
 
 from __future__ import annotations
 
+#: The credential itself was rejected (Azure 401 / ClientAuthenticationError):
+#: fix the credential, not a role assignment.
+AUTH_FAILED = "auth_failed"
 #: The provider refused the call (IAM / RBAC denial).
 ACCESS_DENIED = "access_denied"
 #: The AWS region is not enabled for the account.
@@ -25,7 +28,16 @@ OTHER = "other"
 
 #: Most actionable first: when several collectors fail for different reasons,
 #: the summary names the first category in this order that occurred.
-CATEGORY_PRECEDENCE: tuple[str, ...] = (ACCESS_DENIED, OPT_IN_REQUIRED, THROTTLED, OTHER)
+CATEGORY_PRECEDENCE: tuple[str, ...] = (
+    AUTH_FAILED,
+    ACCESS_DENIED,
+    OPT_IN_REQUIRED,
+    THROTTLED,
+    OTHER,
+)
+
+#: Line breaks in provider text, and the escapes that replace them in log lines.
+_LOG_LINE_BREAK_ESCAPES: dict[str, str] = {"\r": "\\r", "\n": "\\n"}
 
 
 def primary_category(categories: list[str]) -> str:
@@ -34,6 +46,14 @@ def primary_category(categories: list[str]) -> str:
         if category in categories:
             return category
     return OTHER
+
+
+def log_safe(raw: object) -> str:
+    """``raw`` as one log line: CR and LF escaped so provider text cannot forge entries."""
+    text = str(raw)
+    for line_break, escape in _LOG_LINE_BREAK_ESCAPES.items():
+        text = text.replace(line_break, escape)
+    return text
 
 
 def format_block_reason(category: str, remediation: str) -> str:

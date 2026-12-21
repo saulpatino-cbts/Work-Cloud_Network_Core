@@ -16,15 +16,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   carry account and subscription ids, ARNs, policy fragments and request ids, and
   discovery copied it into a region's or subscription's `block_reason`, into
   `collection_error` on metrics and BGP items, and into progress-log lines the web
-  tier shows. Those fields now hold a fixed category (`access_denied`,
-  `opt_in_required`, `throttled`, `other`) plus static remediation text, defined
-  in `cna/modules/network/discovery/provider_errors.py` with per-provider
-  remediation constants; the raw text goes to the server-side logger only. The
-  AWS `AuthFailure` exception no longer quotes AWS's message either. The web
-  summary maps the `access_denied` category to the existing access-denied advice,
-  and free-text reasons stored by earlier runs still render as before. Azure
-  `CNAAuthError` messages are unchanged: they are exceptions, not stored fields,
-  and the API sanitizes them before persisting.
+  tier shows. Those fields now hold a fixed category (`auth_failed`,
+  `access_denied`, `opt_in_required`, `throttled`, `other`) plus static
+  remediation text, defined in `cna/modules/network/discovery/provider_errors.py`
+  with per-provider remediation constants; the raw text goes to the server-side
+  logger only, with CR and LF escaped so it cannot forge log lines. Azure 401 and
+  `ClientAuthenticationError` are `auth_failed` (fix the credential), not an RBAC
+  denial; the AWS region throttle codes are the retry wrapper's own list. The AWS
+  `AuthFailure` exception and the four Azure credential-rejected `CNAAuthError`
+  messages no longer quote the provider either: they are fixed texts pointing at
+  the discovery logs, with the SDK error chained as the cause, so the CLI's
+  `Auth error:` line now shows the fixed text. The web summary shows an AWS
+  region's stored remediation instead of the assume-role advice, maps the Azure
+  `access_denied` category to the existing access-denied advice, and still
+  renders free-text reasons stored by earlier runs. Those legacy reasons are no
+  longer sent to the AI model: `summarizeTopology` passes only categorised
+  reasons and replaces anything else with `blocked (see discovery logs)`.
+  Backfilling legacy reasons in stored topologies is a follow-up.
 
 - **Stored credentials can now be re-keyed: versioned keyring and re-encrypt job
   (CORE #165, T-707, DATA-006).** One static `CREDENTIAL_ENCRYPTION_KEY` meant a

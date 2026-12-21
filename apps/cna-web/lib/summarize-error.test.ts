@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { AZURE_DISCOVERY_REQUIRED_ROLE } from "./azure-discovery-permissions";
-import { sanitizeBackendDetail, summarizeErrorText } from "./summarize-error";
+import { isCategorizedBlockReason, sanitizeBackendDetail, summarizeErrorText } from "./summarize-error";
 
 describe("cloud-aware error summaries", () => {
   it("preserves Azure authorization advice and the default for existing callers", () => {
@@ -50,9 +50,31 @@ describe("cloud-aware error summaries", () => {
     );
   });
 
-  it("maps the access_denied category to the canonical AWS advice", () => {
-    const summary = summarizeErrorText("access_denied: Grant the discovery role read access.", "aws");
-    expect(summary).toContain("Access denied by AWS");
+  it("shows an AWS region's stored remediation, not the assume-role trust-policy advice", () => {
+    // The role was already assumed when a region is blocked (CORE #312 review L2).
+    const reason =
+      "access_denied: The discovery role may not read this region's network resources. Otherwise an SCP or region restriction denies it.";
+    const summary = summarizeErrorText(reason, "aws");
+    expect(summary).toBe(reason);
+    expect(summary).not.toMatch(/trust policy/);
+  });
+
+  it.each(["opt_in_required", "throttled", "auth_failed", "other"])(
+    "shows the stored line for the AWS %s category",
+    (category) => {
+      const reason = `${category}: static remediation.`;
+      expect(summarizeErrorText(reason, "aws")).toBe(reason);
+    },
+  );
+
+  it("still gives AWS IAM guidance for a legacy free-text denial", () => {
+    expect(summarizeErrorText("Permission denied: AccessDenied — legacy text", "aws")).toContain("trust policy");
+  });
+
+  it("recognises only the category format as a categorised reason", () => {
+    expect(isCategorizedBlockReason("auth_failed: Check the credential.")).toBe(true);
+    expect(isCategorizedBlockReason("Permission denied: AccessDenied — arn:aws:iam::1:role/x")).toBe(false);
+    expect(isCategorizedBlockReason("access_denied without separator")).toBe(false);
   });
 
   it("shows other categories as their stored first line", () => {

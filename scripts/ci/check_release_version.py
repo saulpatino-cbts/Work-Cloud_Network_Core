@@ -163,7 +163,11 @@ def _check_web(root: Path, release: ReleaseVersion, errors: list[str]) -> None:
 
 def _withdrawn_key(version: str) -> str:
     """`1.0.0-rc1` and `1.0.0-rc.1` name one release; compare them as one."""
-    return re.sub(r"-(alpha|beta|rc)\.?(\d+)$", r"-\1\2", version.strip().removeprefix("v"))
+    return re.sub(
+        r"-(alpha|beta|rc)\.?0*(\d+)$",
+        r"-\1\2",
+        version.strip().lower().removeprefix("v"),
+    )
 
 
 def _check_changelog(root: Path, release: ReleaseVersion, errors: list[str]) -> None:
@@ -178,7 +182,7 @@ def _check_changelog(root: Path, release: ReleaseVersion, errors: list[str]) -> 
     # Board CORE #185: a version CHANGELOG.md records as withdrawn is never released,
     # in any spelling, even if a dated heading for it is added later.
     withdrawn = re.findall(
-        r"^## \[([^\]]+)\] - withdrawn[ \t]*$", text, re.MULTILINE | re.IGNORECASE
+        r"^##\s+\[([^\]]+)\]\s+[-\u2013\u2014]\s+withdrawn\b.*$", text, re.MULTILINE | re.IGNORECASE
     )
     if _withdrawn_key(release.semver) in {_withdrawn_key(v) for v in withdrawn}:
         errors.append(

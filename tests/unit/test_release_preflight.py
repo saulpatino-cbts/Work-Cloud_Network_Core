@@ -105,7 +105,17 @@ def test_undated_or_withdrawn_heading_is_refused(tmp_path: Path) -> None:
     assert any("CHANGELOG.md" in e for e in crv.check_release(tmp_path, "v1.0.0"))
 
 
-@pytest.mark.parametrize("withdrawn", ["1.0.0-rc1", "1.0.0-rc.1"])
+@pytest.mark.parametrize(
+    "withdrawn",
+    [
+        "## [1.0.0-rc1] - withdrawn",
+        "## [1.0.0-rc.1] - withdrawn",
+        "## [1.0.0-RC1] - Withdrawn",
+        "## [1.0.0-rc01] - withdrawn",
+        "## [1.0.0-rc1] - withdrawn (superseded by 1.0.0)",
+        "##  [1.0.0-rc1] \u2014 withdrawn",
+    ],
+)
 def test_a_withdrawn_identity_is_never_released_even_with_a_dated_heading(
     tmp_path: Path, withdrawn: str
 ) -> None:
@@ -115,12 +125,25 @@ def test_a_withdrawn_identity_is_never_released_even_with_a_dated_heading(
         tmp_path,
         pep440="1.0.0rc1",
         semver="1.0.0-rc.1",
-        heading=f"## [1.0.0-rc.1] - 2027-01-04\n\n## [{withdrawn}] - withdrawn",
+        heading=f"## [1.0.0-rc.1] - 2027-01-04\n\n{withdrawn}",
     )
     errors = crv.check_release(tmp_path, "v1.0.0-rc.1")
     assert errors == [
         "CHANGELOG.md: 1.0.0-rc.1 is recorded as withdrawn; release the next pre-release or the final version."
     ]
+
+
+def test_a_crlf_changelog_is_read_the_same(tmp_path: Path) -> None:
+    write_tree(
+        tmp_path,
+        pep440="1.0.0rc1",
+        semver="1.0.0-rc.1",
+        heading="## [1.0.0-rc.1] - 2027-01-04\n\n## [1.0.0-rc1] - withdrawn  ",
+    )
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_bytes(changelog.read_bytes().replace(b"\n", b"\r\n"))
+    assert len(crv.check_release(tmp_path, "v1.0.0-rc.1")) == 1
+    assert crv._withdrawn_key("1.0.0-rc.10") != crv._withdrawn_key("1.0.0-rc1")
 
 
 def test_the_final_release_is_not_blocked_by_its_withdrawn_candidate(tmp_path: Path) -> None:

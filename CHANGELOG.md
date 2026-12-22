@@ -11,6 +11,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Pillow audit exception expires on 2027-01-05 UTC** (CORE #328). The Python
+  dependency gate temporarily ignores only CVE-2026-137940 for locked Pillow
+  13.0.0, and only when no other Pillow version is in the export. The
+  locked rendering libraries require Pillow, but static inspection found no
+  call path to the affected ImageMath operations. The audit still checks the
+  full hash-pinned export in strict mode. Remove the exception when an
+  unaffected Pillow release is locked. `tests/unit/test_pip_audit_exception.py`
+  runs the step's own shell body and fails if the exception widens, outlives
+  the UTC cutoff, or masks another scanner failure; delete it with the exception.
+
 - **Delivery-portal tokens stay out of `Referer` and the web error log
   (CORE #320, follow-up to AWS appliance #167).** A portal link carries a
   30-day bearer token in its path (`/api/portal/<token>`). `next.config.ts`

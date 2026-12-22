@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Azure credential saves preserve AWS credentials (CORE #313).** Single and
+  bulk saves return a fixed conflict if the label belongs to an AWS credential
+  in the same engagement. A conflicting bulk save leaves the entire batch unchanged.
+  Bulk writes have a 30-second transaction budget and return a fixed error if
+  the transaction cannot finish.
+
 - **Pillow audit exception expires on 2027-01-05 UTC** (CORE #328). The Python
   dependency gate temporarily ignores only CVE-2026-137940 for locked Pillow
   13.0.0, and only when no other Pillow version is in the export. The

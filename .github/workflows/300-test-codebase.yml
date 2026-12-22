@@ -756,4 +756,19 @@ jobs:
           set -euo pipefail
           uv export --locked --no-emit-project --no-default-groups \
             --extra api --extra enrichment --extra dev -o /tmp/locked.txt
-          pip-audit --strict --require-hashes -r /tmp/locked.txt
+
+          # CORE #328: no ImageMath division/modulo call path was found in the
+          # renderers. pip-audit ignores IDs globally, so require exactly one
+          # distinct Pillow version across all marker-qualified export rows.
+          audit_args=()
+          pillow_versions=$(sed -nE 's/^pillow==([^[:space:];]+).*/\1/p' /tmp/locked.txt | sort -u)
+          if [[ "$pillow_versions" == 13.0.0 ]]; then
+            today_utc=$(date -u +%Y%m%d)
+            if (( today_utc >= 20270105 )); then
+              echo "::error::Pillow CVE-2026-137940 exception expired on 2027-01-05 UTC; resolve CORE #328."
+              exit 1
+            fi
+            echo "::warning::Ignoring only CVE-2026-137940 for Pillow 13.0.0 until 2027-01-05 UTC (CORE #328)."
+            audit_args+=(--ignore-vuln CVE-2026-137940)
+          fi
+          pip-audit --strict --require-hashes -r /tmp/locked.txt "${audit_args[@]}"

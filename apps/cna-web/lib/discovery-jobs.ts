@@ -23,6 +23,11 @@ export const ACTIVE_DISCOVERY_STATUSES: readonly DiscoveryJobStatus[] = ["QUEUED
 export const DISCOVERY_INTERRUPTED_MESSAGE = "Discovery was interrupted — start it again.";
 /** errorMessage for a QUEUED job no runner ever claimed. */
 export const DISCOVERY_NEVER_STARTED_MESSAGE = "Discovery never started — start it again.";
+/**
+ * errorMessage when the /discovery/start request itself failed (network error,
+ * DNS, refused connection). The thrown text stays in the server log (CORE #324).
+ */
+export const DISCOVERY_UNREACHABLE_MESSAGE = "The discovery service could not be reached — start discovery again.";
 
 /** What a dead job becomes when reaped; null when it is alive or terminal. */
 export type DiscoveryReapOutcome = "INTERRUPTED" | "CANCELLED" | "NEVER_STARTED" | null;

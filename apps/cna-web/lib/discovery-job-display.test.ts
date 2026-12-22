@@ -48,8 +48,13 @@ import {
   AWS_ROLE_ARN_PATTERN,
 } from "./aws-refusal-messages";
 import { AZURE_BLOCK_REMEDIATION } from "./discovery-block";
-import { DISCOVERY_INTERRUPTED_MESSAGE, DISCOVERY_NEVER_STARTED_MESSAGE } from "./discovery-jobs";
 import {
+  DISCOVERY_INTERRUPTED_MESSAGE,
+  DISCOVERY_NEVER_STARTED_MESSAGE,
+  DISCOVERY_UNREACHABLE_MESSAGE,
+} from "./discovery-jobs";
+import {
+  DISCOVERY_JOB_STATUSES,
   FIXED_JOB_ERRORS,
   FIXED_JOB_ERROR_PATTERNS,
   JOB_ERROR_SEE_LOGS,
@@ -417,8 +422,34 @@ describe("the errorMessage allow-list mirrors the writers (CORE #319)", () => {
   });
 
   it("allows every message the web reaper writes", () => {
-    for (const message of [DISCOVERY_INTERRUPTED_MESSAGE, DISCOVERY_NEVER_STARTED_MESSAGE]) {
+    for (const message of [DISCOVERY_INTERRUPTED_MESSAGE, DISCOVERY_NEVER_STARTED_MESSAGE, DISCOVERY_UNREACHABLE_MESSAGE]) {
       expect(FIXED_JOB_ERRORS.has(message)).toBe(true);
+    }
+  });
+
+  // CORE #324: a thrown /discovery/start error is stored as the fixed constant, never err.message.
+  it("never stores a thrown error's text through failQueuedJob", () => {
+    const source = readFileSync(
+      join(process.cwd(), "app", "(dashboard)", "engagements", "[id]", "discovery", "actions.ts"),
+      "utf-8",
+    );
+    expect(source).toMatch(/failQueuedJob\(job\.id, DISCOVERY_UNREACHABLE_MESSAGE\)/);
+  });
+
+  // CORE #324: the status slot of start_discovery's 409 detail is the Prisma enum, nothing wider.
+  it("limits the 'job is …, not QUEUED' slot to the DiscoveryJobStatus enum", () => {
+    const schema = readFileSync(join(process.cwd(), "prisma", "schema.prisma"), "utf-8");
+    const body = /enum DiscoveryJobStatus \{([^}]*)\}/.exec(schema)?.[1];
+    expect(body).toBeDefined();
+    const values = (body as string).split(/\s+/).filter((t) => /^[A-Z_]+$/.test(t));
+    expect([...DISCOVERY_JOB_STATUSES]).toEqual(values);
+    for (const status of values) {
+      const message = `job is ${status}, not QUEUED — it cannot be started again`;
+      expect(displaySafeJobError(message, "azure")).toBe(message);
+    }
+    for (const forged of ["RG_SECRET_324", "ACCOUNT_123456789012", "QUEUEDX"]) {
+      const message = `job is ${forged}, not QUEUED — it cannot be started again`;
+      expect(displaySafeJobError(message, "azure")).not.toContain(forged);
     }
   });
 

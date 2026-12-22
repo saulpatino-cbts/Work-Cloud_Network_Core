@@ -40,6 +40,8 @@ vi.mock("@/lib/api-client", () => ({ apiHeaders: (h: Record<string, string>) => 
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
 
 import { startAllDiscovery, startDiscovery } from "@/app/(dashboard)/engagements/[id]/discovery/actions";
+import { DISCOVERY_UNREACHABLE_MESSAGE } from "@/lib/discovery-jobs";
+import { displaySafeJobError } from "@/lib/discovery-job-display";
 
 const ENGAGEMENT = "eng1";
 const GENERATED = `cna-${ENGAGEMENT}-${"a".repeat(32)}`;
@@ -148,6 +150,23 @@ describe("startDiscovery with appliance identity", () => {
     expect(result.error).toMatch(/busy.*try again shortly/i);
     expect(failedMessages()).toEqual([result.error]);
     expect(mocks.jobUpdate).not.toHaveBeenCalled();
+  });
+
+  // CORE #324: a thrown fetch error (it can name hosts, addresses or provider
+  // text) stays in the server log; the job row stores only the fixed message.
+  it("stores the fixed unreachable message, not the thrown text, when /discovery/start throws", async () => {
+    const SENTINEL = "connect ECONNREFUSED 10.31.9.24:8000 SENTINEL-324";
+    mocks.findUnique.mockResolvedValue(APPLIANCE);
+    mocks.fetch.mockRejectedValue(new TypeError(SENTINEL));
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const result = await startDiscovery(null, form());
+    expect(error).toHaveBeenCalled();
+    error.mockRestore();
+    expect(result.error).toBeDefined();
+    expect(failedMessages()).toEqual([DISCOVERY_UNREACHABLE_MESSAGE]);
+    expect(JSON.stringify(mocks.jobUpdateMany.mock.calls)).not.toContain("SENTINEL-324");
+    expect(JSON.stringify(result)).not.toContain("SENTINEL-324");
+    expect(displaySafeJobError(DISCOVERY_UNREACHABLE_MESSAGE, "aws")).toBe(DISCOVERY_UNREACHABLE_MESSAGE);
   });
 });
 

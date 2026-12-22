@@ -16,6 +16,7 @@ import {
   DISCOVERY_CANCEL_CONFLICT_STATUS,
   DISCOVERY_CANCEL_LEGACY_MARKER,
   DISCOVERY_CANCEL_NOT_FOUND_STATUS,
+  DISCOVERY_UNREACHABLE_MESSAGE,
   cancelQueuedJobLocally,
   claimDiscoveryJobs,
   discoveryReapOutcome,
@@ -303,9 +304,10 @@ export async function startDiscovery(
       return { error: "Failed to start discovery. Check API logs." };
     }
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : String(err);
+    // CORE #324: the thrown text (a fetch failure can name hosts or addresses)
+    // stays in the server log; the job row gets the fixed message.
     console.error(`Discovery start failed for job ${job.id}:`, err);
-    await failQueuedJob(job.id, message);
+    await failQueuedJob(job.id, DISCOVERY_UNREACHABLE_MESSAGE);
     return { error: "Could not reach the discovery service. Please try again, or contact your administrator if it persists." };
   }
 

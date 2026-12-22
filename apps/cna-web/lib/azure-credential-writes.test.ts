@@ -55,6 +55,7 @@ type Row = Key & Partial<AzureFields> & {
   awsAuthMode?: "APPLIANCE_IDENTITY";
   awsApplianceExternalId?: string;
 };
+type UpdateFilter = Partial<Pick<Row, "engagementId" | "label" | "platform">>;
 
 const AWS_ROW: Row = {
   id: "aws-row",
@@ -80,11 +81,14 @@ function sameKey(row: Row, key: Key) {
 
 function writes(rows: Row[]) {
   return {
-    updateMany: vi.fn(async ({ where, data }: { where: Key & { platform?: Row["platform"] }; data: AzureFields }) => {
-      const row = rows.find((row) => sameKey(row, where) && (where.platform === undefined || row.platform === where.platform));
-      if (!row) return { count: 0 };
-      Object.assign(row, data);
-      return { count: 1 };
+    updateMany: vi.fn(async ({ where, data }: { where: UpdateFilter; data: AzureFields }) => {
+      const matches = rows.filter((row) =>
+        (where.engagementId === undefined || row.engagementId === where.engagementId) &&
+        (where.label === undefined || row.label === where.label) &&
+        (where.platform === undefined || row.platform === where.platform),
+      );
+      for (const row of matches) Object.assign(row, data);
+      return { count: matches.length };
     }),
     create: vi.fn(async ({ data }: { data: NewAzureRow }) => {
       if (rows.some((row) => sameKey(row, data))) {
@@ -178,14 +182,16 @@ describe("single Azure credential write", () => {
     expectSuccessEffects();
   });
 
-  it("creates an Azure row without touching a matching label in another engagement", async () => {
-    const otherRow = { ...AZURE_ROW, engagementId: "other-engagement" };
-    const { committed } = useStore(otherRow);
+  it("creates an Azure row without touching other engagements or labels", async () => {
+    const otherEngagementRow = { ...AZURE_ROW, id: "other-engagement-row", engagementId: "other-engagement" };
+    const otherLabelRow = { ...AZURE_ROW, label: NEW_LABEL };
+    const { committed } = useStore(otherEngagementRow, otherLabelRow);
 
     await expect(single(AZURE_LABEL)).resolves.toEqual({ success: true });
 
     expect(committed).toEqual([
-      otherRow,
+      otherEngagementRow,
+      otherLabelRow,
       { ...FIELDS, id: expect.any(String), engagementId: ENGAGEMENT, label: AZURE_LABEL, platform: "AZURE" },
     ]);
     expectSuccessEffects();

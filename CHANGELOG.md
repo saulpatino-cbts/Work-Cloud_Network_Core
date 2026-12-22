@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Azure credential saves preserve AWS credentials (CORE #313).** Single and
+  bulk saves return a fixed conflict if the label belongs to an AWS credential
+  in the same engagement. A conflicting bulk save leaves the entire batch unchanged.
+
 - **Delivery-portal tokens stay out of `Referer` and the web error log
   (CORE #320, follow-up to AWS appliance #167).** A portal link carries a
   30-day bearer token in its path (`/api/portal/<token>`). `next.config.ts`

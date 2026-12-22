@@ -1,5 +1,6 @@
 "use server";
 
+import type { Prisma } from "@prisma/client";
 import { recordAuditEvent } from "@/lib/audit";
 import {
   authorizeAnyEngagement,
@@ -25,6 +26,32 @@ import {
   type AwsAuthModeValue,
 } from "@/lib/aws-auth-mode";
 import { revalidatePath } from "next/cache";
+
+type AzureCredentialFields = {
+  tenantId: string;
+  subscriptionIds: string[];
+  spClientId: string;
+  spSecretEnc: string;
+};
+
+async function saveAzureCredential(
+  db: Pick<Prisma.TransactionClient, "cloudCredential">,
+  engagementId: string,
+  label: string,
+  fields: AzureCredentialFields,
+): Promise<void> {
+  // Enforce the platform in the write. If no Azure row matches, the unique
+  // engagement/label index makes a conflicting insert fail, not overwrite.
+  const { count } = await db.cloudCredential.updateMany({
+    where: { engagementId, label, platform: "AZURE" },
+    data: fields,
+  });
+  if (count === 0) {
+    await db.cloudCredential.create({
+      data: { engagementId, label, platform: "AZURE", ...fields },
+    });
+  }
+}
 
 // ─── Add credential ───────────────────────────────────────────────────────────
 
@@ -66,24 +93,17 @@ export async function addCloudCredential(
 
   const spSecretEnc = encrypt(spClientSecret);
 
-  await prisma.cloudCredential.upsert({
-    where: { engagementId_label: { engagementId, label } },
-    create: {
-      engagementId,
-      platform: "AZURE",
-      label,
+  try {
+    await saveAzureCredential(prisma, engagementId, label, {
       tenantId,
       subscriptionIds,
       spClientId,
       spSecretEnc,
-    },
-    update: {
-      tenantId,
-      subscriptionIds,
-      spClientId,
-      spSecretEnc,
-    },
-  });
+    });
+  } catch (err: unknown) {
+    if (!isUniqueViolation(err)) throw err;
+    return { error: CREDENTIAL_LABEL_CONFLICT_ERROR };
+  }
 
   // DATA-009: that the credential changed, and which one. Never the secret,
   // and never the encrypted secret either.
@@ -137,29 +157,23 @@ export async function addBulkCredentials(params: {
   for (const sub of subscriptions) byLabel.set(sub.name, sub);
   const unique = Array.from(byLabel.values());
 
-  await prisma.$transaction(
-    unique.map((sub) => {
-      const effectiveTenantId = (sub.tenantId?.trim() || tenantId).trim();
-      return prisma.cloudCredential.upsert({
-        where: { engagementId_label: { engagementId, label: sub.name } },
-        create: {
-          engagementId,
-          platform: "AZURE",
-          label: sub.name,
+  try {
+    await prisma.$transaction(async (tx) => {
+      for (const sub of unique) {
+        const effectiveTenantId = (sub.tenantId?.trim() || tenantId).trim();
+        await saveAzureCredential(tx, engagementId, sub.name, {
           tenantId: effectiveTenantId,
           subscriptionIds: [sub.subscriptionId],
           spClientId,
           spSecretEnc,
-        },
-        update: {
-          tenantId: effectiveTenantId,
-          subscriptionIds: [sub.subscriptionId],
-          spClientId,
-          spSecretEnc,
-        },
-      });
-    }),
-  );
+        });
+      }
+    });
+  } catch (err: unknown) {
+    // Translate the conflict only after Prisma has rolled back the whole batch.
+    if (!isUniqueViolation(err)) throw err;
+    return { error: CREDENTIAL_LABEL_CONFLICT_ERROR };
+  }
 
   await recordAuditEvent({
     action: "credential.save",

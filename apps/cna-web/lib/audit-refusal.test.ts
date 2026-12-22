@@ -23,7 +23,8 @@ const mocks = vi.hoisted(() => ({
   member: vi.fn(),
   memberFindFirst: vi.fn(),
   auditCreate: vi.fn(),
-  credentialUpsert: vi.fn(),
+  credentialCreate: vi.fn(),
+  credentialUpdateMany: vi.fn(),
   credentialFindFirst: vi.fn(),
   credentialDeleteMany: vi.fn(),
   findingDeleteMany: vi.fn(),
@@ -46,7 +47,8 @@ vi.mock("@/lib/prisma", () => ({
     auditEvent: { create: mocks.auditCreate },
     engagementMember: { findUnique: mocks.member, findFirst: mocks.memberFindFirst },
     cloudCredential: {
-      upsert: mocks.credentialUpsert,
+      create: mocks.credentialCreate,
+      updateMany: mocks.credentialUpdateMany,
       findFirst: mocks.credentialFindFirst,
       deleteMany: mocks.credentialDeleteMany,
     },
@@ -483,7 +485,8 @@ describe("credential actions refuse an unauthorised member and record it", () =>
       error: "Access denied.",
     });
 
-    expect(mocks.credentialUpsert).not.toHaveBeenCalled();
+    expect(mocks.credentialCreate).not.toHaveBeenCalled();
+    expect(mocks.credentialUpdateMany).not.toHaveBeenCalled();
     const row = auditRow();
     expect(row).toMatchObject({
       action: "credential.save",
@@ -501,7 +504,8 @@ describe("credential actions refuse an unauthorised member and record it", () =>
 
     await expect(addAwsCredential(null, awsForm())).resolves.toEqual({ error: "Access denied." });
 
-    expect(mocks.credentialUpsert).not.toHaveBeenCalled();
+    expect(mocks.credentialCreate).not.toHaveBeenCalled();
+    expect(mocks.credentialUpdateMany).not.toHaveBeenCalled();
     const row = auditRow();
     expect(row).toMatchObject({ action: "credential.save", outcome: "failure", actorId: "user-b" });
     expectNoCallerText(row);
@@ -522,6 +526,8 @@ describe("credential actions refuse an unauthorised member and record it", () =>
     ).resolves.toEqual({ error: "Access denied." });
 
     expect(mocks.transaction).not.toHaveBeenCalled();
+    expect(mocks.credentialCreate).not.toHaveBeenCalled();
+    expect(mocks.credentialUpdateMany).not.toHaveBeenCalled();
     const row = auditRow();
     expect(row).toMatchObject({ action: "credential.save", outcome: "failure", actorId: "user-b" });
     expectNoCallerText(row);

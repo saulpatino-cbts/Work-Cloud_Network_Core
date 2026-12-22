@@ -17,7 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   locked rendering libraries require Pillow, but static inspection found no
   call path to the affected ImageMath operations. The audit still checks the
   full hash-pinned export in strict mode. Remove the exception when an
-  unaffected Pillow release is locked.
+  unaffected Pillow release is locked. `tests/unit/test_pip_audit_exception.py`
+  runs the step's own shell body and fails if the exception widens, outlives
+  the UTC cutoff, or masks another scanner failure; delete it with the exception.
 
 - **Delivery-portal tokens stay out of `Referer` and the web error log
   (CORE #320, follow-up to AWS appliance #167).** A portal link carries a

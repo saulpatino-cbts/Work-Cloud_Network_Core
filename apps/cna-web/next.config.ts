@@ -24,6 +24,32 @@ const nextConfig: NextConfig = {
       bodySizeLimit: "52mb",
     },
   },
+  // CORE #320: Next.js's built-in trailing-slash 308 is returned without ANY
+  // header rule applied (`resHeaders: null` for every config redirect in
+  // next/dist/server/lib/router-utils/resolve-routes.js), so a portal URL with
+  // a trailing slash got no `Referrer-Policy: no-referrer`. The built-in
+  // redirect is switched off here, re-declared below for every other path
+  // exactly as Next.js declares it, and `middleware.ts` answers the portal's
+  // own trailing-slash redirect with the header. Side effect: with this set,
+  // `<Link>` / `router.push` no longer strip a trailing slash in the browser,
+  // so such a link costs one server 308 (no link in this app has one).
+  skipTrailingSlashRedirect: true,
+  async redirects() {
+    return [
+      {
+        // Next.js's own rule for `trailingSlash: false` is `/:path+/` →
+        // `/:path+` (next/dist/lib/load-custom-routes.js). This is that rule
+        // minus the paths `middleware.ts` redirects instead: `/api/portal`
+        // (matched case-insensitively, as Next.js matches route sources), and
+        // any path with a `%` escape in its first two segments, because this
+        // rule sees the raw path and only the middleware sees what it decodes
+        // to (`/api/porta%6C/<token>/` is a portal URL).
+        source: "/:path((?!api/portal(?:/|$))(?![^/]*%)(?![^/]*/[^/]*%).+)/",
+        destination: "/:path",
+        permanent: true,
+      },
+    ];
+  },
   async headers() {
     return [
       {

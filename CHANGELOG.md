@@ -26,6 +26,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   No tracing SDK is initialised in the core, and the API never receives a
   portal path.
 
+  The portal URL with a trailing slash (`/api/portal/<token>/`) was still
+  answered by Next.js's built-in 308, which no header rule reaches: Next.js
+  16 sends every config redirect with `resHeaders: null`. `next.config.ts` now
+  sets `skipTrailingSlashRedirect` and re-declares that redirect, unchanged,
+  for every path except `/api/portal` and paths with a `%` escape in their
+  first two segments. `middleware.ts` answers those with the same 308 and adds
+  `Referrer-Policy: no-referrer` to every response whose path is, or decodes
+  to, a portal path, such as `/api/porta%6C/<token>`. Before this change,
+  those escaped forms got Next.js's 404 with only
+  `strict-origin-when-cross-origin`. The only portal responses still without
+  the header are the 308s Next.js sends for a repeated slash or a backslash
+  (`/api/portal//<token>`): Next.js normalises those before any header rule
+  or middleware runs. They have no body and redirect to the canonical URL,
+  which carries the header.
+
+  Side effects:
+  - A trailing-slash URL under `/_next/` gets a 404 directly instead of a 308
+    to the same 404, because Next.js keeps custom redirects off its own
+    assets.
+  - A non-portal `/api/<segment with %>/` gets a 404 instead of a 308 to a
+    404.
+  - `<Link>` no longer strips a trailing slash in the browser; no link in the
+    app has one.
+
 - **Pages, reports and exports redact provider text stored before CORE #312
   (CORE #319).** Rows a discovery run wrote before CORE #312 can still hold raw
   AWS / Azure error text (account and subscription ids, ARNs, request ids,

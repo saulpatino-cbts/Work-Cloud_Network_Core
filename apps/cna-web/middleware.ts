@@ -44,7 +44,50 @@ const DRAWIO_CSP = [
   "object-src 'none'",
 ].join("; ");
 
+/**
+ * Delivery-portal paths (CORE #320), matched case-insensitively against the
+ * raw path and the path it decodes to.
+ */
+const PORTAL_PATH = /^\/api\/portal(?:\/|$)/i;
+/**
+ * A `%` escape in the first two path segments. `next.config.ts` leaves the
+ * trailing-slash redirect of these paths to the middleware, which can see
+ * whether they decode to a portal path.
+ */
+const ESCAPED_HEAD = /^\/(?:[^/]*%|[^/]*\/[^/]*%)/;
+
+function isPortalPath(pathname: string): boolean {
+  if (PORTAL_PATH.test(pathname)) return true;
+  try {
+    return PORTAL_PATH.test(decodeURIComponent(pathname));
+  } catch {
+    return false;
+  }
+}
+
 export function middleware(req: NextRequest) {
+  // A portal URL carries a bearer token, so every response under it says
+  // `no-referrer` — including the 308 to its canonical, slashless form, which
+  // `next.config.ts` takes away from Next.js's header-less built-in redirect.
+  // Read the raw URL: `nextUrl` may normalise the trailing slash away.
+  const url = new URL(req.url);
+  const portal = isPortalPath(url.pathname);
+  if (url.pathname !== "/" && url.pathname.endsWith("/") && (portal || ESCAPED_HEAD.test(url.pathname))) {
+    url.pathname = url.pathname.slice(0, -1);
+    const redirect = NextResponse.redirect(url, 308);
+    if (portal) redirect.headers.set("Referrer-Policy", "no-referrer");
+    return redirect;
+  }
+  // Any other portal request is the route handler's; the page CSP, nonce and
+  // session redirect below are not for it. The header is set here too, for an
+  // escaped form (`/api/porta%6C/<token>`) that no route or header rule
+  // matches and Next.js answers with its own 404.
+  if (portal) {
+    const response = NextResponse.next();
+    response.headers.set("Referrer-Policy", "no-referrer");
+    return response;
+  }
+
   // The draw.io bundle is static third-party content with its own policy, and
   // it needs neither the nonce nor the session redirect below.
   if (
@@ -106,6 +149,11 @@ export function middleware(req: NextRequest) {
 }
 
 export const config = {
-  // Match all routes except API, Next.js internals, and static assets.
-  matcher: ["/((?!api|_next/static|_next/image|favicon.ico).*)"],
+  // Match all routes except API, Next.js internals, and static assets — plus
+  // the delivery portal (CORE #320). Next.js matches these case-sensitively
+  // (raw path, then decoded), so the portal entry spells out both cases.
+  matcher: [
+    "/((?!api|_next/static|_next/image|favicon.ico).*)",
+    "/:api([Aa][Pp][Ii])/:portal([Pp][Oo][Rr][Tt][Aa][Ll])/:path*",
+  ],
 };

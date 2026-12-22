@@ -371,4 +371,45 @@ describe("Referrer-Policy: no-referrer on EVERY portal response (CORE #320)", ()
     expect(last.source).toBe("/api/portal/:path*");
     expect(last.headers).toContainEqual({ key: "Referrer-Policy", value: "no-referrer" });
   });
+
+  it("on a trailing slash: Next's header-less built-in 308 is off and re-declared without /api/portal", async () => {
+    // Every config redirect is sent with no header rule applied, so the portal's
+    // trailing-slash redirect is left to middleware.ts (middleware.test.ts).
+    const { getPathMatch } = await import("next/dist/shared/lib/router/utils/path-match");
+    const { modifyRouteRegex } = await import("next/dist/lib/redirect-status");
+    const { default: config } = await import("../next.config");
+    expect(config.skipTrailingSlashRedirect).toBe(true);
+    const redirects = (await config.redirects?.()) ?? [];
+    expect(redirects).toHaveLength(1);
+    const [rule] = redirects;
+    expect(rule).toMatchObject({ destination: "/:path", permanent: true });
+    // Compiled as Next.js compiles a custom redirect (router-utils/filesystem.js).
+    const match = getPathMatch(rule.source, {
+      strict: true,
+      removeUnnamedParams: true,
+      regexModifier: (regex: string) => modifyRouteRegex(regex, ["/_next"]),
+    });
+
+    for (const [path, rest] of [
+      ["/dashboard/", "dashboard"],
+      ["/a/b/c/", "a/b/c"],
+      ["/a/b/c%20d/", "a/b/c%20d"],
+      ["/x.txt/", "x.txt"],
+      ["/api/health/", "api/health"],
+      ["/api/", "api"],
+      ["/api/portalx/", "api/portalx"],
+    ]) {
+      expect(match(path)).toEqual({ path: rest });
+    }
+    for (const path of [
+      "/", "/dashboard", "/api/portal/", "/api/portal/tok/", "/api/portal/tok/d/a.html/",
+      "/API/Portal/tok/", "/api/PORTAL/",
+      // Escapes in the first two segments go to the middleware, which decodes.
+      "/api/porta%6C/tok/", "/api%2Fportal%2Ftok/", "/%61pi/portal/tok/", "/a%20b/",
+      // Next.js keeps custom redirects off its own assets.
+      "/_next/static/x/",
+    ]) {
+      expect(match(path), path).toBe(false);
+    }
+  });
 });

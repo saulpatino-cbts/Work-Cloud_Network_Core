@@ -295,6 +295,23 @@ BYO_ACK_AUDIT_INSERT_SQL = (
     ' "targetType", "targetId", metadata)'
     " VALUES (%s, NULL, NULL, %s, %s, %s, %s, %s, %s::jsonb)"
 )
+# Metadata value bounds, as boundString() applies them in
+# apps/cna-web/lib/audit.ts: control characters become a space and a value is
+# capped at MAX_METADATA_VALUE_LENGTH code points plus TRUNCATION_MARKER. The
+# previous provider list comes from the stored ack, so it is not trusted.
+MAX_METADATA_VALUE_LENGTH = 512
+TRUNCATION_MARKER = "…[truncated]"
+_AUDIT_CONTROL_CHARS = dict.fromkeys((*range(0x20), 0x7F), " ")
+
+
+def _bound_audit_value(value: str) -> str:
+    """Mirror of boundString(value, MAX_METADATA_VALUE_LENGTH) in
+    apps/cna-web/lib/audit.ts. A Python str is indexed by code point, as
+    Array.from() splits it there."""
+    safe = value.translate(_AUDIT_CONTROL_CHARS)
+    if len(safe) <= MAX_METADATA_VALUE_LENGTH:
+        return safe
+    return safe[:MAX_METADATA_VALUE_LENGTH] + TRUNCATION_MARKER
 
 
 def _byo_ack_withdrawal_audit_metadata(
@@ -302,25 +319,34 @@ def _byo_ack_withdrawal_audit_metadata(
 ) -> dict[str, str]:
     """Metadata of the withdrawal audit row, computed as the web tier does:
     previousProviders is ackedProviderList() (sorted, duplicates kept) and
-    currentProviders is ackProviders() (unique, sorted), both comma-joined.
-    Provider ids are not secret."""
-    return {
+    currentProviders is ackProviders() (unique, sorted), both comma-joined,
+    and every value bounded by _bound_audit_value(). Provider ids are not
+    secret."""
+    metadata = {
         "reason": reason,
         "previousProviders": ",".join(_byo_acked_provider_list(withdrawn_value) or []),
         "currentProviders": ",".join(sorted(set(providers))),
     }
+    return {key: _bound_audit_value(value) for key, value in metadata.items()}
 
 
 def _record_byo_ack_withdrawal_audit(
     reason: str, withdrawn_value: str, providers: tuple[str, ...]
 ) -> bool:
     """Best effort, like the web tier's recordAuditEvent(): runs after the
-    withdrawal committed, in its own transaction, under the same statement
-    timeout, and never raises — a lost audit row must not undo or fail the
-    withdrawal. Logs only the exception class name. Returns whether the row
-    was written."""
-    metadata = _byo_ack_withdrawal_audit_metadata(reason, withdrawn_value, providers)
+    withdrawal committed, synchronously (so the row is not lost to a shutdown
+    racing a background task), in its own transaction, and never raises — a
+    lost audit row must not undo or fail the withdrawal. Logs only the
+    exception class name. Returns whether the row was written.
+
+    Time bound: the INSERT runs under SET LOCAL statement_timeout
+    (BYO_ACK_STATEMENT_TIMEOUT_MS). Waiting for a pooled connection is bounded
+    separately by CNA_DB_POOL_TIMEOUT_SECONDS (db.POOL_TIMEOUT_SECONDS); opening
+    a new connection and the COMMIT are not bounded by either. On startup the
+    whole check is abandoned after BYO_ACK_STARTUP_TIMEOUT_SECONDS; on a chat
+    request nothing else bounds it."""
     try:
+        metadata = _byo_ack_withdrawal_audit_metadata(reason, withdrawn_value, providers)
         with _get_db() as conn:
             with conn.cursor() as cur:
                 cur.execute(

@@ -30,11 +30,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   enabled providers changed or BYO was disabled, it now records the same
   `ai.byo-egress-ack.clear` `AuditEvent` row the web tier writes (system actor,
   `reason`, `previousProviders`, `currentProviders`), so the trail is complete
-  whichever tier withdraws first. The row is best effort and written after the
-  delete commits, in its own transaction: a failed insert is logged by class
-  name only and never undoes the withdrawal. A test pins the constants and
-  metadata keys to `apps/cna-web/lib/ai-byo-credentials.ts`. The durability of
-  a withdrawal while the database is down (item 1) remains open.
+  whichever tier withdraws first. The row is best effort and written
+  synchronously after the delete commits, in its own transaction: a failed
+  insert is logged by class name only and never undoes the withdrawal. Its
+  INSERT runs under the 5 s statement timeout and the pool wait under
+  `CNA_DB_POOL_TIMEOUT_SECONDS`; opening a connection and the COMMIT are not
+  bounded, except by the 10 s abandonment of the startup check. Metadata
+  values are cleaned and capped as the web's `boundString()` does (control
+  characters to spaces, 512 code points plus `…[truncated]`). A test pins the
+  constants, bounds and metadata keys to `apps/cna-web/lib/ai-byo-credentials.ts`
+  and `apps/cna-web/lib/audit.ts`. The durability of a withdrawal while the
+  database is down (item 1) remains open.
 
 - **Pages, reports and exports redact provider text stored before CORE #312
   (CORE #319).** Rows a discovery run wrote before CORE #312 can still hold raw

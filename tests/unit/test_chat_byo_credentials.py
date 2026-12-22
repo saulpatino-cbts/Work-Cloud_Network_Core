@@ -460,12 +460,19 @@ class _AppSettingStore:
         self.audit_timeouts: list[tuple] = []
         self.audits: list[tuple] = []
         self.fail_audit: Exception | None = None
+        # (connection number, event): each statement, then commit or rollback,
+        # as db.connection()'s `with conn:` ends the transaction.
+        self.events: list[tuple[int, str]] = []
+        self.connections = 0
 
     def install(self, monkeypatch):
         store = self
 
         class Cursor:
             rowcount = 0
+
+            def __init__(self, conn_id: int = 0):
+                self.conn_id = conn_id
 
             def __enter__(self):
                 return self
@@ -475,6 +482,7 @@ class _AppSettingStore:
 
             def execute(self, query, params):
                 self._result = []
+                store.events.append((self.conn_id, query.split(" ", 2)[0]))
                 if query.startswith('SELECT key, value FROM "AppSetting" WHERE key = ANY'):
                     self._result = [
                         {"key": key, "value": store.rows[key]["value"]}
@@ -510,14 +518,19 @@ class _AppSettingStore:
                 return self._result[0] if self._result else None
 
         class Connection:
+            def __init__(self):
+                store.connections += 1
+                self.conn_id = store.connections
+
             def __enter__(self):
                 return self
 
-            def __exit__(self, *_args):
+            def __exit__(self, exc_type, *_args):
+                store.events.append((self.conn_id, "ROLLBACK" if exc_type else "COMMIT"))
                 return False
 
             def cursor(self):
-                return Cursor()
+                return Cursor(self.conn_id)
 
         monkeypatch.setattr(chat_router, "DATABASE_URL", "postgresql://test")
         monkeypatch.setattr(chat_router.db, "connection", lambda _url: Connection())
@@ -977,3 +990,112 @@ def test_withdrawal_audit_row_matches_the_web_tier():
     ts_keys = re.findall(r"^\s*(\w+)\b", metadata, flags=re.MULTILINE)
     py_keys = list(chat_router._byo_ack_withdrawal_audit_metadata("r", "{}", ()))
     assert ts_keys == py_keys == ["reason", "previousProviders", "currentProviders"]
+
+    # The metadata bounds of boundString() in lib/audit.ts.
+    audit_ts = (REPO_ROOT / "apps" / "cna-web" / "lib" / "audit.ts").read_text(encoding="utf-8")
+    limit = re.search(r"export const MAX_METADATA_VALUE_LENGTH = (\d+);", audit_ts)
+    assert limit and int(limit.group(1)) == chat_router.MAX_METADATA_VALUE_LENGTH
+    assert chat_router.TRUNCATION_MARKER == _ts_string_const(audit_ts, "TRUNCATION_MARKER")
+    assert 'value.replace(/[\\u0000-\\u001f\\u007f]/g, " ")' in audit_ts
+    assert 'points.slice(0, limit).join("") + TRUNCATION_MARKER' in audit_ts
+    assert sorted(chat_router._AUDIT_CONTROL_CHARS) == [*range(0x20), 0x7F]
+
+
+def test_audit_metadata_from_a_hostile_ack_is_cleaned_and_bounded(monkeypatch):
+    """The previous provider list comes from the stored ack: control characters
+    (including a JSON \\u0000 escape) become spaces and an over-long value is
+    cut at MAX_METADATA_VALUE_LENGTH code points plus the marker, as the web's
+    boundString() does, and the row is still written."""
+    long_name = "\u00e9" * 600  # multi-byte code points: the cap counts points
+    raw_ack = (
+        '{"providers":["a\\u0000b","c\\u0001d\\u007fe","'
+        + long_name
+        + '"],"actorId":"admin-1","acknowledgedAt":"x"}'
+    )
+    store = _AppSettingStore({chat_router.BYO_DATA_EGRESS_ACK_KEY: raw_ack})
+    store.install(monkeypatch)
+
+    assert chat_router.withdraw_byo_ack_for_changed_providers(("anthropic",)) is True
+
+    assert len(store.audits) == 1
+    raw_metadata = _audit_row(*store.audits[0])["metadata"]
+    assert "\\u0000" not in raw_metadata and "\\u0001" not in raw_metadata
+    assert "\\u007f" not in raw_metadata
+    metadata = json.loads(raw_metadata)
+    previous = metadata["previousProviders"]
+    assert previous.startswith("a b,c d e,")
+    assert len(previous) == 512 + len("…[truncated]")
+    assert previous.endswith("\u00e9…[truncated]")
+    assert not any(ord(ch) < 0x20 or ord(ch) == 0x7F for value in metadata.values() for ch in value)
+    assert metadata["currentProviders"] == "anthropic"
+
+
+def test_audit_never_raises_even_if_building_its_metadata_fails(monkeypatch, caplog):
+    store = _AppSettingStore({chat_router.BYO_DATA_EGRESS_ACK_KEY: ACK_VALUE})
+    store.install(monkeypatch)
+
+    def broken_metadata(*_args):
+        raise ValueError("value from db.internal")
+
+    monkeypatch.setattr(chat_router, "_byo_ack_withdrawal_audit_metadata", broken_metadata)
+
+    assert chat_router.withdraw_byo_ack_for_changed_providers(("anthropic", "openai")) is True
+    assert chat_router.BYO_DATA_EGRESS_ACK_KEY not in store.rows
+    assert store.audits == []
+    assert "BYO ack withdrawal audit row not recorded (ValueError)" in caplog.text
+    assert "db.internal" not in caplog.text
+
+
+def test_delete_commits_before_the_audit_insert_on_another_connection(monkeypatch):
+    store = _AppSettingStore({chat_router.BYO_DATA_EGRESS_ACK_KEY: ACK_VALUE})
+    store.install(monkeypatch)
+
+    assert chat_router.withdraw_byo_ack_for_changed_providers(("anthropic", "openai")) is True
+
+    delete_conn = next(conn for conn, event in store.events if event == "DELETE")
+    insert_conn = next(conn for conn, event in store.events if event == "INSERT")
+    assert delete_conn != insert_conn
+    delete_commit = store.events.index((delete_conn, "COMMIT"))
+    insert_at = store.events.index((insert_conn, "INSERT"))
+    assert delete_commit < insert_at
+    assert store.events[-1] == (insert_conn, "COMMIT")
+    assert all(event != "ROLLBACK" for _conn, event in store.events)
+
+
+def test_failed_audit_rolls_back_only_its_own_connection(monkeypatch):
+    store = _AppSettingStore({chat_router.BYO_DATA_EGRESS_ACK_KEY: ACK_VALUE})
+    store.install(monkeypatch)
+    store.fail_audit = RuntimeError("audit table unavailable")
+
+    assert chat_router.withdraw_byo_ack_for_changed_providers(("anthropic", "openai")) is True
+
+    delete_conn = next(conn for conn, event in store.events if event == "DELETE")
+    insert_conn = next(conn for conn, event in store.events if event == "INSERT")
+    assert (delete_conn, "COMMIT") in store.events
+    assert store.events[-1] == (insert_conn, "ROLLBACK")
+    assert store.events.index((delete_conn, "COMMIT")) < store.events.index((insert_conn, "INSERT"))
+
+
+def test_request_path_refuses_and_withdraws_when_the_audit_insert_fails(monkeypatch, caplog):
+    monkeypatch.setenv("CNA_AI_MODE", "byo-api")
+    monkeypatch.setattr(
+        chat_router, "decrypt", lambda _blob: pytest.fail("decrypt must not run for a stale ack")
+    )
+    store = _AppSettingStore(
+        {
+            "ai.byo.anthropic.apiKey": STORED_CIPHERTEXT,
+            chat_router.BYO_DATA_EGRESS_ACK_KEY: ACK_VALUE,
+        }
+    )
+    store.install(monkeypatch)
+    store.fail_audit = RuntimeError("audit table unavailable at db.internal")
+
+    with caplog.at_level("WARNING", logger="cna-api.chat"):
+        with pytest.raises(chat_router.ChatConfigError) as refused:
+            _chat_credentials(monkeypatch, ["anthropic", "openai"])
+
+    assert str(refused.value) == chat_router.BYO_DATA_EGRESS_ACK_REQUIRED_MESSAGE
+    assert chat_router.BYO_DATA_EGRESS_ACK_KEY not in store.rows
+    assert "BYO ack withdrawal failed" not in caplog.text
+    assert "BYO ack withdrawal audit row not recorded (RuntimeError)" in caplog.text
+    assert "db.internal" not in caplog.text

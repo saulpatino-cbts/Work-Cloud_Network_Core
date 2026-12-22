@@ -70,7 +70,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   #324).** `GET /discovery/jobs/{job_id}` drops `errorMessage` and
   `progressLog`, which can hold pre-CORE #316 provider text. When the web cannot
   reach `/discovery/start` (single or "start all"), it now stores a fixed "could
-  not be reached" message and keeps the thrown error in the server log. A start
+  not be reached" message and keeps the thrown error in the server log. A saved
+  credential that cannot be decrypted is reported with its own fixed message
+  before any request is sent. A start
   failure's backend detail is stored only when it is an allow-listed message,
   so a proxy's error page is stored as the API status text instead. The allow-listed
   `job is …, not QUEUED` message accepts only `DiscoveryJobStatus` values.

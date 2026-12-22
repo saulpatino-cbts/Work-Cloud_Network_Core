@@ -277,6 +277,18 @@ class TestAzureDeadline:
             _azure(FailingService()).prepare_signing(NOW + timedelta(hours=2), now=NOW)
         assert sas_calls == []
 
+    def test_an_unprepared_deployer_surfaces_the_original_sdk_error(self, sas_calls):
+        # The API never prepares and classifies Azure SDK errors by type.
+        from azure.core.exceptions import HttpResponseError
+
+        class FailingService(FakeBlobService):
+            def get_user_delegation_key(self, key_start_time, key_expiry_time):
+                raise HttpResponseError(message="synthetic")
+
+        with pytest.raises(HttpResponseError):
+            _azure(FailingService()).generate_sas_token("index.html")
+        assert sas_calls == []
+
     def test_a_sas_after_the_deadline_is_refused(self, sas_calls):
         deployer = _azure(FakeBlobService())
         deployer.prepare_signing(datetime.now(UTC) + timedelta(hours=1))

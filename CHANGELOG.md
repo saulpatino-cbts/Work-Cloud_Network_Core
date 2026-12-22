@@ -415,7 +415,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   signer that cannot leave at least five minutes, or whose key request fails, fails
   before anything is uploaded; a deadline that passes mid-run exits 1 instead of
   publishing dead links. S3 URLs hold back 30 s of `ExpiresIn` so a slow signing
-  (a role-session refresh) can end a link early but never late. Every object
+  (a role-session refresh) can end a link early but never late — up to ~31 s
+  before the "Expires:" shown. Every object
   URL, the portal page, the stored access record and stdout then carry that same
   instant. `--record-file` writes the URL-free access record as JSON so a workflow
   can read `expires_at` without touching stdout, which carries the bearer portal URL;
@@ -425,8 +426,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unprepared `S3Deployer` still signs `ExpiresIn = TTL` per URL (the API's AWS path
   is unchanged), while an unprepared `AzureBlobDeployer` now fetches one key on its
   first SAS and signs every blob to that deadline. The API's own access record still
-  computes `now + TTL` after its uploads, so on the API path it can overstate the
-  links by the upload time — unchanged in direction, a follow-up, not this item.
+  computes `now + TTL` after its uploads, so on the API's Azure path it can overstate
+  the links by the upload time plus the 5-minute skew cap — same direction as
+  before, a follow-up, not this item.
   The appliances pass 320's session end through `--expires-at` once an image
   carrying this is published; the 30-day appliance-mediated link (CORE #260) is
   untouched.

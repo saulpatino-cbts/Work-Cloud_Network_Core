@@ -192,7 +192,14 @@ class AzureBlobDeployer:
         from azure.storage.blob import BlobSasPermissions, generate_blob_sas
 
         if self._deadline is None:
-            self.prepare_signing(datetime.now(UTC) + timedelta(hours=self._ttl_hours))
+            try:
+                self.prepare_signing(datetime.now(UTC) + timedelta(hours=self._ttl_hours))
+            except SigningWindowError as err:
+                # Callers that never prepare (the API) classify the SDK error
+                # itself, as they did before CORE #317; hand them the original.
+                if err.__cause__ is not None:
+                    raise err.__cause__ from None
+                raise
         elif self._deadline <= datetime.now(UTC):
             raise SigningWindowError("SAS deadline has passed")
 

@@ -11,6 +11,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Delivery-portal tokens stay out of `Referer` and the web error log
+  (CORE #320, follow-up to AWS appliance #167).** A portal link carries a
+  30-day bearer token in its path (`/api/portal/<token>`). `next.config.ts`
+  now sends `Referrer-Policy: no-referrer` on every `/api/portal/*` response,
+  including what Next.js answers itself (405 for another method, 404 for an
+  unmatched sub-path), on top of the header `lib/portal-route.ts` already set
+  on its redirect and its uniform 404. Before this change, those
+  framework-generated responses got only the blanket
+  `strict-origin-when-cross-origin`. `onRequestError` in `instrumentation.ts`
+  logged the request path, error message and stack verbatim; all three now go
+  through `redactPortalTokens` (`lib/log-redaction.ts`), so an error that
+  escapes a portal route writes `/api/portal/[redacted]` instead of the token.
+  No tracing SDK is initialised in the core, and the API never receives a
+  portal path.
+
 - **Pages, reports and exports redact provider text stored before CORE #312
   (CORE #319).** Rows a discovery run wrote before CORE #312 can still hold raw
   AWS / Azure error text (account and subscription ids, ARNs, request ids,

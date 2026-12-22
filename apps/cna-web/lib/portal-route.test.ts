@@ -286,3 +286,89 @@ describe("budgets", () => {
     expect(mocks.checkRateLimit).not.toHaveBeenCalled();
   });
 });
+
+describe("Referrer-Policy: no-referrer on EVERY portal response (CORE #320)", () => {
+  // The URL a portal response answers CONTAINS THE TOKEN. Any response under
+  // /api/portal/* that lets the browser fall back to its default policy would
+  // send that URL in `Referer` to the next same-origin request, where the
+  // edge's WAF and access logs record it. So every path is pinned here, not
+  // only the success redirect.
+  async function expectNoReferrer(raw: string, object: string | null = null) {
+    const response = await servePortalObject(raw, object);
+    expect(response.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    return response;
+  }
+
+  it("on the success redirect, page and deliverable", async () => {
+    expect((await expectNoReferrer(token(), null)).status).toBe(302);
+    expect((await expectNoReferrer(token(), "report.html")).status).toBe(302);
+  });
+
+  it.each<[string, () => string]>([
+    ["revoked", () => { mocks.findUnique.mockResolvedValue(liveRow({ revokedAt: new Date() })); return token(); }],
+    ["expired by its row", () => {
+      mocks.findUnique.mockResolvedValue(liveRow({ expiresAt: new Date(Date.now() - HOUR_MS) }));
+      return token();
+    }],
+    ["expired by its signature", () => token({ expiresAt: new Date(Date.now() - HOUR_MS) })],
+    ["not found", () => { mocks.findUnique.mockResolvedValue(null); return token(); }],
+    ["wrong engagement", () => { mocks.findUnique.mockResolvedValue(liveRow({ engagementId: "eng-b" })); return token(); }],
+    ["scope mismatch", () => { mocks.findUnique.mockResolvedValue(liveRow({ scope: "portal-eng-b" })); return token(); }],
+    ["malformed", () => "not-a-token"],
+    ["empty", () => ""],
+    ["over-long", () => "v1." + "a".repeat(5000)],
+    ["bad signature", () => "v1.bm90.YWJj"],
+    ["over the exchange budget", () => {
+      mocks.checkRateLimit.mockImplementation(
+        async (_key: string, action: string) => action !== PORTAL_EXCHANGE_RATE_ACTION,
+      );
+      return token();
+    }],
+    ["a database outage", () => { mocks.findUnique.mockRejectedValue(new Error("db down")); return token(); }],
+    ["a storage signer failure", () => {
+      mocks.generatePortalObjectUrl.mockRejectedValue(new Error("signer down"));
+      return token();
+    }],
+    ["a missing signing key", () => {
+      const raw = token();
+      vi.stubEnv("CREDENTIAL_ENCRYPTION_KEY", "");
+      return raw;
+    }],
+  ])("on the refusal for %s", async (_case, prepare) => {
+    const raw = prepare();
+    const response = await expectNoReferrer(raw, null);
+    expect(response.status).toBe(404);
+    expect(await response.text()).toBe(PORTAL_NOT_AVAILABLE);
+  });
+
+  it("on both route handlers, through the files Next.js actually serves", async () => {
+    const page = await import("../app/api/portal/[token]/route");
+    const deliverable = await import("../app/api/portal/[token]/d/[name]/route");
+    const request = new Request("https://cna.invalid/api/portal/x");
+    for (const raw of [token(), "not-a-token"]) {
+      const responses = [
+        await page.GET(request, { params: Promise.resolve({ token: raw }) }),
+        await deliverable.GET(request, { params: Promise.resolve({ token: raw, name: "report.html" }) }),
+      ];
+      for (const response of responses) {
+        expect(response.headers.get("referrer-policy")).toBe("no-referrer");
+      }
+    }
+  });
+
+  it("on what Next.js answers itself: next.config pins no-referrer for /api/portal/*, last", async () => {
+    // 405 for another method, 404 for an unmatched sub-path and framework
+    // error pages are not built by `servePortalObject`; only next.config's
+    // header rules reach them. When two rules set one key the later wins, so
+    // the portal rule must be the last that sets Referrer-Policy.
+    const { default: config } = await import("../next.config");
+    const rules = (await config.headers?.()) ?? [];
+    const setting = rules.filter((rule) =>
+      rule.headers.some((h) => h.key.toLowerCase() === "referrer-policy"),
+    );
+    const last = setting[setting.length - 1];
+    expect(last.source).toBe("/api/portal/:path*");
+    expect(last.headers).toContainEqual({ key: "Referrer-Policy", value: "no-referrer" });
+  });
+});

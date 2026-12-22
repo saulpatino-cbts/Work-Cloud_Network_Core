@@ -46,6 +46,17 @@ const nextConfig: NextConfig = {
         source: "/drawio/(.*)",
         headers: [{ key: "X-Frame-Options", value: "SAMEORIGIN" }],
       },
+      {
+        // CORE #320: a delivery-portal URL carries a 30-day bearer token in
+        // its path, so no response under it may let the browser send that URL
+        // onward in `Referer`. `lib/portal-route.ts` sets this on every
+        // response it builds; this rule also covers what Next.js answers
+        // itself (405 for another method, 404 for an unmatched sub-path, a
+        // framework error page). Kept AFTER the blanket rule above: when two
+        // rules set the same key, Next.js applies the later one.
+        source: "/api/portal/:path*",
+        headers: [{ key: "Referrer-Policy", value: "no-referrer" }],
+      },
     ];
   },
 };

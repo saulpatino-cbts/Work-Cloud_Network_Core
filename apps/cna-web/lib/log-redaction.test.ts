@@ -3,7 +3,10 @@ import {
   LOGGABLE_REQUEST_HEADERS,
   MAX_LOGGED_HEADER_VALUE_LENGTH,
   NEVER_LOGGED_REQUEST_HEADERS,
+  REDACTED_PORTAL_PATH,
+  REDACTION_PLACEHOLDER,
   TRUNCATION_MARKER,
+  redactPortalTokens,
   safeRequestHeaders,
 } from "./log-redaction";
 
@@ -165,5 +168,72 @@ describe("safeRequestHeaders — what it does emit", () => {
   it("tolerates whitespace around a name", () => {
     const summary = safeRequestHeaders({ " Content-Type ": "application/json" });
     expect(summary.logged).toEqual({ "content-type": "application/json" });
+  });
+});
+
+describe("redactPortalTokens — CORE #320", () => {
+  // Shaped like a real `v1.<payload>.<signature>` token; never a live one.
+  const TOKEN =
+    "v1.eyJqdGkiOiJ0b2sxIiwiZW5nIjoiZW5nLWEiLCJleHAiOjE5OTk5OTk5OTl9.c2lnbmF0dXJlLWJ5dGVzLWhlcmUtMzItYnl0ZXM";
+  const R = REDACTION_PLACEHOLDER;
+  const ENC = encodeURIComponent;
+
+  it.each([
+    [`/api/portal/${TOKEN}`, REDACTED_PORTAL_PATH],
+    [`/api/portal/${TOKEN}/d/report.html`, `${REDACTED_PORTAL_PATH}/d/report.html`],
+    [`/api/portal/${TOKEN}?utm=x`, `${REDACTED_PORTAL_PATH}?utm=x`],
+    [`//API//Portal/${TOKEN}`, `//API//Portal/${R}`],
+    [`\\api\\portal\\${TOKEN}`, `\\api\\portal\\${R}`],
+    [`GET https://cna.example/api/portal/${TOKEN} failed`, `GET https://cna.example${REDACTED_PORTAL_PATH} failed`],
+    [`Error: bad token "${TOKEN}" in handler`, `Error: bad token "${R}" in handler`],
+    // URL-encoded forms: a callback URL or an encoded link quoted in an error.
+    [`/auth/signin?callbackUrl=${ENC(`/api/portal/${TOKEN}`)}`, `/auth/signin?callbackUrl=%2Fapi%2Fportal%2F${R}`],
+    [`next=${ENC(`https://h/api/portal/${TOKEN}/d/a.html`)}`, `next=https%3A%2F%2Fh%2Fapi%2Fportal%2F${R}%2Fd%2Fa.html`],
+    [`/api/portal%2F${TOKEN}`, `/api/portal%2F${R}`],
+    [`x%2F${TOKEN}`, `x%2F${R}`],
+    // Double-encoded, and JSON-escaped as a library might quote a URL.
+    [`a=${ENC(ENC(`/api/portal/${TOKEN}/d/a.html`))}`, `a=%252Fapi%252Fportal%252F${R}%252Fd%252Fa.html`],
+    [`\\u002Fapi\\u002Fportal\\u002F${TOKEN}`, `\\u002Fapi\\u002Fportal\\u002F${R}`],
+    [`x%252F${TOKEN}`, `x%252F${R}`],
+    [`x\\u002F${TOKEN}`, `x\\u002F${R}`],
+    // An attacker-shaped, non-token segment is still the token position.
+    [`/api/portal/not%20a%20token/x`, `/api/portal/${R}/x`],
+  ])("removes the token from %s", (input, expected) => {
+    const out = redactPortalTokens(input);
+    expect(out).toBe(expected);
+    expect(out).not.toContain(TOKEN.split(".")[1]);
+    expect(out).not.toContain(TOKEN.split(".")[2]);
+  });
+
+  it("keeps the file and line of a stack frame from a portal route", () => {
+    const frame = "at GET (/app/.next/server/app/api/portal/[token]/d/[name]/route.js:1:2345)";
+    expect(redactPortalTokens(frame)).toBe(
+      `at GET (/app/.next/server/app/api/portal/${R}/d/[name]/route.js:1:2345)`,
+    );
+  });
+
+  it("leaves every other path and ordinary dotted text alone", () => {
+    for (const text of [
+      "/dashboard", "/api/health", "/api/portalx/abc", "/api/portal", "next v1.2.3",
+      "release-v1.10.0-rc.1", "/api/portal/",
+    ]) {
+      expect(redactPortalTokens(text)).toBe(text);
+    }
+    expect(redactPortalTokens(undefined)).toBeUndefined();
+  });
+
+  it("runs in linear time on caller-influenced runs of slashes", () => {
+    // A leading `\/+` backtracked quadratically: 50 000 slashes took ~2.7 s.
+    const hostile = [
+      "/".repeat(200_000),
+      "/api" + "/".repeat(200_000),
+      "%2fapi" + "%2f".repeat(60_000),
+      "\\u002fapi" + "\\u002f".repeat(40_000),
+      "%2fapi%2fportal%2f" + "a".repeat(200_000),
+      "v1." + "a".repeat(200_000),
+    ];
+    const started = performance.now();
+    for (const text of hostile) redactPortalTokens(text);
+    expect(performance.now() - started).toBeLessThan(500);
   });
 });

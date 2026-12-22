@@ -438,6 +438,24 @@ describe("re-encryption keeps a valid BYO data-egress acknowledgement (CORE #179
     expect(db.$transaction).toHaveBeenCalledTimes(1);
   });
 
+  it("rebinds without touching the ack's configuration epoch (CORE #318)", async () => {
+    const { creds, settings } = seed();
+    const ack = ackRow(settings, byoCredentialVersion(PROVIDERS, blobsOf(settings)));
+    ack.value = JSON.stringify({ ...JSON.parse(ack.value), configEpoch: "epoch-token-1" });
+    settings.push(ack);
+    const ackBefore = ackOf(settings);
+    setKeys(NEW_KEY, OLD_KEY);
+    const db = fakeDb(creds, settings);
+
+    const report = await reencryptStoredCredentials(db as unknown as ReencryptDb, cipher, { apply: true });
+
+    expect(report.fields[2]).toMatchObject({ rewritten: 1, conflicts: 0 });
+    const ackAfter = ackOf(settings);
+    expect(ackAfter.credentialVersion).not.toBe(ackBefore.credentialVersion);
+    expect(ackAfter.configEpoch).toBe("epoch-token-1");
+    expect({ ...ackAfter, credentialVersion: null }).toEqual({ ...ackBefore, credentialVersion: null });
+  });
+
   it("leaves a stale ack stale", async () => {
     const { creds, settings } = seed();
     settings.push(ackRow(settings, byoCredentialVersion(PROVIDERS, new Map([["ai.byo.anthropic.apiKey", "older-blob"]]))));

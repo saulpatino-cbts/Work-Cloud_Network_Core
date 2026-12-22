@@ -352,11 +352,13 @@ describe("BYO data-egress acknowledgement is admin-only and audited", () => {
       acknowledgedAt: "2026-01-02T03:04:05.000Z",
       providers: ["anthropic"],
       credentialVersion: "version-1",
+      configEpoch: "epoch-1",
     });
     const form = new FormData();
     form.set("confirm", "yes");
     form.set("providers", "anthropic");
     form.set("credentialVersion", "version-1");
+    form.set("configEpoch", "epoch-1");
 
     const result = await setByoDataEgressAckAction(null, form);
 
@@ -364,6 +366,7 @@ describe("BYO data-egress acknowledgement is admin-only and audited", () => {
     expect(mocks.setByoDataEgressAck).toHaveBeenCalledWith("user-a", "admin@example.invalid", {
       providers: ["anthropic"],
       credentialVersion: "version-1",
+      configEpoch: "epoch-1",
     });
     expect(auditRow()).toMatchObject({
       action: "ai.byo-egress-ack.set",
@@ -376,7 +379,9 @@ describe("BYO data-egress acknowledgement is admin-only and audited", () => {
 
   it.each([
     ["no displayed binding", {}],
-    ["an unknown provider", { providers: "anthropic,unknown", credentialVersion: "version-1" }],
+    ["an unknown provider", { providers: "anthropic,unknown", credentialVersion: "version-1", configEpoch: "epoch-1" }],
+    ["no configuration epoch (CORE #318)", { providers: "anthropic", credentialVersion: "version-1" }],
+    ["an oversized configuration epoch", { providers: "anthropic", credentialVersion: "version-1", configEpoch: "e".repeat(129) }],
   ])("refuses an acknowledgement with %s and records nothing (CORE #179)", async (_label, fields) => {
     signedInAsAdmin();
     const form = new FormData();
@@ -398,6 +403,7 @@ describe("BYO data-egress acknowledgement is admin-only and audited", () => {
     form.set("confirm", "yes");
     form.set("providers", "anthropic");
     form.set("credentialVersion", "version-0");
+    form.set("configEpoch", "epoch-0");
 
     const result = await setByoDataEgressAckAction(null, form);
 

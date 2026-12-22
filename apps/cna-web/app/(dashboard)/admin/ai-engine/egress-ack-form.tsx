@@ -15,8 +15,9 @@ const buttonClass =
 /**
  * Record or withdraw the BYO data-egress acknowledgement (CORE #179, F-01).
  * Disabled for non-admins; the server actions re-check the role regardless.
- * The record form submits the providers and key version this page displayed,
- * so the server refuses if the configuration changed after the page loaded.
+ * The record form submits the providers, key version and configuration epoch
+ * this page displayed, so the server refuses if the configuration changed, or
+ * the acknowledgement was withdrawn, after the page loaded.
  */
 export function EgressAckForm({
   acknowledged,
@@ -61,6 +62,7 @@ export function EgressAckForm({
             <>
               <input type="hidden" name="providers" value={binding.providers.join(",")} />
               <input type="hidden" name="credentialVersion" value={binding.credentialVersion} />
+              <input type="hidden" name="configEpoch" value={binding.configEpoch} />
             </>
           )}
           <label className="flex items-start gap-3 text-sm text-navy-800 dark:text-navy-100">

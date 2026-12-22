@@ -226,14 +226,16 @@ export async function setByoDataEgressAckAction(
     return { error: "Tick the confirmation box first." };
   }
 
-  // Bind the ack to the providers and key version the page displayed
-  // (CORE #179): a configuration that changed after load is not approved.
+  // Bind the ack to the providers, key version and configuration epoch the
+  // page displayed (CORE #179, CORE #318): a configuration that changed, or a
+  // withdrawal that happened, after load is not approved.
   const providers = (formData.get("providers")?.toString() ?? "")
     .split(",")
     .map((value) => value.trim())
     .filter(Boolean);
   const credentialVersion = formData.get("credentialVersion")?.toString() ?? "";
-  if (!credentialVersion || !providers.every(isByoProvider)) {
+  const configEpoch = formData.get("configEpoch")?.toString() ?? "";
+  if (!credentialVersion || !configEpoch || configEpoch.length > 128 || !providers.every(isByoProvider)) {
     return { error: BYO_ACK_STALE_MESSAGE };
   }
 
@@ -242,6 +244,7 @@ export async function setByoDataEgressAckAction(
     ack = await setByoDataEgressAck(session.user.id, session.user.email ?? null, {
       providers: providers.filter(isByoProvider),
       credentialVersion,
+      configEpoch,
     });
   } catch (error) {
     if (error instanceof ByoAckStaleError) return { error: error.message };

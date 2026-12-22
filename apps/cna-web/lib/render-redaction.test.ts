@@ -150,7 +150,7 @@ describe("engagement pages render stored discovery text only through the display
 
   it("the inventory renders block_reason through summarizeBlockReason", () => {
     const page = sources.find(([path]) => path === join("inventory", "page.tsx"))?.[1] ?? "";
-    expect(page.match(/summarizeBlockReason\(s\.block_reason\)/g)).toHaveLength(2);
+    expect(page.match(/summarizeBlockReason\(s\.block_reason, applianceCloud\)/g)).toHaveLength(2);
   });
 });
 

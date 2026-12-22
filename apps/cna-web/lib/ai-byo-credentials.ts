@@ -591,7 +591,11 @@ export type ByoConfigObserver = {
    * timeout abandons the wait, not the attempt, and never starts a second one.
    */
   start(timeoutMs?: number): Promise<boolean>;
-  /** Cancels any pending retry (shutdown). */
+  /**
+   * Cancels any pending retry. Used by tests: in a process the retry timers
+   * are unref'd and never hold it open, so the loop simply ends with the
+   * process and no shutdown hook calls this.
+   */
   stop(): void;
   readonly observed: boolean;
 };
@@ -600,9 +604,12 @@ export type ByoConfigObserver = {
  * Per-process observation loop (CORE #318, R6): at most one attempt in flight,
  * each awaited to completion (the transaction timeouts bound it); after a
  * failure, a retry on an unref'd timer with backoff 5 s doubling to 300 s,
- * until one observation commits. An invalid configuration is fixed for the
- * life of the process, so it is logged once and not retried (it writes
- * nothing anyway, R7). Logs error class names only.
+ * until one observation commits. The timers never keep the process alive, so
+ * the loop ends with the process; no SIGTERM/SIGINT listener is installed,
+ * because adding one would suppress Node's default exit on that signal. An
+ * invalid configuration is fixed for the life of the process, so it is logged
+ * once and not retried (it writes nothing anyway, R7). Logs error class names
+ * only.
  */
 export function createByoConfigObserver(
   observe: () => Promise<unknown> = observeByoConfig,
@@ -626,7 +633,11 @@ export function createByoConfigObserver(
 
   function attempt(): Promise<boolean> {
     if (inFlight) return inFlight;
-    inFlight = (async () => {
+    // Create the promise, then publish it; clear it only once it settles and
+    // only if it is still the published one. An observe() that throws
+    // synchronously therefore cannot leave a settled promise pinned in
+    // inFlight (which would block every later attempt).
+    const current = (async () => {
       let ok = false;
       let retry = true;
       try {
@@ -641,12 +652,15 @@ export function createByoConfigObserver(
           errorClassName(error),
         );
       }
-      inFlight = null;
       if (ok) observed = true;
       else if (retry) scheduleRetry();
       return ok;
     })();
-    return inFlight;
+    inFlight = current;
+    void current.finally(() => {
+      if (inFlight === current) inFlight = null;
+    });
+    return current;
   }
 
   return {

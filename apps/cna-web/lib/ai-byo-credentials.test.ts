@@ -798,6 +798,30 @@ describe("S2: saas and the startup observation (CORE #318, R6)", () => {
     );
   });
 
+  it("an observer that throws synchronously does not pin the in-flight guard", async () => {
+    vi.useFakeTimers();
+    let calls = 0;
+    const observe = vi.fn((): Promise<unknown> => {
+      calls += 1;
+      if (calls <= 2) throw new Error("sync");
+      return Promise.resolve();
+    });
+    const observer = createByoConfigObserver(observe);
+
+    await expect(observer.start(1_000)).resolves.toBe(false);
+    expect(observe).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith("[byo-ack] configuration observation failed, will retry:", "Error");
+
+    // A direct later attempt launches a new observation...
+    await expect(observer.start(1_000)).resolves.toBe(false);
+    expect(observe).toHaveBeenCalledTimes(2);
+
+    // ...and so does the scheduled retry, which then commits.
+    await vi.advanceTimersByTimeAsync(BYO_OBSERVE_RETRY_INITIAL_MS);
+    expect(observe).toHaveBeenCalledTimes(3);
+    expect(observer.observed).toBe(true);
+  });
+
   // The per-process observer is a module singleton, so this runs once.
   it("the startup hook observes in saas mode, retries after the database recovers, and never throws", async () => {
     vi.useFakeTimers();

@@ -32,8 +32,11 @@ export async function register() {
     // a provider or deploy-epoch change withdraws the data-egress
     // acknowledgement even if nothing reads it before a revert. In every mode,
     // including saas. Startup waits at most BYO_ACK_STARTUP_TIMEOUT_MS; until
-    // one observation commits, it keeps retrying in the background (unref'd
-    // timers, one attempt in flight). Never throws; logs the error class only.
+    // one observation commits, it keeps retrying in the background (one
+    // attempt in flight). Its timers are unref'd, so they never hold the
+    // process open: the loop ends with the process, and no shutdown listener
+    // is installed (one would suppress Node's default signal exit). Never
+    // throws; logs the error class only.
     try {
       const { startByoConfigObservation } = await import("./lib/ai-byo-credentials");
       await startByoConfigObservation();

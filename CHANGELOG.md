@@ -408,6 +408,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`cna publish run --expires-at <RFC 3339>` and `--record-file <path>`: one real
+  expiry per publication (CORE #317, for AWS #165 / Azure #148).** Before, the CLI
+  had several clocks: each S3 URL and each Azure SAS expired `TTL` after its own
+  signing time, the access record and the portal page's "Expires:" came from yet
+  another `now + TTL`, and the Azure delegation key was requested for
+  `now − 5 min … now + 168 h` — 168 h 05 m, past Get User Delegation Key's
+  seven-day validity — once per blob. Now `AccessManager.resolve_deadline` fixes ONE
+  absolute UTC deadline (whole seconds) before any storage call: `now + TTL`, capped
+  by the optional `--expires-at` (an offset is required; a naive, malformed or
+  already-past value exits 2 before a storage client exists, and the message never
+  echoes the value). The deployer's new `prepare_signing` may only lower it — S3 to
+  the deployer TTL, Azure to `now + 7 d − 5 min` (so the key keeps its clock-skew
+  backdate without its window or expiry passing seven days; a 168 h link therefore
+  reads 167 h 55 m) and to the delegation key's returned `SignedExpiry` — and a
+  signer that cannot leave at least five minutes, or whose key request fails, fails
+  before anything is uploaded; a deadline that passes mid-run exits 1 instead of
+  publishing dead links. S3 URLs are signed to the deadline itself: `ExpiresIn` is
+  counted from the whole clock second botocore stamps the signature with, and a
+  signing call that straddles a second (a role-session refresh) is signed again, up
+  to three times, then fails closed — never by parsing the URL. Every object
+  URL, the portal page, the stored access record and stdout then carry that same
+  instant. `--record-file` writes the URL-free access record as JSON so a workflow
+  can read `expires_at` without touching stdout, which carries the bearer portal URL;
+  it is written after the URL is printed, so a failed write cannot lose the link.
+  The record's `ttl_hours` stays the TTL policy; `expires_at` is authoritative.
+  Backward compatible: without the new flags `cna publish run` keeps its TTL; an
+  unprepared `S3Deployer` still signs `ExpiresIn = TTL` per URL (the API's AWS path
+  is unchanged), while an unprepared `AzureBlobDeployer` now fetches one key on its
+  first SAS and signs every blob to that deadline. The API's own access record still
+  computes `now + TTL` after its uploads, so on the API's Azure path it can overstate
+  the links by the upload time plus the 5-minute skew cap — same direction as
+  before, a follow-up, not this item.
+  The appliances pass 320's session end through `--expires-at` once an image
+  carrying this is published; the 30-day appliance-mediated link (CORE #260) is
+  untouched.
+
 - **Opt-in TLS on the ingress → web hop: `CNA_WEB_TLS_MODE` (CORE #251) — a contract
   item 4 change, default off.** Both appliances terminate the browser's TLS at their
   ingress and reached the `cna:web-*` container over plain HTTP, so the session cookie

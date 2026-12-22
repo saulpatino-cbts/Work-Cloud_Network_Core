@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
   executeRaw: vi.fn(),
   transaction: vi.fn(),
   fetch: vi.fn(),
+  decrypt: vi.fn(),
 }));
 
 vi.mock("@/lib/prisma", () => ({
@@ -34,13 +35,13 @@ vi.mock("@/lib/engagement-authz", () => ({
   denialMessage: () => "denied",
 }));
 vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: vi.fn().mockResolvedValue(true) }));
-vi.mock("@/lib/crypto", () => ({ decrypt: (v: string) => v }));
+vi.mock("@/lib/crypto", () => ({ decrypt: (v: string) => mocks.decrypt(v) }));
 vi.mock("@/lib/dedupe-findings", () => ({ dedupeDiscoveryFindings: vi.fn() }));
 vi.mock("@/lib/api-client", () => ({ apiHeaders: (h: Record<string, string>) => h }));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
 
 import { startAllDiscovery, startDiscovery } from "@/app/(dashboard)/engagements/[id]/discovery/actions";
-import { DISCOVERY_UNREACHABLE_MESSAGE } from "@/lib/discovery-jobs";
+import { DISCOVERY_CREDENTIAL_UNREADABLE_MESSAGE, DISCOVERY_UNREACHABLE_MESSAGE } from "@/lib/discovery-jobs";
 import { displaySafeJobError } from "@/lib/discovery-job-display";
 
 const ENGAGEMENT = "eng1";
@@ -70,6 +71,7 @@ function form(): FormData {
 beforeEach(() => {
   for (const m of Object.values(mocks)) m.mockReset();
   mocks.jobCreate.mockResolvedValue({ id: "job-1" });
+  mocks.decrypt.mockImplementation((v: string) => v);
   mocks.jobFindFirst.mockResolvedValue(null);
   mocks.jobUpdateMany.mockResolvedValue({ count: 0 });
   // CORE #164: jobs are claimed in an interactive transaction (lock, reap, reuse-or-create).
@@ -96,6 +98,12 @@ const REFUSAL =
 
 /** CORE #324: a thrown fetch error and a proxy's plain-text error page, each carrying a sentinel. */
 const UNREACHABLE_SENTINEL = "connect ECONNREFUSED 10.31.9.24:8000 SENTINEL-324";
+/** CORE #324: an access-key credential whose sealed secret cannot be decrypted. */
+const DECRYPT_SENTINEL = "Unsupported state or unable to authenticate data SENTINEL-324-KEY";
+const UNREADABLE_KEY_CREDENTIAL = {
+  ...APPLIANCE, awsAuthMode: "ACCESS_KEY", awsApplianceExternalId: null, awsVerifiedAt: null,
+  awsExternalId: "client-ext", awsAccessKeyId: "k", awsSecretEnc: SEALED_KEY_FIXTURE,
+};
 const PROXY_BODY = "upstream connect error: arn:aws:iam::123456789012:role/SENTINEL-324 RequestId: 5e1f";
 
 /** CORE #164: start failures go through failQueuedJob — conditional on QUEUED. */
@@ -248,6 +256,35 @@ describe("startAllDiscovery with appliance identity", () => {
     const result = await startAllDiscovery(ENGAGEMENT);
     error.mockRestore();
     expect(failedMessages()).toEqual(["Discovery failed to start (API error 502)."]);
+    expect(JSON.stringify(mocks.jobUpdateMany.mock.calls)).not.toContain("SENTINEL-324");
+    expect(JSON.stringify(result)).not.toContain("SENTINEL-324");
+  });
+});
+
+describe("an unreadable credential is not an unreachable service (CORE #324)", () => {
+  it("startDiscovery stores the credential message and sends nothing", async () => {
+    mocks.findUnique.mockResolvedValue(UNREADABLE_KEY_CREDENTIAL);
+    mocks.decrypt.mockImplementation(() => { throw new Error(DECRYPT_SENTINEL); });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const result = await startDiscovery(null, form());
+    expect(error).toHaveBeenCalled();
+    error.mockRestore();
+    expect(mocks.fetch).not.toHaveBeenCalled();
+    expect(failedMessages()).toEqual([DISCOVERY_CREDENTIAL_UNREADABLE_MESSAGE]);
+    expect(result.error).toBe(DISCOVERY_CREDENTIAL_UNREADABLE_MESSAGE);
+    expect(JSON.stringify(mocks.jobUpdateMany.mock.calls)).not.toContain("SENTINEL-324");
+    expect(JSON.stringify(result)).not.toContain("SENTINEL-324");
+  });
+
+  it("startAllDiscovery stores the credential message and sends nothing", async () => {
+    mocks.findMany.mockResolvedValue([UNREADABLE_KEY_CREDENTIAL]);
+    mocks.decrypt.mockImplementation(() => { throw new Error(DECRYPT_SENTINEL); });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const result = await startAllDiscovery(ENGAGEMENT);
+    expect(error).toHaveBeenCalled();
+    error.mockRestore();
+    expect(mocks.fetch).not.toHaveBeenCalled();
+    expect(failedMessages()).toEqual([DISCOVERY_CREDENTIAL_UNREADABLE_MESSAGE]);
     expect(JSON.stringify(mocks.jobUpdateMany.mock.calls)).not.toContain("SENTINEL-324");
     expect(JSON.stringify(result)).not.toContain("SENTINEL-324");
   });

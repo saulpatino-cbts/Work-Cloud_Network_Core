@@ -17,6 +17,7 @@ import {
   DISCOVERY_CANCEL_CONFLICT_STATUS,
   DISCOVERY_CANCEL_LEGACY_MARKER,
   DISCOVERY_CANCEL_NOT_FOUND_STATUS,
+  DISCOVERY_CREDENTIAL_UNREADABLE_MESSAGE,
   DISCOVERY_UNREACHABLE_MESSAGE,
   cancelQueuedJobLocally,
   claimDiscoveryJobs,
@@ -126,11 +127,26 @@ class DiscoveryStartFailure extends Error {}
 
 /**
  * The job-row reason for a rejected dispatch (CORE #324): a DiscoveryStartFailure
- * carries fixed text; anything else (a fetch or body-read error can name hosts,
- * addresses or provider text) is stored as DISCOVERY_UNREACHABLE_MESSAGE.
+ * carries its fixed text (unreadable credential, unreachable service, or the
+ * start-failure message). postDiscoveryStart wraps every failure it raises, so
+ * the fallback covers only an unexpected throw, whose text is never stored.
  */
 function startFailureReason(rejection: unknown): string {
   return rejection instanceof DiscoveryStartFailure ? rejection.message : DISCOVERY_UNREACHABLE_MESSAGE;
+}
+
+/**
+ * The /discovery/start body for one job, or a DiscoveryStartFailure carrying
+ * DISCOVERY_CREDENTIAL_UNREADABLE_MESSAGE when the stored secret cannot be
+ * decrypted (CORE #324): no request is sent, and the raw error stays in the log.
+ */
+function serializeStartPayload(cred: CloudCredential, jobId: string, engagementId: string): string {
+  try {
+    return JSON.stringify(buildStartPayload(cred, jobId, engagementId));
+  } catch (err: unknown) {
+    console.error(`[discovery] job ${jobId}: credential ${cred.id} could not be read:`, err);
+    throw new DiscoveryStartFailure(DISCOVERY_CREDENTIAL_UNREADABLE_MESSAGE);
+  }
 }
 
 /**
@@ -144,13 +160,15 @@ async function postDiscoveryStart(
   jobId: string,
   engagementId: string,
 ): Promise<"started" | "already-running"> {
+  // Built before the request: an unreadable credential is not an unreachable service.
+  const payload = serializeStartPayload(cred, jobId, engagementId);
   let res: Response;
   let body = "";
   try {
     res = await fetch(`${apiUrl}/discovery/start`, {
       method: "POST",
       headers: apiHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify(buildStartPayload(cred, jobId, engagementId)),
+      body: payload,
     });
     if (isAlreadyClaimedResponse(res.status)) return "already-running";
     if (!res.ok) body = await res.text();
@@ -311,11 +329,21 @@ export async function startDiscovery(
     return { error: "Discovery API is not configured." };
   }
 
+  // Built before the request: an unreadable credential is not an unreachable service.
+  let payload: string;
+  try {
+    payload = serializeStartPayload(cred, job.id, engagementId);
+  } catch {
+    // serializeStartPayload logged the raw error; the job row gets the fixed message.
+    await failQueuedJob(job.id, DISCOVERY_CREDENTIAL_UNREADABLE_MESSAGE);
+    return { error: DISCOVERY_CREDENTIAL_UNREADABLE_MESSAGE };
+  }
+
   try {
     const res = await fetch(`${apiUrl}/discovery/start`, {
       method: "POST",
       headers: apiHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify(buildStartPayload(cred, job.id, engagementId)),
+      body: payload,
     });
 
     // 409: the API already claimed this job (no longer QUEUED) — it is running, not failed.

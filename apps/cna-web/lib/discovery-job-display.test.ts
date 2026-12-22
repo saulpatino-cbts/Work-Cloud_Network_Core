@@ -50,6 +50,7 @@ import {
 import { AZURE_BLOCK_REMEDIATION } from "./discovery-block";
 import {
   DISCOVERY_INTERRUPTED_MESSAGE,
+  DISCOVERY_CREDENTIAL_UNREADABLE_MESSAGE,
   DISCOVERY_NEVER_STARTED_MESSAGE,
   DISCOVERY_UNREACHABLE_MESSAGE,
 } from "./discovery-jobs";
@@ -422,7 +423,12 @@ describe("the errorMessage allow-list mirrors the writers (CORE #319)", () => {
   });
 
   it("allows every message the web reaper writes", () => {
-    for (const message of [DISCOVERY_INTERRUPTED_MESSAGE, DISCOVERY_NEVER_STARTED_MESSAGE, DISCOVERY_UNREACHABLE_MESSAGE]) {
+    for (const message of [
+      DISCOVERY_INTERRUPTED_MESSAGE,
+      DISCOVERY_NEVER_STARTED_MESSAGE,
+      DISCOVERY_UNREACHABLE_MESSAGE,
+      DISCOVERY_CREDENTIAL_UNREADABLE_MESSAGE,
+    ]) {
       expect(FIXED_JOB_ERRORS.has(message)).toBe(true);
     }
   });
@@ -440,10 +446,14 @@ describe("the errorMessage allow-list mirrors the writers (CORE #319)", () => {
     const reasons = [...source.matchAll(/failQueuedJob\([^,]+, ([^)]+)\)/g)].map((m) => m[1].trim());
     expect(reasons).toHaveLength(calls);
     for (const reason of reasons) {
-      expect(reason).toMatch(/^(?:"[^"]+"|DISCOVERY_UNREACHABLE_MESSAGE|message|reason)$/);
+      expect(reason).toMatch(/^(?:"[^"]+"|DISCOVERY_UNREACHABLE_MESSAGE|DISCOVERY_CREDENTIAL_UNREADABLE_MESSAGE|message|reason)$/);
     }
     expect(source).toMatch(/const message = startFailureMessage\(/);
     expect(source).toMatch(/const reason = startFailureReason\(r\.reason\);/);
+    // The payload (decrypt) is built outside the request try in both paths, so an
+    // unreadable credential is never reported as an unreachable service.
+    expect(source).not.toMatch(/body: JSON\.stringify\(buildStartPayload/);
+    expect(source.match(/body: payload,/g)).toHaveLength(2);
   });
 
   // CORE #324: the status slot of start_discovery's 409 detail is the Prisma enum, nothing wider.

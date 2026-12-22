@@ -46,7 +46,11 @@ vi.mock("@/lib/crypto", () => ({ decrypt: (v: string) => v }));
 vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: mocks.rateLimit }));
 vi.mock("@/lib/dedupe-findings", () => ({ dedupeDiscoveryFindings: vi.fn() }));
 vi.mock("@/lib/api-client", () => ({ apiHeaders: () => ({}) }));
-vi.mock("@/lib/summarize-error", () => ({ sanitizeBackendDetail: (_: unknown, f: string) => f }));
+// actions.ts also imports the job display allow-list, which needs the real module.
+vi.mock("@/lib/summarize-error", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/summarize-error")>()),
+  sanitizeBackendDetail: (_: unknown, f: string) => f,
+}));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
 
 import {

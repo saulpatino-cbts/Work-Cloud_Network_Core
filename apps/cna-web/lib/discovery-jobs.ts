@@ -23,6 +23,17 @@ export const ACTIVE_DISCOVERY_STATUSES: readonly DiscoveryJobStatus[] = ["QUEUED
 export const DISCOVERY_INTERRUPTED_MESSAGE = "Discovery was interrupted — start it again.";
 /** errorMessage for a QUEUED job no runner ever claimed. */
 export const DISCOVERY_NEVER_STARTED_MESSAGE = "Discovery never started — start it again.";
+/**
+ * errorMessage when the start payload could not be built — the stored secret
+ * could not be decrypted (missing key, bad ciphertext) — so no request was
+ * sent. The thrown text stays in the server log (CORE #324).
+ */
+export const DISCOVERY_CREDENTIAL_UNREADABLE_MESSAGE = "The saved credential could not be read — ask an administrator to check the credential encryption key, then re-save it on Cloud Credentials.";
+/**
+ * errorMessage when the /discovery/start request itself failed (network error,
+ * DNS, refused connection). The thrown text stays in the server log (CORE #324).
+ */
+export const DISCOVERY_UNREACHABLE_MESSAGE = "The discovery service could not be reached — start discovery again.";
 
 /** What a dead job becomes when reaped; null when it is alive or terminal. */
 export type DiscoveryReapOutcome = "INTERRUPTED" | "CANCELLED" | "NEVER_STARTED" | null;

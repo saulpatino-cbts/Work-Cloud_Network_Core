@@ -14,6 +14,7 @@ assertions are on the exact predicates the API sends.
 from __future__ import annotations
 
 import importlib.util
+import json
 import re
 import sys
 import threading
@@ -639,6 +640,33 @@ def test_job_status_returns_heartbeat_and_cancel_request(api_main, fake_db, monk
     _client(api_main).get("/discovery/jobs/job-1")
     select = fake_db.executed[0][0]
     assert '"heartbeatAt"' in select and '"cancelRequestedAt"' in select
+
+
+def test_job_status_never_returns_stored_error_text(api_main, fake_db, monkeypatch):
+    """CORE #324: errorMessage and progressLog (pre-#316 rows may hold provider text)
+    are neither selected nor returned, whatever the row holds."""
+    sentinel = "arn:aws:iam::123456789012:role/SENTINEL-324 RequestId: 5e1f-SENTINEL-324"
+    monkeypatch.setattr(api_main, "_reap_stale_jobs", lambda *_a: 0)
+    fake_db.script = [
+        (
+            {
+                "id": "job-1",
+                "status": "FAILED",
+                "findingsCount": 0,
+                "errorMessage": f"AccessDenied: {sentinel}",
+                "progressLog": json.dumps([f"[00:00:00 UTC] BGP data skipped: {sentinel}"]),
+            },
+            1,
+        )
+    ]
+    resp = _client(api_main).get("/discovery/jobs/job-1")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert "errorMessage" not in body and "progressLog" not in body
+    assert "SENTINEL-324" not in resp.text
+    assert body == {"id": "job-1", "status": "FAILED", "findingsCount": 0}
+    select = fake_db.executed[0][0]
+    assert '"errorMessage"' not in select and '"progressLog"' not in select
 
 
 # ── 6. heartbeat and worker stop ─────────────────────────────────────────────

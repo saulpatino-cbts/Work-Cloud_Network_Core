@@ -8,6 +8,7 @@ import { checkRateLimit } from "@/lib/rate-limit";
 import { dedupeDiscoveryFindings } from "@/lib/dedupe-findings";
 import { apiHeaders } from "@/lib/api-client";
 import { sanitizeBackendDetail } from "@/lib/summarize-error";
+import { displaySafeJobError } from "@/lib/discovery-job-display";
 import { isRunnableCredential } from "@/lib/discovery-readiness";
 import type { CloudCredential } from "@prisma/client";
 import {
@@ -16,6 +17,8 @@ import {
   DISCOVERY_CANCEL_CONFLICT_STATUS,
   DISCOVERY_CANCEL_LEGACY_MARKER,
   DISCOVERY_CANCEL_NOT_FOUND_STATUS,
+  DISCOVERY_CREDENTIAL_UNREADABLE_MESSAGE,
+  DISCOVERY_UNREACHABLE_MESSAGE,
   cancelQueuedJobLocally,
   claimDiscoveryJobs,
   discoveryReapOutcome,
@@ -99,14 +102,51 @@ function startAllMessage(started: number, alreadyRunning: number, notQueued = 0)
   return parts.join(" ");
 }
 
+function startFailedStatusMessage(status: number): string {
+  return `Discovery failed to start (API error ${status}).`;
+}
+
 /**
  * Message for a failed /discovery/start. A 503 means the API's discovery queue
  * is full (DISCOVERY_MAX_PENDING) — say so rather than echoing the body; any
  * other status gets the sanitised backend detail, which names the fix on a 422.
+ * CORE #324: the detail is kept only when the job display's allow-list would
+ * show it unchanged (an API refusal or fixed message), so a proxy's or load
+ * balancer's body never reaches the job row; otherwise the status text is stored.
  */
 function startFailureMessage(status: number, body: string, cred: CloudCredential): string {
   if (status === HTTP_SERVICE_UNAVAILABLE) return DISCOVERY_BUSY_MESSAGE;
-  return sanitizeBackendDetail(body, `Discovery failed to start (API error ${status}).`, applianceCloudFor(cred));
+  const cloud = applianceCloudFor(cred);
+  const fallback = startFailedStatusMessage(status);
+  const detail = sanitizeBackendDetail(body, fallback, cloud);
+  return displaySafeJobError(detail, cloud) === detail ? detail : fallback;
+}
+
+/** A start failure whose message is fixed text, safe to store on the job row. */
+class DiscoveryStartFailure extends Error {}
+
+/**
+ * The job-row reason for a rejected dispatch (CORE #324): a DiscoveryStartFailure
+ * carries its fixed text (unreadable credential, unreachable service, or the
+ * start-failure message). postDiscoveryStart wraps every failure it raises, so
+ * the fallback covers only an unexpected throw, whose text is never stored.
+ */
+function startFailureReason(rejection: unknown): string {
+  return rejection instanceof DiscoveryStartFailure ? rejection.message : DISCOVERY_UNREACHABLE_MESSAGE;
+}
+
+/**
+ * The /discovery/start body for one job, or a DiscoveryStartFailure carrying
+ * DISCOVERY_CREDENTIAL_UNREADABLE_MESSAGE when the stored secret cannot be
+ * decrypted (CORE #324): no request is sent, and the raw error stays in the log.
+ */
+function serializeStartPayload(cred: CloudCredential, jobId: string, engagementId: string): string {
+  try {
+    return JSON.stringify(buildStartPayload(cred, jobId, engagementId));
+  } catch (err: unknown) {
+    console.error(`[discovery] job ${jobId}: credential ${cred.id} could not be read:`, err);
+    throw new DiscoveryStartFailure(DISCOVERY_CREDENTIAL_UNREADABLE_MESSAGE);
+  }
 }
 
 /**
@@ -120,18 +160,28 @@ async function postDiscoveryStart(
   jobId: string,
   engagementId: string,
 ): Promise<"started" | "already-running"> {
-  const res = await fetch(`${apiUrl}/discovery/start`, {
-    method: "POST",
-    headers: apiHeaders({ "Content-Type": "application/json" }),
-    body: JSON.stringify(buildStartPayload(cred, jobId, engagementId)),
-  });
-  if (isAlreadyClaimedResponse(res.status)) return "already-running";
+  // Built before the request: an unreadable credential is not an unreachable service.
+  const payload = serializeStartPayload(cred, jobId, engagementId);
+  let res: Response;
+  let body = "";
+  try {
+    res = await fetch(`${apiUrl}/discovery/start`, {
+      method: "POST",
+      headers: apiHeaders({ "Content-Type": "application/json" }),
+      body: payload,
+    });
+    if (isAlreadyClaimedResponse(res.status)) return "already-running";
+    if (!res.ok) body = await res.text();
+  } catch (err: unknown) {
+    // CORE #324: the thrown text stays in the server log; the job row gets the fixed message.
+    console.error(`[startAllDiscovery] job ${jobId} could not reach the discovery service:`, err);
+    throw new DiscoveryStartFailure(DISCOVERY_UNREACHABLE_MESSAGE);
+  }
   if (!res.ok) {
     // Same rule as startDiscovery: the raw body stays in the server log;
     // the job row gets the sanitised detail (failQueuedJob, in the caller).
-    const body = await res.text();
     console.error(`[startAllDiscovery] job ${jobId} API ${res.status}:`, body.slice(0, 500));
-    throw new Error(startFailureMessage(res.status, body, cred));
+    throw new DiscoveryStartFailure(startFailureMessage(res.status, body, cred));
   }
   return "started";
 }
@@ -212,7 +262,7 @@ export async function startAllDiscovery(engagementId: string): Promise<StartAllD
     }
     failed += 1;
     // Only a still-QUEUED job is marked FAILED; the API's own status wins otherwise.
-    const reason = r.reason instanceof Error ? r.reason.message : String(r.reason);
+    const reason = startFailureReason(r.reason);
     failures.push(failQueuedJob(toDispatch[i].claim.job.id, reason).catch(() => false));
   });
   if (failed > 0) {
@@ -279,11 +329,21 @@ export async function startDiscovery(
     return { error: "Discovery API is not configured." };
   }
 
+  // Built before the request: an unreadable credential is not an unreachable service.
+  let payload: string;
+  try {
+    payload = serializeStartPayload(cred, job.id, engagementId);
+  } catch {
+    // serializeStartPayload logged the raw error; the job row gets the fixed message.
+    await failQueuedJob(job.id, DISCOVERY_CREDENTIAL_UNREADABLE_MESSAGE);
+    return { error: DISCOVERY_CREDENTIAL_UNREADABLE_MESSAGE };
+  }
+
   try {
     const res = await fetch(`${apiUrl}/discovery/start`, {
       method: "POST",
       headers: apiHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify(buildStartPayload(cred, job.id, engagementId)),
+      body: payload,
     });
 
     // 409: the API already claimed this job (no longer QUEUED) — it is running, not failed.
@@ -297,15 +357,17 @@ export async function startDiscovery(
       // Only a still-QUEUED job is marked FAILED; the API's own status wins otherwise.
       await failQueuedJob(job.id, message);
       if (res.status === HTTP_UNPROCESSABLE_ENTITY) {
-        return { error: message || START_REFUSED_FALLBACK };
+        // A refusal the API wrote is shown; anything else gets the fixed fallback.
+        return { error: message && message !== startFailedStatusMessage(res.status) ? message : START_REFUSED_FALLBACK };
       }
       if (res.status === HTTP_SERVICE_UNAVAILABLE) return { error: DISCOVERY_BUSY_MESSAGE };
       return { error: "Failed to start discovery. Check API logs." };
     }
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : String(err);
+    // CORE #324: the thrown text (a fetch failure can name hosts or addresses)
+    // stays in the server log; the job row gets the fixed message.
     console.error(`Discovery start failed for job ${job.id}:`, err);
-    await failQueuedJob(job.id, message);
+    await failQueuedJob(job.id, DISCOVERY_UNREACHABLE_MESSAGE);
     return { error: "Could not reach the discovery service. Please try again, or contact your administrator if it persists." };
   }
 

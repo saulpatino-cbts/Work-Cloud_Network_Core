@@ -6,6 +6,7 @@ import { EmptyState } from "@/components/ui/empty-state";
 import { summarizeBlockReason } from "@/lib/summarize-error";
 import { blockedBannerAdvice } from "@/lib/discovery-block";
 import { normalizeApplianceCloud } from "@/lib/ai-engine-rules";
+import { serverApplianceCloud } from "@/lib/aws-auth-mode";
 import { AZURE_DISCOVERY_REQUIRED_ROLE } from "@/lib/azure-discovery-permissions";
 
 interface PageProps {
@@ -384,6 +385,8 @@ export default async function InventoryPage({ params }: PageProps) {
 
   // ── Flatten all-subscription data ──────────────────────────────────────────
   const subs = topology.subscriptions;
+  // The advice wording follows the appliance cloud, not the Azure default (CORE #324).
+  const applianceCloud = serverApplianceCloud();
   const bannerAdvice = blockedBannerAdvice(subs.filter((s) => s.discovery_blocked).map((s) => s.block_reason));
   const allVnets     = subs.flatMap((s) => (s.vnets ?? []).map((v) => ({ ...v, _sub: s.subscription_name ?? s.subscription_id })));
   const allSubnets   = allVnets.flatMap((v) => (v.subnets ?? []).map((s) => ({ ...s, _vnet: v.name, _loc: v.location, _sub: v._sub })));
@@ -448,7 +451,7 @@ export default async function InventoryPage({ params }: PageProps) {
           {subs.filter((s) => s.discovery_blocked && s.block_reason).map((s) => (
             <div key={s.subscription_id} className="mt-2 rounded border border-red-300/60 bg-red-50 p-2 text-xs text-red-700 dark:border-red-800/40 dark:bg-red-950/40 dark:text-red-400">
               <span className="font-semibold">{s.subscription_name ?? s.subscription_id}: </span>
-              {summarizeBlockReason(s.block_reason)}
+              {summarizeBlockReason(s.block_reason, applianceCloud)}
             </div>
           ))}
         </div>
@@ -479,7 +482,7 @@ export default async function InventoryPage({ params }: PageProps) {
                   <div className="flex flex-col items-center gap-0.5">
                     <span className="rounded-full bg-red-100 px-2 py-0.5 text-xs font-semibold text-red-700 dark:bg-red-900/30 dark:text-red-400">Blocked</span>
                     {s.block_reason && (
-                      <span className="max-w-[16rem] text-left text-[10px] text-red-600 dark:text-red-400">{summarizeBlockReason(s.block_reason)}</span>
+                      <span className="max-w-[16rem] text-left text-[10px] text-red-600 dark:text-red-400">{summarizeBlockReason(s.block_reason, applianceCloud)}</span>
                     )}
                   </div>
                 ) : (

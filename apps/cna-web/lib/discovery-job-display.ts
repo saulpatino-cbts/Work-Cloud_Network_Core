@@ -162,17 +162,27 @@ export const FIXED_JOB_ERRORS: ReadonlySet<string> = new Set([
   "Discovery was interrupted — start it again.",
   "The discovery service is busy — try again shortly.",
   "CNA_API_INTERNAL_URL is not configured.",
+  // DISCOVERY_UNREACHABLE_MESSAGE (lib/discovery-jobs.ts): /discovery/start threw.
+  "The discovery service could not be reached — start discovery again.",
+  // DISCOVERY_CREDENTIAL_UNREADABLE_MESSAGE: the start payload could not be built.
+  "The saved credential could not be read — ask an administrator to check the credential encryption key, then re-save it on Cloud Credentials.",
   // The fixed advice displaySafeJobError itself shows for legacy authorization text.
   AZURE_ACCESS_DENIED_ADVICE,
   AWS_ACCESS_DENIED_ADVICE,
 ]);
+
+// The DiscoveryJobStatus enum in prisma/schema.prisma (pinned by
+// discovery-job-display.test.ts and tests/unit/test_discovery_job_error_messages.py).
+// Spelled out here so this module stays free of a runtime @prisma/client import.
+export const DISCOVERY_JOB_STATUSES = ["QUEUED", "RUNNING", "COMPLETED", "FAILED", "CANCELLED"] as const;
 
 // Messages built from fixed parts with a number or status name filled in. The
 // AWS refusals (a role ARN or mode name in fixed text) are matched as whole
 // templates by aws-refusal-messages.ts.
 export const FIXED_JOB_ERROR_PATTERNS: readonly RegExp[] = [
   /^Discovery failed to start \(API error \d{3}\)\.$/,
-  /^job is [A-Z_]+, not QUEUED — it cannot be started again$/,
+  // start_discovery's 409 detail; the slot is the row's own status (CORE #324).
+  new RegExp(`^job is (?:${DISCOVERY_JOB_STATUSES.join("|")}), not QUEUED — it cannot be started again$`),
 ];
 
 // A categorised first line: a block_reason, which no errorMessage writer stores.

@@ -2903,6 +2903,22 @@ def _claim_or_raise(job_id: str) -> job_lease.JobLease | None:
     )
 
 
+# The DiscoveryJob columns GET /discovery/jobs/{job_id} returns (CORE #324).
+# "errorMessage" and "progressLog" are deliberately absent: rows written before
+# CORE #316 can hold raw provider error text in them, and nothing reads them
+# here (the web tier reads the database and redacts them for display).
+_JOB_STATUS_FIELDS: tuple[str, ...] = (
+    "id",
+    "status",
+    "startedAt",
+    "completedAt",
+    "findingsCount",
+    "updatedAt",
+    "heartbeatAt",
+    "cancelRequestedAt",
+)
+
+
 @app.get("/discovery/jobs/{job_id}")
 def get_job_status(job_id: str) -> dict:
     if not DATABASE_URL:
@@ -2917,7 +2933,7 @@ def get_job_status(job_id: str) -> dict:
         with conn.cursor() as cur:
             cur.execute(
                 """SELECT id, status, "startedAt", "completedAt",
-                          "findingsCount", "errorMessage", "progressLog", "updatedAt",
+                          "findingsCount", "updatedAt",
                           "heartbeatAt", "cancelRequestedAt"
                    FROM "DiscoveryJob" WHERE id = %s""",
                 (job_id,),
@@ -2925,7 +2941,8 @@ def get_job_status(job_id: str) -> dict:
             row = cur.fetchone()
     if not row:
         raise HTTPException(status_code=status_for(Outcome.NOT_FOUND), detail="job not found")
-    return dict(row)
+    # Only the listed fields, whatever the row holds (CORE #324).
+    return {key: value for key, value in dict(row).items() if key in _JOB_STATUS_FIELDS}
 
 
 @app.post("/discovery/jobs/{job_id}/cancel")

@@ -18,12 +18,14 @@
     "Discovery was interrupted — start it again.",
     "The discovery service is busy — try again shortly.",
     "CNA_API_INTERNAL_URL is not configured.",
+    "The discovery service could not be reached — start discovery again.",
+    "The saved credential could not be read — ask an administrator to check the credential encryption key, then re-save it on Cloud Credentials.",
     "Access denied by Azure — grant the service principal Reader on this subscription, then re-run discovery.",
     "Access denied by AWS — check the discovery role’s trust policy and the caller’s permission to assume it. If role assumption succeeds, check the role’s read permissions for the denied operation."
   ],
   "patterns": [
     "^Discovery failed to start \\(API error \\d{3}\\)\\.$",
-    "^job is [A-Z_]+, not QUEUED — it cannot be started again$"
+    "^job is (?:QUEUED|RUNNING|COMPLETED|FAILED|CANCELLED), not QUEUED — it cannot be started again$"
   ],
   "aws_role_arn_pattern": "arn:(?:aws|aws-us-gov|aws-cn):iam::[0-9]{12}:role/(?:[\\x21-\\x29\\x2B-\\x3E\\x40-\\x7E]{1,510}/)?[A-Za-z0-9_+=,.@\\-]{1,64}",
   "aws_credential_modes": [

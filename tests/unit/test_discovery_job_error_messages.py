@@ -309,6 +309,23 @@ def test_credential_modes_are_the_enum_values():
     assert _CREDENTIAL_MODES == [mode.value for mode in AwsCredentialSource]
 
 
+_PRISMA_SCHEMA = _REPO_ROOT / "apps" / "cna-web" / "prisma" / "schema.prisma"
+_NOT_QUEUED_TEMPLATE = "job is {status}, not QUEUED — it cannot be started again"
+
+
+def test_not_queued_detail_allows_only_the_job_status_enum():
+    """CORE #324: start_discovery's 409 status slot is the Prisma enum, nothing wider."""
+    schema = _PRISMA_SCHEMA.read_text(encoding="utf-8")
+    body = re.search(r"enum DiscoveryJobStatus \{([^}]*)\}", schema)
+    assert body is not None
+    statuses = [token for token in body.group(1).split() if re.fullmatch(r"[A-Z_]+", token)]
+    assert statuses == ["QUEUED", "RUNNING", "COMPLETED", "FAILED", "CANCELLED"]
+    for status in statuses:
+        assert _allowed(_NOT_QUEUED_TEMPLATE.format(status=status))
+    for forged in ("RG_SECRET_324", "ACCOUNT_123456789012", "QUEUEDX"):
+        assert not _allowed(_NOT_QUEUED_TEMPLATE.format(status=forged))
+
+
 @pytest.mark.parametrize(
     "message",
     [

@@ -25,6 +25,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   escapes a portal route writes `/api/portal/[redacted]` instead of the token.
   No tracing SDK is initialised in the core, and the API never receives a
   portal path.
+- **An api-tier BYO acknowledgement withdrawal is audited (CORE #318 (part)).**
+  When `cna-api` deletes the BYO data-egress acknowledgement because the
+  enabled providers changed or BYO was disabled, it now records the same
+  `ai.byo-egress-ack.clear` `AuditEvent` row the web tier writes (system actor,
+  `reason`, `previousProviders`, `currentProviders`), so the trail is complete
+  whichever tier withdraws first. The row is best effort and written after the
+  delete commits, in its own transaction: a failed insert is logged by class
+  name only and never undoes the withdrawal. A test pins the constants and
+  metadata keys to `apps/cna-web/lib/ai-byo-credentials.ts`. The durability of
+  a withdrawal while the database is down (item 1) remains open.
 
 - **Pages, reports and exports redact provider text stored before CORE #312
   (CORE #319).** Rows a discovery run wrote before CORE #312 can still hold raw

@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import sys
+import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
@@ -235,24 +236,32 @@ def _byo_credential_version(settings: dict[str, str], providers: tuple[str, ...]
     ).hexdigest()
 
 
+def _byo_acked_provider_list(raw: str | None) -> list[str] | None:
+    """The ack's provider list, sorted (duplicates kept); None when the ack or
+    its list is malformed. Mirrors ackedProviderList() in
+    apps/cna-web/lib/ai-byo-credentials.ts."""
+    if not raw or not raw.strip():
+        return None
+    try:
+        ack = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(ack, dict):
+        return None
+    acked = ack.get("providers")
+    if not isinstance(acked, list) or not all(isinstance(item, str) for item in acked):
+        return None
+    return sorted(acked)
+
+
 def _byo_ack_provider_set_changed(raw: str | None, providers: tuple[str, ...]) -> bool:
     """True when ``raw`` is an ack with a well-formed provider list that is not
     the current set (compared as _byo_data_egress_acknowledged() does). An
     unparsable ack is not "changed": it never validates anyway. Must agree with
     apps/cna-web/lib/ai-byo-credentials.ts byoAckProviderSetChanged(); both test
     suites pin the same vectors."""
-    if not raw or not raw.strip():
-        return False
-    try:
-        ack = json.loads(raw)
-    except ValueError:
-        return False
-    if not isinstance(ack, dict):
-        return False
-    acked = ack.get("providers")
-    if not isinstance(acked, list) or not all(isinstance(item, str) for item in acked):
-        return False
-    return sorted(acked) != sorted(set(providers))
+    acked = _byo_acked_provider_list(raw)
+    return acked is not None and acked != sorted(set(providers))
 
 
 # Bounds on the ack withdrawal (PR #305 review): a held row lock or a slow
@@ -268,6 +277,73 @@ BYO_ACK_WITHDRAW_ATTEMPTS = 3
 # Overall bound on the startup check, so startup always proceeds.
 BYO_ACK_STARTUP_TIMEOUT_SECONDS = 10.0
 
+# Audit row for an api-tier withdrawal (CORE #318): the same row the web tier's
+# withdrawAckRowIfProvidersChanged() records, so a withdrawal is audited
+# whichever tier deletes the ack first. Keep in sync with
+# ACK_WITHDRAWN_BY_PROVIDER_CHANGE / ACK_WITHDRAWN_BY_BYO_DISABLED /
+# SYSTEM_AUDIT_ROLE in apps/cna-web/lib/ai-byo-credentials.ts and the
+# "ai.byo-egress-ack.clear" action in apps/cna-web/lib/audit.ts.
+ACK_WITHDRAWN_BY_PROVIDER_CHANGE = "provider-change"
+ACK_WITHDRAWN_BY_BYO_DISABLED = "byo-disabled"
+SYSTEM_AUDIT_ROLE = "system"
+BYO_ACK_CLEAR_AUDIT_ACTION = "ai.byo-egress-ack.clear"
+AUDIT_OUTCOME_SUCCESS = "success"
+BYO_ACK_AUDIT_TARGET_TYPE = "AppSetting"
+BYO_ACK_AUDIT_INSERT_SQL = (
+    'INSERT INTO "AuditEvent"'
+    ' (id, "actorId", "actorEmail", "actorRole", action, outcome,'
+    ' "targetType", "targetId", metadata)'
+    " VALUES (%s, NULL, NULL, %s, %s, %s, %s, %s, %s::jsonb)"
+)
+
+
+def _byo_ack_withdrawal_audit_metadata(
+    reason: str, withdrawn_value: str, providers: tuple[str, ...]
+) -> dict[str, str]:
+    """Metadata of the withdrawal audit row, computed as the web tier does:
+    previousProviders is ackedProviderList() (sorted, duplicates kept) and
+    currentProviders is ackProviders() (unique, sorted), both comma-joined.
+    Provider ids are not secret."""
+    return {
+        "reason": reason,
+        "previousProviders": ",".join(_byo_acked_provider_list(withdrawn_value) or []),
+        "currentProviders": ",".join(sorted(set(providers))),
+    }
+
+
+def _record_byo_ack_withdrawal_audit(
+    reason: str, withdrawn_value: str, providers: tuple[str, ...]
+) -> bool:
+    """Best effort, like the web tier's recordAuditEvent(): runs after the
+    withdrawal committed, in its own transaction, under the same statement
+    timeout, and never raises — a lost audit row must not undo or fail the
+    withdrawal. Logs only the exception class name. Returns whether the row
+    was written."""
+    metadata = _byo_ack_withdrawal_audit_metadata(reason, withdrawn_value, providers)
+    try:
+        with _get_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT set_config('statement_timeout', %s, true)",
+                    (f"{BYO_ACK_STATEMENT_TIMEOUT_MS}ms",),
+                )
+                cur.execute(
+                    BYO_ACK_AUDIT_INSERT_SQL,
+                    (
+                        str(uuid.uuid4()),
+                        SYSTEM_AUDIT_ROLE,
+                        BYO_ACK_CLEAR_AUDIT_ACTION,
+                        AUDIT_OUTCOME_SUCCESS,
+                        BYO_ACK_AUDIT_TARGET_TYPE,
+                        BYO_DATA_EGRESS_ACK_KEY,
+                        json.dumps(metadata),
+                    ),
+                )
+        return True
+    except Exception as exc:  # noqa: BLE001 — the audit row never fails the withdrawal
+        logger.warning("BYO ack withdrawal audit row not recorded (%s)", type(exc).__name__)
+        return False
+
 
 def withdraw_byo_ack_for_changed_providers(providers: tuple[str, ...]) -> bool:
     """Delete the ack row when its provider list is not ``providers`` (CORE #179,
@@ -278,10 +354,12 @@ def withdraw_byo_ack_for_changed_providers(providers: tuple[str, ...]) -> bool:
     BYO_ACK_WITHDRAW_ATTEMPTS, while it still names another provider set (a
     re-encrypt rebind changes the value but not the providers). The transaction
     is bounded by local lock and statement timeouts. Returns whether a row was
-    deleted. Mirrors the web tier's withdrawAckRowIfProvidersChanged()."""
+    deleted; a deletion is then audited (best effort, CORE #318). Mirrors the
+    web tier's withdrawAckRowIfProvidersChanged()."""
     if not DATABASE_URL:
         return False
     deleted = False
+    withdrawn_value = ""
     with _get_db() as conn:
         with conn.cursor() as cur:
             # set_config(..., true) is SET LOCAL: it ends with this transaction.
@@ -304,6 +382,7 @@ def withdraw_byo_ack_for_changed_providers(providers: tuple[str, ...]) -> bool:
                 )
                 if cur.rowcount > 0:
                     deleted = True
+                    withdrawn_value = row["value"]
                     break
             else:
                 logger.warning(
@@ -311,12 +390,12 @@ def withdraw_byo_ack_for_changed_providers(providers: tuple[str, ...]) -> bool:
                     BYO_ACK_WITHDRAW_ATTEMPTS,
                 )
     if deleted:
-        # Log-only: the api tier has no audit-trail writer; the web tier records
-        # the same withdrawal as an ai.byo-egress-ack.clear audit row.
-        logger.warning(
-            "BYO data-egress acknowledgement withdrawn (%s)",
-            "provider-change" if providers else "byo-disabled",
-        )
+        reason = ACK_WITHDRAWN_BY_PROVIDER_CHANGE if providers else ACK_WITHDRAWN_BY_BYO_DISABLED
+        # The delete has committed. The log line stays; the audit row is the
+        # same ai.byo-egress-ack.clear row the web tier writes (CORE #318), so
+        # the trail is complete when the api tier withdraws first. Best effort.
+        logger.warning("BYO data-egress acknowledgement withdrawn (%s)", reason)
+        _record_byo_ack_withdrawal_audit(reason, withdrawn_value, providers)
     return deleted
 
 

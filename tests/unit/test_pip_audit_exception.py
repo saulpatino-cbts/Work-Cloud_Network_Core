@@ -53,17 +53,20 @@ def run_step(
     return result, audit_calls
 
 
-def _assert_strict(call: str) -> None:
-    assert "--strict --require-hashes -r " in call
+def strict_call(tmp_path: Path) -> str:
+    return f"--strict --require-hashes -r {(tmp_path / 'locked.txt').as_posix()}"
+
+
+def suppressed_call(tmp_path: Path) -> str:
+    # The whole argv, not a suffix: a second --ignore-vuln must fail here.
+    return f"{strict_call(tmp_path)} {IGNORE}"
 
 
 @needs_bash
 def test_sole_pillow_13_0_0_is_suppressed_before_expiry(audit_step: str, tmp_path: Path) -> None:
     result, calls = run_step(audit_step, tmp_path, [PIN + " \\", "weasyprint==70.0 \\"])
     assert result.returncode == 0, result.stderr
-    assert len(calls) == 1
-    _assert_strict(calls[0])
-    assert calls[0].endswith(IGNORE)
+    assert calls == [suppressed_call(tmp_path)]
 
 
 @needs_bash
@@ -73,7 +76,7 @@ def test_duplicate_marker_rows_of_the_same_version_are_still_one_version(
     rows = [PIN + ' ; sys_platform == "win32"', PIN + ' ; sys_platform == "linux"']
     result, calls = run_step(audit_step, tmp_path, rows)
     assert result.returncode == 0, result.stderr
-    assert calls and calls[0].endswith(IGNORE)
+    assert calls == [suppressed_call(tmp_path)]
 
 
 @pytest.mark.parametrize(
@@ -93,9 +96,7 @@ def test_no_suppression_unless_13_0_0_is_the_only_version(
 ) -> None:
     result, calls = run_step(audit_step, tmp_path, rows, today="20270301")
     assert result.returncode == 0, result.stderr
-    assert len(calls) == 1
-    _assert_strict(calls[0])
-    assert "--ignore-vuln" not in calls[0]
+    assert calls == [strict_call(tmp_path)]
 
 
 @pytest.mark.parametrize("today", ["20270105", "20270106", "20280101"])
@@ -113,7 +114,7 @@ def test_exception_fails_closed_from_the_utc_expiry(
 def test_last_day_before_expiry_still_applies(audit_step: str, tmp_path: Path) -> None:
     result, calls = run_step(audit_step, tmp_path, [PIN], today="20270104")
     assert result.returncode == 0, result.stderr
-    assert calls and calls[0].endswith(IGNORE)
+    assert calls == [suppressed_call(tmp_path)]
 
 
 @pytest.mark.parametrize("rows", [[PIN], ["pillow==13.0.1"]], ids=["suppressed", "unsuppressed"])
@@ -123,4 +124,5 @@ def test_other_scanner_failures_still_fail_the_job(
 ) -> None:
     result, calls = run_step(audit_step, tmp_path, rows, audit_rc=1)
     assert result.returncode == 1
-    assert len(calls) == 1
+    expected = suppressed_call(tmp_path) if rows == [PIN] else strict_call(tmp_path)
+    assert calls == [expected]

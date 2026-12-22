@@ -124,6 +124,10 @@ export async function addCloudCredential(
 
 // ─── Bulk-add credentials (one per subscription) ─────────────────────────────
 
+const AZURE_BULK_SAVE_TIMEOUT_MS = 30_000;
+const AZURE_BULK_SAVE_TRANSACTION_ERROR =
+  "The bulk save could not finish. Try again with fewer subscriptions.";
+
 export async function addBulkCredentials(params: {
   engagementId: string;
   tenantId: string;
@@ -168,11 +172,12 @@ export async function addBulkCredentials(params: {
           spSecretEnc,
         });
       }
-    });
+    }, { timeout: AZURE_BULK_SAVE_TIMEOUT_MS });
   } catch (err: unknown) {
-    // Translate the conflict only after Prisma has rolled back the whole batch.
-    if (!isUniqueViolation(err)) throw err;
-    return { error: CREDENTIAL_LABEL_CONFLICT_ERROR };
+    // Translate known errors only after the enclosing transaction has failed.
+    if (isUniqueViolation(err)) return { error: CREDENTIAL_LABEL_CONFLICT_ERROR };
+    if (isPrismaErrorCode(err, "P2028")) return { error: AZURE_BULK_SAVE_TRANSACTION_ERROR };
+    throw err;
   }
 
   await recordAuditEvent({
@@ -430,10 +435,14 @@ async function findApplianceCredential(engagementId: string, label: string) {
 const CREDENTIAL_LABEL_CONFLICT_ERROR =
   "A credential with this label already exists in another mode, or was changed while saving. Reload the page, then delete it or choose another label.";
 
-// Prisma's unique-constraint error (P2002), matched by code so the check does
+// Match Prisma errors by code so the check does
 // not depend on the client's runtime error classes.
+function isPrismaErrorCode(err: unknown, code: string): boolean {
+  return typeof err === "object" && err !== null && "code" in err && err.code === code;
+}
+
 function isUniqueViolation(err: unknown): boolean {
-  return typeof err === "object" && err !== null && (err as { code?: unknown }).code === "P2002";
+  return isPrismaErrorCode(err, "P2002");
 }
 
 // ─── Add AWS credential (access key) ─────────────────────────────────────────

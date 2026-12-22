@@ -109,11 +109,20 @@ function useStore(...seed: Row[]) {
   const rootWrites = writes(committed);
   mocks.create.mockImplementation(rootWrites.create);
   mocks.updateMany.mockImplementation(rootWrites.updateMany);
-  mocks.transaction.mockImplementation(async (work: (tx: { cloudCredential: typeof txWrites }) => Promise<void>) => {
-    await work({ cloudCredential: txWrites });
-    committed.splice(0, committed.length, ...staged);
-  });
-  return { committed, staged, txWrites };
+  function simulateTransactionDuration(durationMs: number) {
+    mocks.transaction.mockImplementation(async (
+      work: (tx: { cloudCredential: typeof txWrites }) => Promise<void>,
+      options?: { timeout?: number },
+    ) => {
+      await work({ cloudCredential: txWrites });
+      if (durationMs > (options?.timeout ?? 5_000)) {
+        throw Object.assign(new Error("Synthetic transaction detail"), { code: "P2028" });
+      }
+      committed.splice(0, committed.length, ...staged);
+    });
+  }
+  simulateTransactionDuration(0);
+  return { committed, staged, txWrites, simulateTransactionDuration };
 }
 
 function single(label: string) {
@@ -218,8 +227,9 @@ describe("bulk Azure credential write", () => {
     expectNoSuccessEffects();
   });
 
-  it("updates and inserts Azure rows, using the last duplicate and each effective tenant", async () => {
-    const { committed, txWrites } = useStore(AZURE_ROW);
+  it("commits beyond Prisma's default timeout, using the last duplicate and each effective tenant", async () => {
+    const { committed, txWrites, simulateTransactionDuration } = useStore(AZURE_ROW);
+    simulateTransactionDuration(6_000);
 
     await expect(bulk([
       { name: AZURE_LABEL, subscriptionId: "discarded-subscription", tenantId: "discarded-tenant" },
@@ -235,6 +245,20 @@ describe("bulk Azure credential write", () => {
     expect(txWrites.updateMany).toHaveBeenCalledTimes(2);
     expect(txWrites.create).toHaveBeenCalledOnce();
     expectSuccessEffects();
+  });
+
+  it("reports a fixed transaction error without committing staged writes or success effects", async () => {
+    const { committed, staged, simulateTransactionDuration } = useStore(AZURE_ROW);
+    simulateTransactionDuration(31_000);
+
+    await expect(bulk([
+      { name: AZURE_LABEL, subscriptionId: "replacement-subscription" },
+      { name: NEW_LABEL, subscriptionId: "new-subscription" },
+    ])).resolves.toEqual({ error: "The bulk save could not finish. Try again with fewer subscriptions." });
+
+    expect(staged).toHaveLength(2);
+    expect(committed).toEqual([AZURE_ROW]);
+    expectNoSuccessEffects();
   });
 });
 

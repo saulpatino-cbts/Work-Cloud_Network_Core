@@ -41,11 +41,21 @@ A caller states which kind it is issuing, and there is deliberately no global
 30-day default: a direct link recording a 30-day expiry would be recording an
 expiry the storage platform will not honour, which is the lie this split
 exists to prevent.
+
+One deadline per publication (board CORE #317)
+----------------------------------------------
+A direct link set has ONE effective expiry: an absolute UTC instant, whole
+seconds, fixed before anything is uploaded. It is ``now + TTL`` capped by the
+kind's ceiling and, when the caller knows its signing credential dies sooner
+(workflow 320's OIDC session), by an explicit ``expires_at``. The storage
+deployer may lower it once more to what its signer will honour; every object
+URL, the portal page and the access record then carry that same instant.
 """
 
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal
@@ -66,6 +76,56 @@ APPLIANCE_LINK_MAX_TTL_HOURS = 30 * 24
 _DEFAULT_TTL_HOURS = 7 * 24
 
 CloudProvider = Literal["aws", "azure"]
+
+#: RFC 3339 ``date-time`` (section 5.6): a full date, a full time and a
+#: mandatory UTC offset. A naive timestamp is refused rather than guessed at.
+_RFC3339_RE = re.compile(
+    r"(\d{4}-\d{2}-\d{2})[Tt ](\d{2}:\d{2}:\d{2})(?:\.(\d+))?([Zz]|[+-]\d{2}:\d{2})"
+)
+
+
+class InvalidExpiryError(ValueError):
+    """An explicit expiry is malformed, naive or already past.
+
+    The message never echoes the rejected value: an operator who pastes the
+    wrong thing (say a signed URL) into the flag must not see it in a log.
+    """
+
+
+class SigningWindowError(RuntimeError):
+    """A storage signer cannot sign to a deadline that is still in the future."""
+
+
+#: The least time a publication may have left when its signer is prepared.
+#: Uploading takes time; a deadline closer than this would expire mid-run and
+#: leave objects uploaded behind links already dead, so it fails up front.
+MIN_SIGNING_WINDOW = timedelta(minutes=5)
+
+
+def floor_to_second(value: datetime) -> datetime:
+    """``value`` in UTC with sub-second precision dropped.
+
+    Both clouds sign whole seconds (SigV4 ``X-Amz-Date``, SAS ``se``/``ske``),
+    so a deadline with a fraction would print one instant and sign another.
+    """
+    return value.astimezone(UTC).replace(microsecond=0)
+
+
+def parse_rfc3339(value: str) -> datetime:
+    """Parse an RFC 3339 date-time with an offset into an aware UTC datetime."""
+    match = _RFC3339_RE.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
+        raise InvalidExpiryError(
+            "expiry must be an RFC 3339 date-time with an offset, e.g. 2026-01-31T18:00:00Z"
+        )
+    date_part, time_part, fraction, offset = match.groups()
+    offset = "+00:00" if offset in ("Z", "z") else offset
+    fraction = f".{fraction[:6]}" if fraction else ""
+    try:
+        parsed = datetime.fromisoformat(f"{date_part}T{time_part}{fraction}{offset}")
+        return parsed.astimezone(UTC)
+    except (ValueError, OverflowError):
+        raise InvalidExpiryError("expiry is not a valid calendar date-time") from None
 
 
 @dataclass
@@ -107,9 +167,42 @@ class AccessManager:
     """Issues and tracks access links for engagement deliverables."""
 
     @staticmethod
+    def resolve_deadline(
+        ttl_hours: int,
+        max_ttl_hours: int = DIRECT_LINK_MAX_TTL_HOURS,
+        expires_at: datetime | None = None,
+        now: datetime | None = None,
+    ) -> tuple[datetime, datetime, int]:
+        """Resolve one publication's (issued_at, deadline, effective_ttl_hours).
+
+        The deadline is ``now + min(ttl_hours, max_ttl_hours)``, capped by an
+        explicit ``expires_at`` when one is given, floored to whole seconds.
+        ``effective_ttl_hours`` stays the capped TTL *policy* (the record's
+        ``ttl_hours``); the deadline (the record's ``expires_at``) is
+        authoritative. Raises :class:`InvalidExpiryError` for a naive or past
+        ``expires_at`` — before the caller has uploaded or signed anything.
+        """
+        effective_ttl = min(ttl_hours, max_ttl_hours)
+        if ttl_hours > max_ttl_hours:
+            logger.warning(
+                "Requested TTL %dh exceeds hard cap %dh. Capped.", ttl_hours, max_ttl_hours
+            )
+        now = (now or datetime.now(UTC)).astimezone(UTC)
+        deadline = floor_to_second(now + timedelta(hours=effective_ttl))
+        if expires_at is not None:
+            if expires_at.tzinfo is None or expires_at.utcoffset() is None:
+                raise InvalidExpiryError("expiry must carry a UTC offset")
+            explicit = floor_to_second(expires_at)
+            if explicit <= now:
+                raise InvalidExpiryError("expiry is not in the future")
+            deadline = min(deadline, explicit)
+        return now, deadline, effective_ttl
+
+    @staticmethod
     def compute_expiry(
         ttl_hours: int,
         max_ttl_hours: int = DIRECT_LINK_MAX_TTL_HOURS,
+        expires_at: datetime | None = None,
     ) -> tuple[str, str, int]:
         """Compute issued_at, expires_at, effective_ttl_hours.
 
@@ -118,41 +211,41 @@ class AccessManager:
         ``cna publish`` gets) or :data:`APPLIANCE_LINK_MAX_TTL_HOURS`. It
         defaults to the storage ceiling so a caller that has not thought about
         indirection cannot accidentally record an expiry the cloud will not
-        honour.
+        honour. ``expires_at`` caps the result — see :meth:`resolve_deadline`.
 
         Returns (issued_at_iso, expires_at_iso, effective_ttl_hours)
         """
-        effective_ttl = min(ttl_hours, max_ttl_hours)
-        if ttl_hours > max_ttl_hours:
-            logger.warning(
-                "Requested TTL %dh exceeds hard cap %dh. Capped.", ttl_hours, max_ttl_hours
-            )
-        now = datetime.now(UTC)
-        expiry = now + timedelta(hours=effective_ttl)
-        return now.isoformat(), expiry.isoformat(), effective_ttl
+        now, deadline, effective_ttl = AccessManager.resolve_deadline(
+            ttl_hours, max_ttl_hours, expires_at
+        )
+        return now.isoformat(), deadline.isoformat(), effective_ttl
 
     @staticmethod
-    def build_record(
+    def build_record(  # noqa: PLR0913
         engagement_id: str,
         cloud: CloudProvider,
         storage_location: str,
         deliverable_count: int,
         ttl_hours: int = _DEFAULT_TTL_HOURS,
         max_ttl_hours: int = DIRECT_LINK_MAX_TTL_HOURS,
+        expires_at: datetime | None = None,
+        issued_at: datetime | None = None,
     ) -> AccessRecord:
         """Build an AccessRecord for an issued link set.
 
         ``max_ttl_hours`` names the ceiling for the kind of link — see
-        :meth:`compute_expiry`.
+        :meth:`compute_expiry`. A caller that already resolved and signed to a
+        deadline passes it as ``expires_at`` with its ``issued_at``, so the
+        record states the instant the URLs were actually signed to.
         """
-        issued_at, expires_at, effective_ttl = AccessManager.compute_expiry(
-            ttl_hours, max_ttl_hours
+        now, deadline, effective_ttl = AccessManager.resolve_deadline(
+            ttl_hours, max_ttl_hours, expires_at, issued_at
         )
         record = AccessRecord(
             engagement_id=engagement_id,
             cloud=cloud,
-            issued_at=issued_at,
-            expires_at=expires_at,
+            issued_at=now.isoformat(),
+            expires_at=deadline.isoformat(),
             ttl_hours=effective_ttl,
             storage_location=storage_location,
             deliverable_count=deliverable_count,
@@ -161,7 +254,7 @@ class AccessManager:
             "Access record issued: %s | %s | expires %s | %d deliverables",
             engagement_id,
             cloud,
-            expires_at,
+            record.expires_at,
             deliverable_count,
         )
         return record

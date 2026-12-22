@@ -26,14 +26,25 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from cna.delivery_portal.access_manager import (
+    MIN_SIGNING_WINDOW,
+    SigningWindowError,
+    floor_to_second,
+)
 from cna.delivery_portal.portal_generator import CONTENT_TYPES
 
 logger = logging.getLogger("cna.portal.s3")
 
 _MAX_PRESIGNED_TTL_SECONDS = 7 * 24 * 3600  # 7 days hard cap
 _DEFAULT_PRESIGNED_TTL_SECONDS = 7 * 24 * 3600
+#: Seconds held back from ``ExpiresIn`` against a deadline. SigV4 counts from
+#: ``X-Amz-Date``, the moment boto3 signs, which can trail the ``now`` used here
+#: — most when it refreshes a near-expiry role session first. Never parsing the
+#: signed URL to check is deliberate: it is a bearer credential.
+_DEADLINE_SAFETY_SECONDS = 30
 # The CLI publishes to a bucket it owns, so it keeps configuring CORS per run.
 _DEFAULT_CONFIGURE_CORS_ON_UPLOAD = True
 
@@ -51,10 +62,17 @@ _CORS_CONFIGURATION = {
 
 
 class S3Deployer:
-    """Uploads deliverables to S3 and generates pre-signed URLs."""
+    """Uploads deliverables to S3 and generates pre-signed URLs.
 
-    # Class-level default so an instance built without ``__init__`` still has it.
+    By default each URL gets ``ExpiresIn = presigned_ttl_seconds`` from its own
+    signing time, exactly as before. A caller that calls :meth:`prepare_signing`
+    (``cna publish run``, board CORE #317) instead gets every URL signed to one
+    absolute deadline: ``ExpiresIn`` is the whole seconds left until it.
+    """
+
+    # Class-level defaults so an instance built without ``__init__`` still has them.
     _configure_cors_on_upload = _DEFAULT_CONFIGURE_CORS_ON_UPLOAD
+    _deadline: datetime | None = None
 
     def __init__(
         self,
@@ -145,14 +163,48 @@ class S3Deployer:
         logger.info("Uploaded: s3://%s/%s (%s, %d bytes)", self._bucket, key, content_type, size)
         return key
 
+    @property
+    def signing_deadline(self) -> datetime | None:
+        """The UTC instant every URL from this deployer expires, once prepared."""
+        return self._deadline
+
+    def prepare_signing(self, deadline: datetime, now: datetime | None = None) -> datetime:
+        """Fix the one deadline every later pre-signed URL expires at.
+
+        Returns ``deadline`` floored to whole seconds and capped at
+        ``now + presigned_ttl_seconds`` (itself within SigV4's 7 days). A URL
+        signed with temporary credentials still dies with them, which is why a
+        caller that knows its session end passes it as the deadline.
+        """
+        now = (now or datetime.now(UTC)).astimezone(UTC)
+        effective = min(
+            floor_to_second(deadline),
+            floor_to_second(now + timedelta(seconds=self._ttl)),
+        )
+        if effective - now < MIN_SIGNING_WINDOW:
+            raise SigningWindowError("pre-signed URL deadline leaves too little time to publish")
+        self._deadline = effective
+        return effective
+
+    def _expires_in(self, now: datetime | None = None) -> int:
+        if self._deadline is None:
+            return self._ttl
+        now = (now or datetime.now(UTC)).astimezone(UTC)
+        # Floor, minus a margin: a URL may die a little early, never late.
+        remaining = int((self._deadline - now).total_seconds()) - _DEADLINE_SAFETY_SECONDS
+        if remaining < 1:
+            raise SigningWindowError("pre-signed URL deadline has passed")
+        return min(remaining, _MAX_PRESIGNED_TTL_SECONDS)
+
     def generate_presigned_url(self, object_key: str) -> str:
-        """Generate a pre-signed GET URL. TTL capped at 7 days."""
+        """Generate a pre-signed GET URL, expiring at the prepared deadline if any."""
+        expires_in = self._expires_in()
         url = self._client.generate_presigned_url(
             "get_object",
             Params={"Bucket": self._bucket, "Key": object_key},
-            ExpiresIn=self._ttl,
+            ExpiresIn=expires_in,
         )
-        logger.debug("Pre-signed URL generated for %s (TTL: %ds)", object_key, self._ttl)
+        logger.debug("Pre-signed URL generated for %s (TTL: %ds)", object_key, expires_in)
         return url
 
     def delete_prefix(self, prefix: str) -> int:

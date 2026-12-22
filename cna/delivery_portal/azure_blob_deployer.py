@@ -22,16 +22,41 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from cna.delivery_portal.access_manager import (
+    MIN_SIGNING_WINDOW,
+    SigningWindowError,
+    floor_to_second,
+    parse_rfc3339,
+)
 from cna.delivery_portal.portal_generator import CONTENT_TYPES
 
 logger = logging.getLogger("cna.portal.azure_blob")
 
 _MAX_SAS_TTL_HOURS = 7 * 24  # 7 days hard cap
 _DEFAULT_SAS_TTL_HOURS = 7 * 24
+#: Get User Delegation Key: Start and Expiry must each be within seven days of
+#: the current date, and the key is valid for at most seven days.
+_MAX_DELEGATION_KEY_LIFETIME = timedelta(days=7)
+#: Backdate the key and SAS start for clock skew — but never so far that the
+#: key's start-to-expiry interval exceeds :data:`_MAX_DELEGATION_KEY_LIFETIME`.
+_CLOCK_SKEW_TOLERANCE = timedelta(minutes=5)
 
 
 class AzureBlobDeployer:
-    """Uploads deliverables to Azure Blob Storage and generates SAS tokens."""
+    """Uploads deliverables to Azure Blob Storage and generates SAS tokens.
+
+    One deployer signs one publication to ONE deadline (board CORE #317).
+    :meth:`prepare_signing` fetches a single user delegation key for it and
+    lowers the deadline to the key's returned ``SignedExpiry`` if Azure granted
+    less; every SAS is then signed with that key, start and expiry. A caller
+    that never calls it gets the same thing lazily on its first SAS, with the
+    deadline ``now + sas_ttl_hours``.
+    """
+
+    # Class-level defaults so an instance built without ``__init__`` still has them.
+    _deadline: datetime | None = None
+    _sas_start: datetime | None = None
+    _delegation_key = None
 
     def __init__(
         self,
@@ -108,34 +133,80 @@ class AzureBlobDeployer:
         )
         return blob_name
 
+    @property
+    def signing_deadline(self) -> datetime | None:
+        """The UTC instant every SAS from this deployer expires, once prepared."""
+        return self._deadline
+
+    def prepare_signing(self, deadline: datetime, now: datetime | None = None) -> datetime:
+        """Fix this publication's SAS deadline and fetch its delegation key.
+
+        Returns the effective deadline: ``deadline`` floored to whole seconds,
+        capped at ``now + sas_ttl_hours``, at ``now + 7 days - skew`` (so the key
+        can still be backdated for clock skew without its window exceeding seven
+        days or its expiry running past Azure's own ``now + 7 days``) and at the
+        key's returned ``SignedExpiry``. Raises :class:`SigningWindowError` when
+        less than :data:`MIN_SIGNING_WINDOW` would remain, when the key request
+        fails, or when Azure returns no usable key expiry — before any SAS is
+        signed.
+        """
+        now = (now or datetime.now(UTC)).astimezone(UTC)
+        target = min(
+            floor_to_second(deadline),
+            floor_to_second(now + timedelta(hours=self._ttl_hours)),
+            floor_to_second(now + _MAX_DELEGATION_KEY_LIFETIME - _CLOCK_SKEW_TOLERANCE),
+        )
+        if target - now < MIN_SIGNING_WINDOW:
+            raise SigningWindowError("SAS deadline leaves too little time to publish")
+        # Whole seconds: the SDK serialises key and SAS times to the second.
+        start = floor_to_second(now - _CLOCK_SKEW_TOLERANCE)
+
+        from azure.core.exceptions import AzureError
+
+        try:
+            udk = self._client.get_user_delegation_key(key_start_time=start, key_expiry_time=target)
+        except AzureError as err:
+            # The SDK's message names the account, never a credential.
+            raise SigningWindowError(
+                f"delegation key request failed: {type(err).__name__}"
+            ) from err
+        key_expiry = _key_time(getattr(udk, "signed_expiry", None))
+        if key_expiry is None:
+            raise SigningWindowError("delegation key returned no usable SignedExpiry")
+        effective = min(target, floor_to_second(key_expiry))
+        if effective - now < MIN_SIGNING_WINDOW:
+            raise SigningWindowError("delegation key expires too soon to publish")
+        if effective < target:
+            logger.warning(
+                "Delegation key expires %s, before the requested %s; SAS deadline lowered.",
+                effective.isoformat(),
+                target.isoformat(),
+            )
+        self._delegation_key = udk
+        self._sas_start = start
+        self._deadline = effective
+        return effective
+
     def generate_sas_token(self, blob_name: str) -> str:
-        """Generate a SAS token URL for a blob. TTL capped at 7 days."""
-        from azure.storage.blob import (
-            BlobSasPermissions,
-            UserDelegationKey,
-            generate_blob_sas,
-        )
+        """Generate a read SAS URL for a blob, expiring at :attr:`signing_deadline`."""
+        from azure.storage.blob import BlobSasPermissions, generate_blob_sas
 
-        expiry = datetime.now(UTC) + timedelta(hours=self._ttl_hours)
-        start = datetime.now(UTC) - timedelta(minutes=5)  # clock skew tolerance
-
-        # User delegation key — no storage account key required
-        udk: UserDelegationKey = self._client.get_user_delegation_key(
-            key_start_time=start,
-            key_expiry_time=expiry,
-        )
+        if self._deadline is None:
+            self.prepare_signing(datetime.now(UTC) + timedelta(hours=self._ttl_hours))
+        elif self._deadline <= datetime.now(UTC):
+            raise SigningWindowError("SAS deadline has passed")
 
         sas = generate_blob_sas(
             account_name=self._account,
             container_name=self._container,
             blob_name=blob_name,
-            user_delegation_key=udk,
+            user_delegation_key=self._delegation_key,
             permission=BlobSasPermissions(read=True),
-            expiry=expiry,
-            start=start,
+            expiry=self._deadline,
+            start=self._sas_start,
         )
         url = f"https://{self._account}.blob.core.windows.net/{self._container}/{blob_name}?{sas}"
-        logger.debug("SAS token generated for %s (TTL: %dh)", blob_name, self._ttl_hours)
+        logger.debug("SAS token generated for %s (expires %s)", blob_name, self._deadline)
         return url
 
     def delete_container(self) -> None:
@@ -161,3 +232,20 @@ class AzureBlobDeployer:
             blob_name = self.upload(fp, progress_callback=cb)
             sas_urls[str(fp)] = self.generate_sas_token(blob_name)
         return sas_urls
+
+
+def _key_time(value: object) -> datetime | None:
+    """A delegation key's SignedStart/SignedExpiry as an aware UTC datetime.
+
+    azure-storage-blob hands these back as ``%Y-%m-%dT%H:%M:%SZ`` strings; a
+    datetime is accepted too. Anything else is ``None`` so the caller fails
+    closed rather than sign past a key it cannot date.
+    """
+    if isinstance(value, datetime):
+        return value.astimezone(UTC) if value.utcoffset() is not None else None
+    if isinstance(value, str):
+        try:
+            return parse_rfc3339(value)
+        except ValueError:
+            return None
+    return None

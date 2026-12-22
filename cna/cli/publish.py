@@ -7,13 +7,26 @@ Commands:
 
 from __future__ import annotations
 
+import json
 import logging
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import click
 
 logger = logging.getLogger("cna.cli.publish")
+
+
+def _parse_expires_at(_ctx, _param, value: str | None) -> datetime | None:
+    if value is None:
+        return None
+    from cna.delivery_portal.access_manager import InvalidExpiryError, parse_rfc3339
+
+    try:
+        return parse_rfc3339(value)
+    except InvalidExpiryError as err:
+        raise click.BadParameter(str(err)) from None
 
 
 @click.group("publish")
@@ -30,9 +43,40 @@ def publish_group():
 @click.option("--storage-account", default=None, help="Azure storage account name (azure)")
 @click.option("--container", default=None, help="Azure Blob container name (azure)")
 @click.option("--ttl-hours", default=168, help="Link TTL in hours (max 168 = 7 days)")
+@click.option(
+    "--expires-at",
+    default=None,
+    callback=_parse_expires_at,
+    help=(
+        "Absolute RFC 3339 expiry with an offset (e.g. 2026-01-31T18:00:00Z). Caps the "
+        "TTL — pass the signing session's end so the page shows when the links really die."
+    ),
+)
+@click.option(
+    "--record-file",
+    default=None,
+    type=click.Path(dir_okay=False, writable=True, path_type=Path),
+    help="Write the access record (no URL) as JSON here, for workflows to read the expiry.",
+)
 @click.option("--data-dir", default="./engagements")
-def run(engagement_id, cloud, bucket, s3_prefix, storage_account, container, ttl_hours, data_dir):  # noqa: PLR0913
+def run(  # noqa: PLR0913, PLR0915
+    engagement_id,
+    cloud,
+    bucket,
+    s3_prefix,
+    storage_account,
+    container,
+    ttl_hours,
+    expires_at,
+    record_file,
+    data_dir,
+):
     """Upload deliverables and publish portal.
+
+    \b
+    Every signed URL, the portal page and the access record carry ONE expiry:
+    now + --ttl-hours, capped by --expires-at and by what the storage signer
+    grants. It is fixed before anything is uploaded.
 
     \b
     Examples:
@@ -51,10 +95,20 @@ def run(engagement_id, cloud, bucket, s3_prefix, storage_account, container, ttl
         --container acme-20260305-a3f2
     """
     from cna.core.persistence import EngagementStore
-    from cna.delivery_portal.access_manager import AccessManager
+    from cna.delivery_portal.access_manager import (
+        AccessManager,
+        InvalidExpiryError,
+        SigningWindowError,
+    )
     from cna.delivery_portal.portal_generator import PortalGenerator
     from cna.delivery_portal.retention_engine import RetentionEngine, RetentionExpiredError
     from cna.report_engine.deliverable_manifest import DeliverableManifest
+
+    # CORE #317: one deadline, resolved before any storage call.
+    try:
+        issued_at, deadline, _ = AccessManager.resolve_deadline(ttl_hours, expires_at=expires_at)
+    except InvalidExpiryError as err:
+        raise click.BadParameter(str(err), param_hint="'--expires-at'") from None
 
     store = EngagementStore(
         engagement_id=engagement_id,
@@ -116,8 +170,11 @@ def run(engagement_id, cloud, bucket, s3_prefix, storage_account, container, ttl
             prefix=prefix,
             presigned_ttl_seconds=ttl_hours * 3600,
         )
-        signed_urls = s3_deployer.upload_all(file_paths, progress_callback=_progress)
+        prepare_signing = s3_deployer.prepare_signing
         storage_location = f"s3://{bucket}/{prefix}"
+
+        def upload_all() -> dict[str, str]:
+            return s3_deployer.upload_all(file_paths, progress_callback=_progress)
 
         def publish_portal(portal_path: Path) -> str:
             key = s3_deployer.upload(portal_path)
@@ -132,12 +189,28 @@ def run(engagement_id, cloud, bucket, s3_prefix, storage_account, container, ttl
             container_name=cont,
             sas_ttl_hours=ttl_hours,
         )
-        signed_urls = blob_deployer.upload_all(file_paths, progress_callback=_progress)
+        prepare_signing = blob_deployer.prepare_signing
         storage_location = f"https://{storage_account}.blob.core.windows.net/{cont}"
+
+        def upload_all() -> dict[str, str]:
+            return blob_deployer.upload_all(file_paths, progress_callback=_progress)
 
         def publish_portal(portal_path: Path) -> str:
             blob = blob_deployer.upload(portal_path)
             return blob_deployer.generate_sas_token(blob)
+
+    # The signer may only lower the deadline (Azure: the delegation key's
+    # returned expiry). Anything it refuses fails here, before any upload.
+    try:
+        deadline = prepare_signing(deadline)
+    except SigningWindowError as err:
+        click.echo(f"✗ Cannot sign to the requested expiry: {err}", err=True)
+        sys.exit(1)
+    try:
+        signed_urls = upload_all()
+    except SigningWindowError as err:
+        click.echo(f"\n✗ The expiry passed while publishing: {err}", err=True)
+        sys.exit(1)
 
     click.echo("")
 
@@ -165,6 +238,8 @@ def run(engagement_id, cloud, bucket, s3_prefix, storage_account, container, ttl
         storage_location=storage_location,
         deliverable_count=len(entries),
         ttl_hours=ttl_hours,
+        expires_at=deadline,
+        issued_at=issued_at,
     )
 
     import tempfile
@@ -178,7 +253,11 @@ def run(engagement_id, cloud, bucket, s3_prefix, storage_account, container, ttl
             expires_at=access_record.expires_at,
             output_path=portal_path,
         )
-        portal_url = publish_portal(portal_path)
+        try:
+            portal_url = publish_portal(portal_path)
+        except SigningWindowError as err:
+            click.echo(f"✗ The expiry passed while publishing: {err}", err=True)
+            sys.exit(1)
 
     # Store access record (metadata only, no URL)
     store.write_access_record(
@@ -195,6 +274,16 @@ def run(engagement_id, cloud, bucket, s3_prefix, storage_account, container, ttl
     click.echo(f"   Expires: {access_record.expires_at}")
     click.echo(f"   Portal URL: {portal_url}")
     click.echo("   (Share this URL with the client. It expires automatically.)")
+
+    if record_file is not None:
+        # The same URL-free record, for a workflow to read the expiry from
+        # instead of scraping stdout, which carries the bearer portal URL.
+        # Written after the URL is printed so a failed write cannot lose it.
+        try:
+            record_file.write_text(json.dumps(access_record.to_dict(), indent=2) + "\n", "utf-8")
+        except OSError as err:
+            click.echo(f"✗ Could not write --record-file: {err.strerror}", err=True)
+            sys.exit(1)
 
 
 @publish_group.command("status")

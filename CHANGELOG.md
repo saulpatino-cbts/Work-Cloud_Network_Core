@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `CNA_AI_CONFIG_EPOCH`) in the `ai.byo.configEpoch` setting. Every change mints
   a new random epoch and deletes the acknowledgement in the same transaction.
   An acknowledgement is valid only under the epoch it was confirmed in, so a
-  provider list that changes and is reverted does not restore it. The first
+  provider list whose change was recorded and is then reverted does not restore it. The first
   observation is retried in the background (5 s backoff, doubling to 300 s)
   until the database answers, in every mode including `saas`, so a BYO → SaaS
   change made while the database was down still withdraws consent once it
@@ -26,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer recreate consent. Each deletion keeps the `ai.byo-egress-ack.clear`
   audit, with the new reason `config-epoch-change`.
   - **Breaking for operators:** existing acknowledgements carry no epoch, so
-    they are retired on the first start of this release, with an audit row. An
+    they are retired on the first start of this release, with a best-effort audit row. An
     admin must acknowledge once more.
   - **Limit:** without `CNA_AI_CONFIG_EPOCH`, a configuration that ran only
     while the database was unreachable, in processes that all exited before it

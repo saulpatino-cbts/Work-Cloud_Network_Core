@@ -21,8 +21,11 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sys
 import uuid
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
@@ -65,6 +68,27 @@ BYO_DATA_EGRESS_ACK_REQUIRED_MESSAGE = (
     "network ranges, public IPs, firewall rules, findings, and document excerpts) will be sent "
     "to the selected third-party provider. "
     "Saving or clearing a key, or changing the enabled providers, requires a new acknowledgement."
+)
+
+# BYO configuration epoch (CORE #318 item 1). Keep in sync with
+# BYO_CONFIG_EPOCH_KEY / ACK_WITHDRAWN_BY_CONFIG_EPOCH and the
+# CNA_AI_CONFIG_EPOCH parsing in apps/cna-web/lib/ai-byo-credentials.ts; both
+# test suites load tests/fixtures/byo_config_epoch_vectors.json.
+#
+# The AppSetting row holds {"epoch", "providers", "deployEpoch"}: the BYO
+# configuration last observed (providers in byo-api mode, [] otherwise, and the
+# optional deploy-supplied epoch) and a random token minted whenever an
+# observation finds a different configuration. An ack carries the token it was
+# confirmed under (configEpoch) and is valid only while that token is stored and
+# the stored configuration is the current one.
+BYO_CONFIG_EPOCH_KEY = "ai.byo.configEpoch"
+# Optional deploy-supplied epoch: a value the appliance changes on every change
+# of the AI configuration, including a revert or a rollback, and holds outside
+# the database. Must be identical on web and api, like CNA_AI_MODE.
+AI_CONFIG_EPOCH_ENV = "CNA_AI_CONFIG_EPOCH"
+_DEPLOY_CONFIG_EPOCH_PATTERN = re.compile(r"[A-Za-z0-9._:-]{1,128}", re.ASCII)
+_DEPLOY_CONFIG_EPOCH_ERROR = (
+    f"{AI_CONFIG_EPOCH_ENV} must be 1-128 characters from A-Z, a-z, 0-9, '.', '_', ':' and '-'."
 )
 
 # Log line for configuration refusals: the exception class name only (CORE #179, F-13).
@@ -201,7 +225,10 @@ def _load_ai_settings(byo_providers: tuple[str, ...] = ()) -> dict[str, str]:
             (_byo_setting_key(provider, "apiKey"), _byo_setting_key(provider, "model"))
         )
     if allowed_providers:
-        setting_keys.append(BYO_DATA_EGRESS_ACK_KEY)
+        # The epoch row is read in the same query as the ack and the key
+        # blobs (CORE #318), so an ack is only ever validated against the
+        # configuration epoch it was read with.
+        setting_keys.extend((BYO_DATA_EGRESS_ACK_KEY, BYO_CONFIG_EPOCH_KEY))
     try:
         with _get_db() as conn:
             with conn.cursor() as cur:
@@ -264,18 +291,19 @@ def _byo_ack_provider_set_changed(raw: str | None, providers: tuple[str, ...]) -
     return acked is not None and acked != sorted(set(providers))
 
 
-# Bounds on the ack withdrawal (PR #305 review): a held row lock or a slow
-# statement fails the withdrawal instead of blocking a chat request or startup.
-# Same values as BYO_ACK_LOCK_TIMEOUT_MS / BYO_ACK_STATEMENT_TIMEOUT_MS in
-# apps/cna-web/lib/ai-byo-credentials.ts.
+# Bounds on the configuration observation (PR #305 review, CORE #318): a held
+# row lock or a slow statement fails the observation instead of blocking a chat
+# request or startup. Same values as BYO_ACK_LOCK_TIMEOUT_MS /
+# BYO_ACK_STATEMENT_TIMEOUT_MS in apps/cna-web/lib/ai-byo-credentials.ts.
 BYO_ACK_LOCK_TIMEOUT_MS = 5_000
 BYO_ACK_STATEMENT_TIMEOUT_MS = 5_000
-# Guarded-delete attempts while the ack keeps changing under the withdrawal
-# (for example a re-encrypt rebind) but still names another provider set.
-# Same as BYO_ACK_WITHDRAW_ATTEMPTS on the web tier.
-BYO_ACK_WITHDRAW_ATTEMPTS = 3
-# Overall bound on the startup check, so startup always proceeds.
+# How long startup waits for the first observation attempt; the attempt itself
+# is never cancelled by this bound (see ByoConfigObserver).
 BYO_ACK_STARTUP_TIMEOUT_SECONDS = 10.0
+# Retry of a failed observation (CORE #318, R6): 5 s doubling, capped at 300 s,
+# until one observation commits.
+BYO_CONFIG_OBSERVE_RETRY_INITIAL_SECONDS = 5.0
+BYO_CONFIG_OBSERVE_RETRY_MAX_SECONDS = 300.0
 
 # Audit row for an api-tier withdrawal (CORE #318): the same row the web tier's
 # withdrawAckRowIfProvidersChanged() records, so a withdrawal is audited
@@ -285,6 +313,10 @@ BYO_ACK_STARTUP_TIMEOUT_SECONDS = 10.0
 # "ai.byo-egress-ack.clear" action in apps/cna-web/lib/audit.ts.
 ACK_WITHDRAWN_BY_PROVIDER_CHANGE = "provider-change"
 ACK_WITHDRAWN_BY_BYO_DISABLED = "byo-disabled"
+# The ack was retired for any other reason (CORE #318, R3): a deploy-epoch
+# change with the same providers, a legacy ack without configEpoch, or an ack
+# confirmed under an earlier epoch.
+BYO_ACK_WITHDRAWN_BY_CONFIG_EPOCH = "config-epoch-change"
 SYSTEM_AUDIT_ROLE = "system"
 BYO_ACK_CLEAR_AUDIT_ACTION = "ai.byo-egress-ack.clear"
 AUDIT_OUTCOME_SUCCESS = "success"
@@ -342,9 +374,9 @@ def _record_byo_ack_withdrawal_audit(
     Time bound: the INSERT runs under SET LOCAL statement_timeout
     (BYO_ACK_STATEMENT_TIMEOUT_MS). Waiting for a pooled connection is bounded
     separately by CNA_DB_POOL_TIMEOUT_SECONDS (db.POOL_TIMEOUT_SECONDS); opening
-    a new connection and the COMMIT are not bounded by either. On startup the
-    whole check is abandoned after BYO_ACK_STARTUP_TIMEOUT_SECONDS; on a chat
-    request nothing else bounds it."""
+    a new connection and the COMMIT are not bounded by either. On startup it
+    runs inside the observation attempt, which startup waits for at most
+    BYO_ACK_STARTUP_TIMEOUT_SECONDS; on a chat request nothing else bounds it."""
     try:
         metadata = _byo_ack_withdrawal_audit_metadata(reason, withdrawn_value, providers)
         with _get_db() as conn:
@@ -371,21 +403,216 @@ def _record_byo_ack_withdrawal_audit(
         return False
 
 
-def withdraw_byo_ack_for_changed_providers(providers: tuple[str, ...]) -> bool:
-    """Delete the ack row when its provider list is not ``providers`` (CORE #179,
-    PR #305 review), so a provider change is a durable withdrawal: A -> A+B -> A
-    does not bring the A ack back. Guarded by the value and updatedAt just read,
-    so an ack recorded or rebound in between is never deleted blindly. A guarded
-    delete that matched nothing re-reads the ack and retries, up to
-    BYO_ACK_WITHDRAW_ATTEMPTS, while it still names another provider set (a
-    re-encrypt rebind changes the value but not the providers). The transaction
-    is bounded by local lock and statement timeouts. Returns whether a row was
-    deleted; a deletion is then audited (best effort, CORE #318). Mirrors the
-    web tier's withdrawAckRowIfProvidersChanged()."""
-    if not DATABASE_URL:
+# What JavaScript's String.prototype.trim() removes (ECMAScript WhiteSpace and
+# LineTerminator), so CNA_AI_CONFIG_EPOCH is stripped exactly as the web tier
+# strips it. str.strip() with no argument differs (it removes U+001C-U+001F and
+# U+0085 and keeps U+FEFF).
+_JS_TRIM_CHARS = (
+    "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007"
+    "\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+
+# (sorted unique BYO providers, deploy epoch or None): the configuration an
+# epoch token stands for.
+ByoConfig = tuple[tuple[str, ...], str | None]
+
+
+def _parse_deploy_config_epoch(raw: str | None) -> str | None:
+    """The CNA_AI_CONFIG_EPOCH value: trimmed; unset or blank is None;
+    otherwise it must be 1-128 ASCII characters from [A-Za-z0-9._:-], else
+    ChatConfigError (the value is never echoed). Mirrors the web tier's parser;
+    both suites pin the fixture's deployEpoch vectors."""
+    if raw is None:
+        return None
+    value = raw.strip(_JS_TRIM_CHARS)
+    if not value:
+        return None
+    if _DEPLOY_CONFIG_EPOCH_PATTERN.fullmatch(value) is None:
+        raise ChatConfigError(_DEPLOY_CONFIG_EPOCH_ERROR)
+    return value
+
+
+def deploy_ai_config_epoch() -> str | None:
+    """The deploy-supplied configuration epoch from CNA_AI_CONFIG_EPOCH (see
+    _parse_deploy_config_epoch). Read in every mode: it is part of the observed
+    configuration in saas too."""
+    return _parse_deploy_config_epoch(os.environ.get(AI_CONFIG_EPOCH_ENV))
+
+
+def _current_byo_config() -> ByoConfig:
+    """The configuration this process runs: (sorted unique BYO providers in
+    byo-api mode, else (); deploy epoch). Raises ChatConfigError for an invalid
+    CNA_BYO_AI_PROVIDERS (byo-api only) or CNA_AI_CONFIG_EPOCH (any mode); a
+    caller then writes nothing (R7)."""
+    deploy_epoch = deploy_ai_config_epoch()
+    providers = configured_byo_ai_providers() if resolve_ai_mode() == MODE_BYO_API else ()
+    return tuple(sorted(set(providers))), deploy_epoch
+
+
+def _parse_byo_config_epoch(
+    stored_value: str | None,
+) -> tuple[str, tuple[str, ...], str | None] | None:
+    """(epoch, providers, deployEpoch) of a stored epoch row, or None when the
+    row is absent or malformed: not a JSON object, an empty or non-string
+    epoch, a provider list that is not all strings, or a deployEpoch that is
+    neither a string nor null. A missing deployEpoch key is null."""
+    if not isinstance(stored_value, str) or not stored_value.strip():
+        return None
+    try:
+        parsed = json.loads(stored_value)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    epoch = parsed.get("epoch")
+    providers = parsed.get("providers")
+    deploy_epoch = parsed.get("deployEpoch")
+    if not isinstance(epoch, str) or not epoch:
+        return None
+    if not isinstance(providers, list) or not all(isinstance(item, str) for item in providers):
+        return None
+    if deploy_epoch is not None and not isinstance(deploy_epoch, str):
+        return None
+    return epoch, tuple(providers), deploy_epoch
+
+
+def _byo_config_matches(
+    stored_value: str | None, current: tuple[Sequence[str], str | None]
+) -> bool:
+    """True when the stored epoch row is well formed and records exactly the
+    current configuration: its provider list, sorted with duplicates kept,
+    equals the current providers sorted and unique, and its deployEpoch equals
+    the current one. A stored list with a duplicate therefore never matches
+    and is rewritten. Matches byoConfigMatches() in the web tier; both suites
+    load the fixture's configMatch vectors."""
+    parsed = _parse_byo_config_epoch(stored_value)
+    if parsed is None:
         return False
-    deleted = False
-    withdrawn_value = ""
+    _epoch, stored_providers, stored_deploy_epoch = parsed
+    providers, deploy_epoch = current
+    return (
+        sorted(stored_providers) == sorted(set(providers)) and stored_deploy_epoch == deploy_epoch
+    )
+
+
+def _stored_byo_config_epoch(stored_value: str | None) -> str | None:
+    parsed = _parse_byo_config_epoch(stored_value)
+    return parsed[0] if parsed else None
+
+
+def _ack_bound_to_epoch(ack_config_epoch: object, stored_epoch: object) -> bool:
+    """True only when the ack's configEpoch is a non-empty string equal to the
+    stored epoch token. A legacy ack (no configEpoch) is never bound. Pinned by
+    the fixture's ackEpochBinding vectors in both tiers."""
+    return (
+        isinstance(ack_config_epoch, str)
+        and isinstance(stored_epoch, str)
+        and bool(stored_epoch)
+        and ack_config_epoch == stored_epoch
+    )
+
+
+def _ack_config_epoch(raw: str | None) -> object:
+    """The configEpoch field of a stored ack; None when the ack is not a JSON
+    object (a malformed ack is then retired as unbound)."""
+    if not raw:
+        return None
+    try:
+        ack = json.loads(raw)
+    except ValueError:
+        return None
+    return ack.get("configEpoch") if isinstance(ack, dict) else None
+
+
+def _byo_config_epoch_value(epoch: str, config: ByoConfig) -> str:
+    providers, deploy_epoch = config
+    return json.dumps(
+        {"epoch": epoch, "providers": list(providers), "deployEpoch": deploy_epoch},
+        separators=(",", ":"),
+    )
+
+
+def _byo_ack_withdrawal_reason(withdrawn_value: str, providers: tuple[str, ...]) -> str:
+    """Audit reason of an observation's ack retirement (R3): byo-disabled when
+    no BYO provider is configured now, provider-change when the deleted ack
+    names another provider set, config-epoch-change otherwise (a deploy-epoch
+    change, a legacy or stale-epoch ack, or a malformed provider list)."""
+    if not providers:
+        return ACK_WITHDRAWN_BY_BYO_DISABLED
+    if _byo_ack_provider_set_changed(withdrawn_value, providers):
+        return ACK_WITHDRAWN_BY_PROVIDER_CHANGE
+    return BYO_ACK_WITHDRAWN_BY_CONFIG_EPOCH
+
+
+@dataclass(frozen=True)
+class ByoConfigObservation:
+    """A committed observation: the stored epoch token after it, whether this
+    observation minted it for a changed configuration, and the ack value it
+    deleted (None when it deleted none)."""
+
+    epoch: str
+    changed: bool
+    deleted_ack: str | None
+
+
+class ByoConfigObservationError(RuntimeError):
+    """The epoch row was not readable after the insert (deleted concurrently).
+    Nothing is decided; the caller refuses and the observation is retried."""
+
+
+BYO_CONFIG_EPOCH_INSERT_SQL = (
+    'INSERT INTO "AppSetting" (key, value, "createdAt", "updatedAt")'
+    " VALUES (%s, %s, NOW(), NOW()) ON CONFLICT (key) DO NOTHING"
+)
+BYO_SETTING_SELECT_FOR_UPDATE_SQL = 'SELECT value FROM "AppSetting" WHERE key = %s FOR UPDATE'
+BYO_CONFIG_EPOCH_UPDATE_SQL = (
+    'UPDATE "AppSetting" SET value = %s, "updatedAt" = NOW() WHERE key = %s'
+)
+BYO_ACK_DELETE_RETURNING_SQL = 'DELETE FROM "AppSetting" WHERE key = %s RETURNING value'
+
+
+def observe_byo_config() -> ByoConfigObservation | None:
+    """Record the configuration this process runs and retire every ack it does
+    not cover (CORE #318 item 1). Same semantics as the web tier's
+    observeByoConfig(); the api never confirms or clears an ack (R1/R2 are
+    web-only). One transaction under SET LOCAL lock and statement timeouts:
+
+    1. INSERT the epoch row for the current configuration with a fresh token,
+       ON CONFLICT (key) DO NOTHING. A row inserted here (first run after the
+       upgrade, or a concurrent first run that lost the insert) is not a
+       configuration change.
+    2. SELECT the epoch row FOR UPDATE (lock order epoch row -> ack row, R4).
+    3. If it does not record the current configuration, or is malformed,
+       UPDATE it to a fresh random token and the current configuration.
+    4. SELECT the ack FOR UPDATE and DELETE ... RETURNING it when its
+       configEpoch is not the stored token (R3): a bump, a legacy ack without
+       configEpoch and a malformed ack are all retired.
+
+    After the commit a deleted ack is audited once, best effort, as the
+    ai.byo-egress-ack.clear row with the system actor
+    (_record_byo_ack_withdrawal_audit); a lost audit row never undoes the
+    withdrawal. Returns the observation, or None when no DATABASE_URL is
+    configured. Raises ChatConfigError before any database access when the
+    runtime configuration is invalid (R7: no write at all), and the database
+    error when the transaction fails; callers log the class name only.
+
+    Limits, stated rather than hidden:
+    - Rolling deploys and a web/api configuration mismatch (R5): replicas
+      running different configurations each re-record their own and delete
+      the ack. This fails closed (BYO refused, consent deleted), costing
+      availability only. Finish the rollout, then acknowledge again; this is
+      not rolling-safe for consent continuity.
+    - A configuration observed only while the database was unreachable, by
+      processes that all exited before it recovered, left no trace the core
+      can read and is undetectable, unless the deployment supplies
+      CNA_AI_CONFIG_EPOCH and changes it on every AI-configuration change,
+      including a revert or a rollback (R8).
+    """
+    current = _current_byo_config()
+    if not DATABASE_URL:
+        return None
+    providers = current[0]
+    deleted_ack: str | None = None
     with _get_db() as conn:
         with conn.cursor() as cur:
             # set_config(..., true) is SET LOCAL: it ends with this transaction.
@@ -394,72 +621,166 @@ def withdraw_byo_ack_for_changed_providers(providers: tuple[str, ...]) -> bool:
                 " set_config('statement_timeout', %s, true)",
                 (f"{BYO_ACK_LOCK_TIMEOUT_MS}ms", f"{BYO_ACK_STATEMENT_TIMEOUT_MS}ms"),
             )
-            for _attempt in range(BYO_ACK_WITHDRAW_ATTEMPTS):
-                cur.execute(
-                    'SELECT value, "updatedAt" FROM "AppSetting" WHERE key = %s',
-                    (BYO_DATA_EGRESS_ACK_KEY,),
-                )
-                row = cur.fetchone()
-                if not row or not _byo_ack_provider_set_changed(row["value"], providers):
-                    return False
-                cur.execute(
-                    'DELETE FROM "AppSetting" WHERE key = %s AND value = %s AND "updatedAt" = %s',
-                    (BYO_DATA_EGRESS_ACK_KEY, row["value"], row["updatedAt"]),
-                )
-                if cur.rowcount > 0:
-                    deleted = True
-                    withdrawn_value = row["value"]
-                    break
+            cur.execute(
+                BYO_CONFIG_EPOCH_INSERT_SQL,
+                (BYO_CONFIG_EPOCH_KEY, _byo_config_epoch_value(str(uuid.uuid4()), current)),
+            )
+            cur.execute(BYO_SETTING_SELECT_FOR_UPDATE_SQL, (BYO_CONFIG_EPOCH_KEY,))
+            row = cur.fetchone()
+            if row is None:
+                raise ByoConfigObservationError("configuration epoch row not found after insert")
+            parsed_epoch = _stored_byo_config_epoch(row["value"])
+            changed = parsed_epoch is None or not _byo_config_matches(row["value"], current)
+            if parsed_epoch is not None and not changed:
+                stored_epoch = parsed_epoch
             else:
-                logger.warning(
-                    "BYO ack withdrawal gave up after %d attempts: the ack kept changing",
-                    BYO_ACK_WITHDRAW_ATTEMPTS,
+                stored_epoch = str(uuid.uuid4())
+                cur.execute(
+                    BYO_CONFIG_EPOCH_UPDATE_SQL,
+                    (_byo_config_epoch_value(stored_epoch, current), BYO_CONFIG_EPOCH_KEY),
                 )
-    if deleted:
-        reason = ACK_WITHDRAWN_BY_PROVIDER_CHANGE if providers else ACK_WITHDRAWN_BY_BYO_DISABLED
-        # The delete has committed. The log line stays; the audit row is the
-        # same ai.byo-egress-ack.clear row the web tier writes (CORE #318), so
-        # the trail is complete when the api tier withdraws first. Best effort.
+            cur.execute(BYO_SETTING_SELECT_FOR_UPDATE_SQL, (BYO_DATA_EGRESS_ACK_KEY,))
+            ack_row = cur.fetchone()
+            if ack_row is not None and not _ack_bound_to_epoch(
+                _ack_config_epoch(ack_row["value"]), stored_epoch
+            ):
+                cur.execute(BYO_ACK_DELETE_RETURNING_SQL, (BYO_DATA_EGRESS_ACK_KEY,))
+                deleted = cur.fetchone()
+                deleted_ack = deleted["value"] if deleted is not None else None
+    if deleted_ack is not None:
+        reason = _byo_ack_withdrawal_reason(deleted_ack, providers)
+        # The delete has committed. The audit row is the same
+        # ai.byo-egress-ack.clear row the web tier writes; best effort.
         logger.warning("BYO data-egress acknowledgement withdrawn (%s)", reason)
-        _record_byo_ack_withdrawal_audit(reason, withdrawn_value, providers)
-    return deleted
+        _record_byo_ack_withdrawal_audit(reason, deleted_ack, providers)
+    return ByoConfigObservation(epoch=stored_epoch, changed=changed, deleted_ack=deleted_ack)
 
 
-def withdraw_byo_ack_on_startup() -> bool:
-    """Startup check (main.py lifespan): withdraw an ack recorded for another
-    provider set, so a provider change withdraws it even if no chat reads it
-    before a revert. saas mode has no BYO providers. Best effort: an invalid
-    CNA_BYO_AI_PROVIDERS or a database error withdraws nothing and is logged
-    by class name only."""
-    try:
-        providers = configured_byo_ai_providers() if resolve_ai_mode() == MODE_BYO_API else ()
-        return withdraw_byo_ack_for_changed_providers(providers)
-    except Exception as exc:  # noqa: BLE001 — never blocks startup
-        logger.warning("BYO ack startup provider check skipped (%s)", type(exc).__name__)
-        return False
+class ByoConfigObserver:
+    """The per-process observation retry (CORE #318, R6), owned by the api
+    lifespan (main.py). Runs in every mode, saas included, so a process that
+    started while the database was down still records its configuration (and
+    retires the ack) once the database is back (S2).
+
+    - One asyncio task per observer, and one observer per process. It runs
+      observe_byo_config() via asyncio.to_thread and awaits each attempt to
+      completion; the database timeouts bound an attempt. A caller that stops
+      waiting never starts a second attempt.
+    - After a failure it waits 5 s, doubling up to 300 s, and retries until
+      one observation commits; then the task ends. Env is fixed per process,
+      so one committed observation suffices. An invalid configuration
+      (ChatConfigError) is fixed for the process too: it is logged once by
+      class name, writes nothing (R7) and is not retried, as in the web tier.
+    - Startup awaits the first attempt for at most
+      BYO_ACK_STARTUP_TIMEOUT_SECONDS through asyncio.shield, so the timeout
+      neither cancels nor duplicates it.
+    - stop() cancels the task at shutdown. A worker thread already inside an
+      attempt is not interruptible; it ends on its own database timeouts.
+    """
+
+    def __init__(
+        self,
+        *,
+        initial_delay: float | None = None,
+        max_delay: float | None = None,
+        sleep: Callable[[float], Awaitable[object]] | None = None,
+    ) -> None:
+        self._initial_delay = (
+            BYO_CONFIG_OBSERVE_RETRY_INITIAL_SECONDS if initial_delay is None else initial_delay
+        )
+        self._max_delay = BYO_CONFIG_OBSERVE_RETRY_MAX_SECONDS if max_delay is None else max_delay
+        self._sleep = asyncio.sleep if sleep is None else sleep
+        self._task: asyncio.Task[None] | None = None
+        self._first_attempt: asyncio.Future[bool] | None = None
+        self.attempts = 0
+        self.observed = False
+
+    @property
+    def task(self) -> asyncio.Task[None] | None:
+        return self._task
+
+    def start(self) -> None:
+        """Start the task; a second call is a no-op (one task per observer)."""
+        if self._task is not None:
+            return
+        loop = asyncio.get_running_loop()
+        self._first_attempt = loop.create_future()
+        self._task = loop.create_task(self._run(), name="byo-config-observer")
+
+    async def _attempt(self) -> bool | None:
+        """True when committed, False after a failure worth retrying, None for
+        an invalid configuration (fixed for the process; nothing was written)."""
+        self.attempts += 1
+        try:
+            # The module global is resolved per attempt.
+            await asyncio.to_thread(observe_byo_config)
+        except ChatConfigError as exc:
+            logger.warning(
+                "BYO configuration observation skipped (invalid configuration: %s)",
+                type(exc).__name__,
+            )
+            return None
+        except Exception as exc:  # noqa: BLE001 — retried; never fails the process
+            logger.warning("BYO configuration observation failed (%s)", type(exc).__name__)
+            return False
+        return True
+
+    async def _run(self) -> None:
+        delay = self._initial_delay
+        while True:
+            outcome = await self._attempt()
+            if self._first_attempt is not None and not self._first_attempt.done():
+                self._first_attempt.set_result(outcome is True)
+            if outcome is None:
+                return
+            if outcome:
+                self.observed = True
+                return
+            logger.warning("BYO configuration observation retry in %gs", delay)
+            await self._sleep(delay)
+            delay = min(delay * 2, self._max_delay)
+
+    async def wait_first_attempt(self, timeout: float | None = None) -> bool:
+        """Wait for the first attempt, at most ``timeout`` seconds (default
+        BYO_ACK_STARTUP_TIMEOUT_SECONDS, read at call time). Returns whether it
+        committed; False on timeout, when the attempt keeps running."""
+        if self._first_attempt is None:
+            return False
+        if timeout is None:
+            timeout = BYO_ACK_STARTUP_TIMEOUT_SECONDS
+        try:
+            return await asyncio.wait_for(asyncio.shield(self._first_attempt), timeout)
+        except TimeoutError:
+            logger.warning(
+                "BYO configuration observation still running after %gs; continuing in the background",
+                timeout,
+            )
+            return False
+
+    async def stop(self) -> None:
+        """Cancel the task (shutdown) and wait until it has ended."""
+        if self._first_attempt is not None and not self._first_attempt.done():
+            self._first_attempt.cancel()
+        task = self._task
+        if task is None or task.done():
+            return
+        task.cancel()
+        await asyncio.wait({task})
 
 
-async def withdraw_byo_ack_on_startup_bounded(timeout: float | None = None) -> bool:
-    """withdraw_byo_ack_on_startup() off the event loop and bounded by
-    ``timeout`` (PR #305 review), so startup always proceeds. A timed-out check
-    is abandoned, not cancelled: its own lock and statement timeouts end it, and
-    the next ack read withdraws a stale ack anyway."""
-    if timeout is None:
-        timeout = BYO_ACK_STARTUP_TIMEOUT_SECONDS
-    try:
-        return await asyncio.wait_for(asyncio.to_thread(withdraw_byo_ack_on_startup), timeout)
-    except TimeoutError:
-        logger.warning("BYO ack startup provider check timed out after %gs", timeout)
-        return False
-
-
-def _byo_data_egress_acknowledged(settings: dict[str, str], providers: tuple[str, ...]) -> bool:
+def _byo_data_egress_acknowledged(settings: dict[str, str], current: ByoConfig) -> bool:
     """True when the ack row holds what the web tier writes: a JSON object
     with a non-empty actorId and acknowledgedAt, a provider list equal to
     the configured CNA_BYO_AI_PROVIDERS (CORE #179, M-2) — an ack recorded for
-    another provider set does not cover this one — and a credentialVersion
-    equal to the key blobs read in the same query, so an ack never covers a
-    key saved after it. Anything else fails closed."""
+    another provider set does not cover this one — a credentialVersion equal
+    to the key blobs read in the same query, so an ack never covers a key
+    saved after it, and (CORE #318) a configEpoch equal to the epoch token of
+    an epoch row, read in the same query, that records the current
+    configuration ``current``. Anything else fails closed."""
+    providers, _deploy_epoch = current
+    stored_config = settings.get(BYO_CONFIG_EPOCH_KEY)
+    if not _byo_config_matches(stored_config, current):
+        return False
     raw = settings.get(BYO_DATA_EGRESS_ACK_KEY)
     if not raw:
         return False
@@ -478,7 +799,9 @@ def _byo_data_egress_acknowledged(settings: dict[str, str], providers: tuple[str
         return False
     if sorted(acked) != sorted(set(providers)):
         return False
-    return ack.get("credentialVersion") == _byo_credential_version(settings, providers)
+    if ack.get("credentialVersion") != _byo_credential_version(settings, providers):
+        return False
+    return _ack_bound_to_epoch(ack.get("configEpoch"), _stored_byo_config_epoch(stored_config))
 
 
 def _load_byo_credentials(
@@ -487,22 +810,29 @@ def _load_byo_credentials(
 ) -> tuple[dict[str, str | None], dict[str, str | None]]:
     """Decrypt the admin-entered BYO keys — only in byo-api mode, so a saas
     appliance never needs CREDENTIAL_ENCRYPTION_KEY in the API container.
-    Refuses before any decrypt until the data-egress acknowledgement exists."""
+    Refuses before any decrypt until the data-egress acknowledgement exists
+    and is bound to the stored configuration epoch (CORE #318).
+
+    A read whose epoch row is absent or does not record the current
+    configuration was never validated against it: it runs
+    observe_byo_config() (recording the configuration and retiring the ack;
+    a failure is logged by class name only) and refuses this read either way.
+    An invalid CNA_AI_CONFIG_EPOCH is a configuration error and writes
+    nothing (R7)."""
     if resolve_ai_mode() != MODE_BYO_API:
         return {}, {}
     configured_providers = configured_byo_ai_providers()
     requested_providers = validate_byo_ai_providers(byo_providers)
     if requested_providers != configured_providers:
         raise ChatConfigError("BYO provider configuration must match CNA_BYO_AI_PROVIDERS.")
-    if not _byo_data_egress_acknowledged(settings, configured_providers):
-        # Observed a provider change: withdraw durably, not just for this request.
-        if _byo_ack_provider_set_changed(
-            settings.get(BYO_DATA_EGRESS_ACK_KEY), configured_providers
-        ):
-            try:
-                withdraw_byo_ack_for_changed_providers(configured_providers)
-            except Exception as exc:  # noqa: BLE001 — the refusal below stands either way
-                logger.warning("BYO ack withdrawal failed (%s)", type(exc).__name__)
+    current = _current_byo_config()
+    if not _byo_config_matches(settings.get(BYO_CONFIG_EPOCH_KEY), current):
+        try:
+            observe_byo_config()
+        except Exception as exc:  # noqa: BLE001 — the refusal below stands either way
+            logger.warning("BYO configuration observation failed (%s)", type(exc).__name__)
+        raise ChatConfigError(BYO_DATA_EGRESS_ACK_REQUIRED_MESSAGE)
+    if not _byo_data_egress_acknowledged(settings, current):
         raise ChatConfigError(BYO_DATA_EGRESS_ACK_REQUIRED_MESSAGE)
     keys = {
         provider: (

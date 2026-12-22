@@ -19,7 +19,7 @@
     "The discovery service is busy — try again shortly.",
     "CNA_API_INTERNAL_URL is not configured.",
     "The discovery service could not be reached — start discovery again.",
-    "The saved credential could not be read — re-save it on Cloud Credentials.",
+    "The saved credential could not be read — ask an administrator to check the credential encryption key, then re-save it on Cloud Credentials.",
     "Access denied by Azure — grant the service principal Reader on this subscription, then re-run discovery.",
     "Access denied by AWS — check the discovery role’s trust policy and the caller’s permission to assume it. If role assumption succeeds, check the role’s read permissions for the denied operation."
   ],

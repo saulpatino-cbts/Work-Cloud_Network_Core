@@ -165,7 +165,7 @@ export const FIXED_JOB_ERRORS: ReadonlySet<string> = new Set([
   // DISCOVERY_UNREACHABLE_MESSAGE (lib/discovery-jobs.ts): /discovery/start threw.
   "The discovery service could not be reached — start discovery again.",
   // DISCOVERY_CREDENTIAL_UNREADABLE_MESSAGE: the start payload could not be built.
-  "The saved credential could not be read — re-save it on Cloud Credentials.",
+  "The saved credential could not be read — ask an administrator to check the credential encryption key, then re-save it on Cloud Credentials.",
   // The fixed advice displaySafeJobError itself shows for legacy authorization text.
   AZURE_ACCESS_DENIED_ADVICE,
   AWS_ACCESS_DENIED_ADVICE,

@@ -28,7 +28,7 @@ export const DISCOVERY_NEVER_STARTED_MESSAGE = "Discovery never started — star
  * could not be decrypted (missing key, bad ciphertext) — so no request was
  * sent. The thrown text stays in the server log (CORE #324).
  */
-export const DISCOVERY_CREDENTIAL_UNREADABLE_MESSAGE = "The saved credential could not be read — re-save it on Cloud Credentials.";
+export const DISCOVERY_CREDENTIAL_UNREADABLE_MESSAGE = "The saved credential could not be read — ask an administrator to check the credential encryption key, then re-save it on Cloud Credentials.";
 /**
  * errorMessage when the /discovery/start request itself failed (network error,
  * DNS, refused connection). The thrown text stays in the server log (CORE #324).

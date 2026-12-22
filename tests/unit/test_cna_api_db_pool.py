@@ -353,24 +353,93 @@ def test_lifespan_shutdown_closes_the_pool(api_main, db, fake_pool, monkeypatch)
     assert fake_pool.instances[0].closed is True
 
 
+def _capture_byo_observers(api_main, monkeypatch) -> list:
+    """Patch the lifespan's ByoConfigObserver with a subclass that records each
+    instance, so a test can inspect the per-process observation task."""
+    created: list = []
+
+    class RecordingObserver(api_main.ByoConfigObserver):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            created.append(self)
+
+    monkeypatch.setattr(api_main, "ByoConfigObserver", RecordingObserver)
+    return created
+
+
 def test_lifespan_is_not_blocked_by_the_byo_ack_startup_check(api_main, db, monkeypatch):
-    """PR #305 review: the BYO ack withdrawal runs off the event loop under an
-    overall timeout, so a held row lock cannot block api startup."""
+    """PR #305 review / CORE #318 R6: the BYO configuration observation runs off
+    the event loop and startup waits for it only up to the timeout, so a held
+    row lock cannot block api startup; the timeout starts no second attempt."""
     from fastapi.testclient import TestClient
 
     chat = sys.modules["routers.chat"]
     release = threading.Event()
+    calls: list[int] = []
 
     def blocked():
+        calls.append(1)
         release.wait(5)
-        return True
 
-    monkeypatch.setattr(chat, "withdraw_byo_ack_on_startup", blocked)
+    monkeypatch.setattr(chat, "observe_byo_config", blocked)
     monkeypatch.setattr(chat, "BYO_ACK_STARTUP_TIMEOUT_SECONDS", 0.05)
+    observers = _capture_byo_observers(api_main, monkeypatch)
     started = time.monotonic()
     try:
         with TestClient(api_main.app):
             elapsed = time.monotonic() - started
+            time.sleep(0.1)
+            in_flight = len(calls)
+            release.set()
     finally:
         release.set()
     assert elapsed < 2
+    assert in_flight == 1
+    assert len(observers) == 1
+    assert observers[0].task is not None and observers[0].task.done()
+
+
+def test_lifespan_retries_the_byo_observation_until_shutdown(api_main, db, monkeypatch):
+    """CORE #318 R6: a failed observation is retried with backoff for the life of
+    the process, and the retry task is cancelled at shutdown."""
+    from fastapi.testclient import TestClient
+
+    chat = sys.modules["routers.chat"]
+    calls: list[int] = []
+
+    def failing():
+        calls.append(1)
+        raise ConnectionError("database unreachable")
+
+    monkeypatch.setattr(chat, "observe_byo_config", failing)
+    monkeypatch.setattr(chat, "BYO_CONFIG_OBSERVE_RETRY_INITIAL_SECONDS", 0.01)
+    monkeypatch.setattr(chat, "BYO_CONFIG_OBSERVE_RETRY_MAX_SECONDS", 0.02)
+    observers = _capture_byo_observers(api_main, monkeypatch)
+    with TestClient(api_main.app):
+        deadline = time.monotonic() + 5
+        while len(calls) < 3 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(calls) >= 3
+    after_exit = len(calls)
+    time.sleep(0.1)
+    assert len(calls) == after_exit
+    assert len(observers) == 1
+    task = observers[0].task
+    assert task is not None and task.cancelled()
+    assert observers[0].observed is False
+
+
+def test_lifespan_observes_the_byo_configuration_in_saas_mode(api_main, db, monkeypatch):
+    """CORE #318 S2: the observation runs in every mode, saas included, and ends
+    after one committed observation."""
+    from fastapi.testclient import TestClient
+
+    chat = sys.modules["routers.chat"]
+    monkeypatch.setenv("CNA_AI_MODE", "saas")
+    seen: list[tuple] = []
+    monkeypatch.setattr(chat, "observe_byo_config", lambda: seen.append(chat._current_byo_config()))
+    observers = _capture_byo_observers(api_main, monkeypatch)
+    with TestClient(api_main.app):
+        assert observers[0].observed is True
+    assert seen == [((), None)]
+    assert observers[0].attempts == 1

@@ -1,6 +1,7 @@
 """BYO chat settings are fetched and decrypted only for explicitly allowed providers."""
 
 import asyncio
+import gc
 import hashlib
 import json
 import re
@@ -1439,24 +1440,91 @@ def test_observer_is_cancelled_at_shutdown(monkeypatch):
     assert calls == [1] and observer.observed is False
 
 
-def test_observer_stop_does_not_wait_for_an_attempt_in_flight(monkeypatch):
+def test_observer_stop_waits_for_the_attempt_in_flight_to_finish(monkeypatch):
+    """Review Low (PR #332): stop() cancels the task but waits, without
+    cancelling it, for an attempt already in its worker thread."""
     release = threading.Event()
-    monkeypatch.setattr(chat_router, "observe_byo_config", lambda: release.wait(5))
+    order: list[str] = []
+
+    def blocked():
+        release.wait(5)
+        order.append("attempt committed")
+
+    monkeypatch.setattr(chat_router, "observe_byo_config", blocked)
 
     async def scenario():
         observer = chat_router.ByoConfigObserver()
         observer.start()
         await asyncio.sleep(0.05)
-        started = time.monotonic()
-        try:
-            await observer.stop()
-            return observer, time.monotonic() - started
-        finally:
-            release.set()
+        threading.Timer(0.2, release.set).start()
+        drained = await observer.stop(timeout=5)
+        order.append("stop returned")
+        return observer, drained
 
-    observer, elapsed = asyncio.run(scenario())
-    assert elapsed < 2
+    observer, drained = asyncio.run(scenario())
+
+    assert drained is True
+    assert order == ["attempt committed", "stop returned"]
     assert observer.task is not None and observer.task.cancelled()
+    assert observer.attempts == 1
+
+
+def test_observer_stop_is_bounded_and_never_cancels_the_attempt(monkeypatch, caplog):
+    """Past the bound stop() returns False; the abandoned attempt still runs
+    to its end (here a rollback) and its exception never escapes unhandled."""
+    release = threading.Event()
+    order: list[str] = []
+
+    def blocked_then_rolled_back():
+        release.wait(5)
+        order.append("attempt rolled back")
+        raise ConnectionError("server closed the connection at db.internal")
+
+    monkeypatch.setattr(chat_router, "observe_byo_config", blocked_then_rolled_back)
+    unhandled: list[dict] = []
+
+    async def scenario():
+        asyncio.get_running_loop().set_exception_handler(lambda _loop, ctx: unhandled.append(ctx))
+        observer = chat_router.ByoConfigObserver()
+        observer.start()
+        await asyncio.sleep(0.05)
+        started = time.monotonic()
+        drained = await observer.stop(timeout=0.1)
+        elapsed = time.monotonic() - started
+        order.append("stop returned")
+        release.set()
+        in_flight = observer._in_flight
+        assert in_flight is not None
+        await asyncio.wait({in_flight}, timeout=5)
+        del in_flight
+        gc.collect()
+        await asyncio.sleep(0)
+        return observer, drained, elapsed
+
+    with caplog.at_level("WARNING"):
+        observer, drained, elapsed = asyncio.run(scenario())
+        gc.collect()
+
+    assert drained is False and elapsed < 2
+    assert order == ["stop returned", "attempt rolled back"]
+    assert observer.task is not None and observer.task.cancelled()
+    assert "BYO configuration observation still running after 0.1s" in caplog.text
+    assert unhandled == []
+    assert "never retrieved" not in caplog.text
+    assert "db.internal" not in caplog.text
+
+
+def test_observer_stop_without_an_attempt_in_flight_returns_at_once(monkeypatch):
+    monkeypatch.setattr(chat_router, "observe_byo_config", lambda: None)
+
+    async def scenario():
+        observer = chat_router.ByoConfigObserver()
+        assert await observer.stop() is True  # never started
+        observer.start()
+        await asyncio.wait_for(observer.task, 5)
+        return await observer.stop(timeout=0)
+
+    assert asyncio.run(scenario()) is True
 
 
 def test_s2_retry_records_saas_once_the_database_recovers(monkeypatch):

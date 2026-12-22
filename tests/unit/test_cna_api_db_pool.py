@@ -443,3 +443,70 @@ def test_lifespan_observes_the_byo_configuration_in_saas_mode(api_main, db, monk
         assert observers[0].observed is True
     assert seen == [((), None)]
     assert observers[0].attempts == 1
+
+
+@pytest.mark.parametrize(
+    ("release_after", "bound", "outcome"),
+    [(0.1, 2.0, "commit"), (0.8, 0.2, "rollback")],
+    ids=["finishes within the bound", "outlives the bound"],
+)
+def test_lifespan_closes_the_pool_only_after_the_byo_attempt_in_flight(
+    api_main, db, fake_pool, monkeypatch, caplog, release_after, bound, outcome
+):
+    """PR #332 review (Low): shutdown waits, bounded and without cancelling it,
+    for a BYO observation attempt still holding a pooled connection, so
+    db.close_all() runs after that attempt commits or rolls back, or once the
+    bound has passed; no exception from the attempt escapes."""
+    from fastapi.testclient import TestClient
+
+    chat = sys.modules["routers.chat"]
+    monkeypatch.setattr(api_main, "DATABASE_URL", DSN, raising=False)
+    monkeypatch.setattr(chat, "BYO_ACK_STARTUP_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(chat, "BYO_CONFIG_OBSERVE_STOP_TIMEOUT_SECONDS", bound)
+    started = threading.Event()
+    release = threading.Event()
+    order: list[str] = []
+    conns: list = []
+    ends: list[tuple[int, int]] = []
+
+    def attempt_holding_a_connection():
+        try:
+            with db.connection(DSN) as conn:
+                conns.append(conn)
+                before = (conn.commits, conn.rollbacks)
+                started.set()
+                release.wait(5)
+                if outcome == "rollback":
+                    raise ConnectionError("server closed the connection at db.internal")
+        finally:
+            # The fake pool reuses connections: count this transaction's end only.
+            ends.append((conn.commits - before[0], conn.rollbacks - before[1]))
+            order.append(f"attempt {outcome}")
+
+    real_close_all = db.close_all
+
+    def recording_close_all():
+        order.append("close_all")
+        real_close_all()
+
+    monkeypatch.setattr(chat, "observe_byo_config", attempt_holding_a_connection)
+    monkeypatch.setattr(db, "close_all", recording_close_all)
+    observers = _capture_byo_observers(api_main, monkeypatch)
+    with caplog.at_level("WARNING"):
+        with TestClient(api_main.app):
+            assert started.wait(5)
+            threading.Timer(release_after, release.set).start()
+        release.wait(5)
+
+    assert "close_all" in order
+    if outcome == "commit":
+        assert order.index("attempt commit") < order.index("close_all")
+        assert ends == [(1, 0)]
+        assert "shutdown: BYO configuration observation still running" not in caplog.text
+    else:
+        assert order.index("close_all") < order.index("attempt rollback")
+        assert ends == [(0, 1)]
+        assert "BYO configuration observation still running after 0.2s" in caplog.text
+    assert observers[0].task is not None and observers[0].task.cancelled()
+    assert "never retrieved" not in caplog.text
+    assert "db.internal" not in caplog.text

@@ -324,6 +324,9 @@ async def _lifespan(_app: FastAPI):
             logger.exception("shutting down the discovery executor failed")
         if reaper is not None:
             reaper.stop()
+        # Waits (bounded, never cancelling it) for an observation attempt still
+        # in its worker thread, so the pool below is closed after it commits or
+        # rolls back rather than under it.
         await byo_config_observer.stop()
         # The final sweep runs off the event loop, bounded like the signal path:
         # db.py bounds only pool acquisition, not statement execution.

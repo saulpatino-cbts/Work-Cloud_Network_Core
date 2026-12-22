@@ -304,6 +304,18 @@ BYO_ACK_STARTUP_TIMEOUT_SECONDS = 10.0
 # until one observation commits.
 BYO_CONFIG_OBSERVE_RETRY_INITIAL_SECONDS = 5.0
 BYO_CONFIG_OBSERVE_RETRY_MAX_SECONDS = 300.0
+# How long shutdown waits for an observation attempt already running in its
+# worker thread before the lifespan closes the connection pool (it is never
+# cancelled; its lock/statement timeouts bound it).
+BYO_CONFIG_OBSERVE_STOP_TIMEOUT_SECONDS = 5.0
+
+
+def _consume_attempt_outcome(future: asyncio.Future[object]) -> None:
+    """Retrieve an attempt's exception so an attempt abandoned at shutdown never
+    logs "exception was never retrieved"; the observer logs its own outcome."""
+    if not future.cancelled():
+        future.exception()
+
 
 # Audit row for an api-tier withdrawal (CORE #318): the same row the web tier's
 # withdrawAckRowIfProvidersChanged() records, so a withdrawal is audited
@@ -674,8 +686,11 @@ class ByoConfigObserver:
     - Startup awaits the first attempt for at most
       BYO_ACK_STARTUP_TIMEOUT_SECONDS through asyncio.shield, so the timeout
       neither cancels nor duplicates it.
-    - stop() cancels the task at shutdown. A worker thread already inside an
-      attempt is not interruptible; it ends on its own database timeouts.
+    - stop() cancels the task at shutdown, then waits up to
+      BYO_CONFIG_OBSERVE_STOP_TIMEOUT_SECONDS for an attempt already inside its
+      worker thread to commit or roll back, so the lifespan closes the pool
+      after it. The thread is never interrupted; past the bound it ends on its
+      own database timeouts (one transaction: committed or rolled back whole).
     """
 
     def __init__(
@@ -692,6 +707,7 @@ class ByoConfigObserver:
         self._sleep = asyncio.sleep if sleep is None else sleep
         self._task: asyncio.Task[None] | None = None
         self._first_attempt: asyncio.Future[bool] | None = None
+        self._in_flight: asyncio.Future[object] | None = None
         self.attempts = 0
         self.observed = False
 
@@ -711,9 +727,14 @@ class ByoConfigObserver:
         """True when committed, False after a failure worth retrying, None for
         an invalid configuration (fixed for the process; nothing was written)."""
         self.attempts += 1
+        # The attempt runs as its own future, awaited through shield: cancelling
+        # the task at shutdown abandons the wait, not the attempt, and stop()
+        # can still wait for it. The module global is resolved per attempt.
+        in_flight = asyncio.ensure_future(asyncio.to_thread(observe_byo_config))
+        in_flight.add_done_callback(_consume_attempt_outcome)
+        self._in_flight = in_flight
         try:
-            # The module global is resolved per attempt.
-            await asyncio.to_thread(observe_byo_config)
+            await asyncio.shield(in_flight)
         except ChatConfigError as exc:
             logger.warning(
                 "BYO configuration observation skipped (invalid configuration: %s)",
@@ -757,15 +778,31 @@ class ByoConfigObserver:
             )
             return False
 
-    async def stop(self) -> None:
-        """Cancel the task (shutdown) and wait until it has ended."""
+    async def stop(self, timeout: float | None = None) -> bool:
+        """Cancel the task (shutdown), then wait up to ``timeout`` seconds
+        (default BYO_CONFIG_OBSERVE_STOP_TIMEOUT_SECONDS, read at call time)
+        for an attempt already running in its worker thread. The attempt is
+        never cancelled: it commits or rolls back on its own, so the caller can
+        close the connection pool afterwards. Returns False when the attempt
+        was still running at the bound; never raises."""
         if self._first_attempt is not None and not self._first_attempt.done():
             self._first_attempt.cancel()
         task = self._task
-        if task is None or task.done():
-            return
-        task.cancel()
-        await asyncio.wait({task})
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.wait({task})
+        in_flight = self._in_flight
+        if in_flight is None or in_flight.done():
+            return True
+        if timeout is None:
+            timeout = BYO_CONFIG_OBSERVE_STOP_TIMEOUT_SECONDS
+        done, _pending = await asyncio.wait({in_flight}, timeout=timeout)
+        if not done:
+            logger.warning(
+                "shutdown: BYO configuration observation still running after %gs", timeout
+            )
+            return False
+        return True
 
 
 def _byo_data_egress_acknowledged(settings: dict[str, str], current: ByoConfig) -> bool:

@@ -265,12 +265,20 @@ class TestS3Deadline:
         with pytest.raises(SigningWindowError):
             deployer._expires_in(int((NOW + timedelta(minutes=10)).timestamp()))
 
-    def test_a_real_botocore_url_expires_exactly_at_the_deadline(self):
+    @pytest.mark.parametrize(
+        ("signature_version", "expiry_field"), [("s3v4", "X-Amz-Date"), ("s3", "Expires")]
+    )
+    def test_a_real_botocore_url_expires_exactly_at_the_deadline(
+        self, signature_version, expiry_field
+    ):
         import botocore.session
+        from botocore.config import Config
 
         session = botocore.session.get_session()
         session.set_credentials("AKIDEXAMPLE", "not-a-real-key")  # synthetic, never sent
-        client = session.create_client("s3", region_name="us-east-1")
+        client = session.create_client(
+            "s3", region_name="us-east-1", config=Config(signature_version=signature_version)
+        )
         with patch.object(S3Deployer, "_make_client", return_value=client):
             deployer = S3Deployer(bucket="bucket", presigned_ttl_seconds=7 * 24 * 3600)
         deadline = deployer.prepare_signing(datetime.now(UTC) + timedelta(hours=2))
@@ -278,6 +286,7 @@ class TestS3Deadline:
             part.split("=", 1)
             for part in deployer.generate_presigned_url("k").split("?")[1].split("&")
         )
+        assert expiry_field in query
         if "X-Amz-Date" in query:  # SigV4: relative to the signing time
             signed = datetime.strptime(query["X-Amz-Date"], "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
             expiry = signed + timedelta(seconds=int(query["X-Amz-Expires"]))

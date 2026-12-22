@@ -1,0 +1,48 @@
+{
+  "description": "CORE #318 item 1: BYO configuration epoch contract shared by apps/cna-web/lib/ai-byo-credentials.ts and apps/cna-api/routers/chat.py. Both test suites load this file.",
+  "settingKey": "ai.byo.configEpoch",
+  "deployEpochEnv": "CNA_AI_CONFIG_EPOCH",
+  "withdrawalReasons": {
+    "byoDisabled": "byo-disabled",
+    "providerChange": "provider-change",
+    "configEpochChange": "config-epoch-change"
+  },
+  "deployEpoch": {
+    "unset": [null, "", "   "],
+    "valid": [
+      {"raw": "a1", "value": "a1"},
+      {"raw": "  2026-12-22T19:00:00Z  ", "value": "2026-12-22T19:00:00Z"},
+      {"raw": "tfdata.6f1c-9a2b_x", "value": "tfdata.6f1c-9a2b_x"},
+      {"raw": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}
+    ],
+    "invalid": [
+      "has space",
+      "semi;colon",
+      "slash/x",
+      "quote\"",
+      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "\u00e9t\u00e9"
+    ]
+  },
+  "configMatch": [
+    {"name": "same providers, no deploy epoch", "stored": "{\"epoch\":\"e1\",\"providers\":[\"anthropic\"],\"deployEpoch\":null}", "current": {"providers": ["anthropic"], "deployEpoch": null}, "matches": true},
+    {"name": "provider order and duplicates normalise", "stored": "{\"epoch\":\"e1\",\"providers\":[\"anthropic\",\"openai\"],\"deployEpoch\":null}", "current": {"providers": ["openai", "anthropic", "openai"], "deployEpoch": null}, "matches": true},
+    {"name": "provider added", "stored": "{\"epoch\":\"e1\",\"providers\":[\"anthropic\"],\"deployEpoch\":null}", "current": {"providers": ["anthropic", "openai"], "deployEpoch": null}, "matches": false},
+    {"name": "byo disabled", "stored": "{\"epoch\":\"e1\",\"providers\":[\"anthropic\"],\"deployEpoch\":null}", "current": {"providers": [], "deployEpoch": null}, "matches": false},
+    {"name": "deploy epoch changed, same providers", "stored": "{\"epoch\":\"e1\",\"providers\":[\"anthropic\"],\"deployEpoch\":\"d1\"}", "current": {"providers": ["anthropic"], "deployEpoch": "d3"}, "matches": false},
+    {"name": "deploy epoch newly set", "stored": "{\"epoch\":\"e1\",\"providers\":[\"anthropic\"],\"deployEpoch\":null}", "current": {"providers": ["anthropic"], "deployEpoch": "d1"}, "matches": false},
+    {"name": "missing deployEpoch key is null", "stored": "{\"epoch\":\"e1\",\"providers\":[\"anthropic\"]}", "current": {"providers": ["anthropic"], "deployEpoch": null}, "matches": true},
+    {"name": "missing row", "stored": null, "current": {"providers": ["anthropic"], "deployEpoch": null}, "matches": false},
+    {"name": "malformed json", "stored": "{not json", "current": {"providers": [], "deployEpoch": null}, "matches": false},
+    {"name": "empty epoch token", "stored": "{\"epoch\":\"\",\"providers\":[],\"deployEpoch\":null}", "current": {"providers": [], "deployEpoch": null}, "matches": false},
+    {"name": "non-string provider", "stored": "{\"epoch\":\"e1\",\"providers\":[1],\"deployEpoch\":null}", "current": {"providers": [], "deployEpoch": null}, "matches": false},
+    {"name": "non-string deploy epoch", "stored": "{\"epoch\":\"e1\",\"providers\":[],\"deployEpoch\":7}", "current": {"providers": [], "deployEpoch": null}, "matches": false}
+  ],
+  "ackEpochBinding": [
+    {"name": "ack bound to stored epoch", "ackConfigEpoch": "e1", "storedEpoch": "e1", "bound": true},
+    {"name": "ack from an earlier epoch", "ackConfigEpoch": "e1", "storedEpoch": "e2", "bound": false},
+    {"name": "legacy ack without configEpoch", "ackConfigEpoch": null, "storedEpoch": "e1", "bound": false},
+    {"name": "empty configEpoch", "ackConfigEpoch": "", "storedEpoch": "e1", "bound": false},
+    {"name": "no stored epoch", "ackConfigEpoch": "e1", "storedEpoch": null, "bound": false}
+  ]
+}

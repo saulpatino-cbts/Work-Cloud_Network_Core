@@ -434,6 +434,16 @@ describe("the errorMessage allow-list mirrors the writers (CORE #319)", () => {
       "utf-8",
     );
     expect(source).toMatch(/failQueuedJob\(job\.id, DISCOVERY_UNREACHABLE_MESSAGE\)/);
+    // Every failQueuedJob reason is a literal, the fixed constant, or a value
+    // built by startFailureMessage / startFailureReason — never an error's text.
+    const calls = [...source.matchAll(/failQueuedJob\(/g)].length;
+    const reasons = [...source.matchAll(/failQueuedJob\([^,]+, ([^)]+)\)/g)].map((m) => m[1].trim());
+    expect(reasons).toHaveLength(calls);
+    for (const reason of reasons) {
+      expect(reason).toMatch(/^(?:"[^"]+"|DISCOVERY_UNREACHABLE_MESSAGE|message|reason)$/);
+    }
+    expect(source).toMatch(/const message = startFailureMessage\(/);
+    expect(source).toMatch(/const reason = startFailureReason\(r\.reason\);/);
   });
 
   // CORE #324: the status slot of start_discovery's 409 detail is the Prisma enum, nothing wider.

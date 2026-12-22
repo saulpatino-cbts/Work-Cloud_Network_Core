@@ -25,6 +25,7 @@ Required IAM permissions for CNA-Publish role:
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -40,11 +41,16 @@ logger = logging.getLogger("cna.portal.s3")
 
 _MAX_PRESIGNED_TTL_SECONDS = 7 * 24 * 3600  # 7 days hard cap
 _DEFAULT_PRESIGNED_TTL_SECONDS = 7 * 24 * 3600
-#: Seconds held back from ``ExpiresIn`` against a deadline. SigV4 counts from
-#: ``X-Amz-Date``, the moment boto3 signs, which can trail the ``now`` used here
-#: — most when it refreshes a near-expiry role session first. Never parsing the
-#: signed URL to check is deliberate: it is a bearer credential.
-_DEADLINE_SAFETY_SECONDS = 30
+#: Signing attempts allowed to land inside one clock second (see
+#: :meth:`S3Deployer.generate_presigned_url`).
+_EXACT_SIGNING_ATTEMPTS = 3
+
+
+def _epoch_now() -> float:
+    """The system clock botocore signs with; a seam for tests."""
+    return time.time()
+
+
 # The CLI publishes to a bucket it owns, so it keeps configuring CORS per run.
 _DEFAULT_CONFIGURE_CORS_ON_UPLOAD = True
 
@@ -67,7 +73,7 @@ class S3Deployer:
     By default each URL gets ``ExpiresIn = presigned_ttl_seconds`` from its own
     signing time, exactly as before. A caller that calls :meth:`prepare_signing`
     (``cna publish run``, board CORE #317) instead gets every URL signed to one
-    absolute deadline: ``ExpiresIn`` is the whole seconds left until it.
+    absolute deadline: every URL expires at exactly that whole-second instant.
     """
 
     # Class-level defaults so an instance built without ``__init__`` still has them.
@@ -186,26 +192,48 @@ class S3Deployer:
         self._deadline = effective
         return effective
 
-    def _expires_in(self, now: datetime | None = None) -> int:
+    def _expires_in(self, signing_second: int) -> int:
+        """Seconds from ``signing_second`` (Unix, whole) to the prepared deadline."""
         if self._deadline is None:
-            return self._ttl
-        now = (now or datetime.now(UTC)).astimezone(UTC)
-        # Floor, minus a margin: a URL may die a little early, never late.
-        remaining = int((self._deadline - now).total_seconds()) - _DEADLINE_SAFETY_SECONDS
+            raise SigningWindowError("pre-signed URL deadline is not prepared")
+        remaining = int(self._deadline.timestamp()) - signing_second
         if remaining < 1:
             raise SigningWindowError("pre-signed URL deadline has passed")
-        return min(remaining, _MAX_PRESIGNED_TTL_SECONDS)
+        if remaining > _MAX_PRESIGNED_TTL_SECONDS:
+            raise SigningWindowError("pre-signed URL deadline is beyond the 7-day cap")
+        return remaining
 
-    def generate_presigned_url(self, object_key: str) -> str:
-        """Generate a pre-signed GET URL, expiring at the prepared deadline if any."""
-        expires_in = self._expires_in()
-        url = self._client.generate_presigned_url(
+    def _sign(self, object_key: str, expires_in: int) -> str:
+        return self._client.generate_presigned_url(
             "get_object",
             Params={"Bucket": self._bucket, "Key": object_key},
             ExpiresIn=expires_in,
         )
-        logger.debug("Pre-signed URL generated for %s (TTL: %ds)", object_key, expires_in)
-        return url
+
+    def generate_presigned_url(self, object_key: str) -> str:
+        """Generate a pre-signed GET URL, expiring exactly at the prepared deadline if any.
+
+        botocore stamps the signature with the whole second it signs in (SigV4
+        ``X-Amz-Date``; SigV2 ``Expires = int(time.time() + ExpiresIn)``), read from
+        the same system clock as :func:`time.time`. ``ExpiresIn`` is computed from
+        that second, and the URL is kept only if the clock is still in it after
+        signing — so the link dies at the deadline itself, the instant the page and
+        the record show. A call that straddles a second boundary (for example, a
+        role-session refresh) is signed again. The URL is never parsed to check:
+        it is a bearer credential.
+        """
+        if self._deadline is None:
+            url = self._sign(object_key, self._ttl)
+            logger.debug("Pre-signed URL generated for %s (TTL: %ds)", object_key, self._ttl)
+            return url
+        for _ in range(_EXACT_SIGNING_ATTEMPTS):
+            second = int(_epoch_now())
+            expires_in = self._expires_in(second)
+            url = self._sign(object_key, expires_in)
+            if int(_epoch_now()) == second:
+                logger.debug("Pre-signed URL generated for %s (TTL: %ds)", object_key, expires_in)
+                return url
+        raise SigningWindowError("could not sign a pre-signed URL to the exact deadline")
 
     def delete_prefix(self, prefix: str) -> int:
         """Delete all objects under prefix. Used by RetentionEngine. Returns count deleted."""

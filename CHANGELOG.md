@@ -414,9 +414,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reads 167 h 55 m) and to the delegation key's returned `SignedExpiry` — and a
   signer that cannot leave at least five minutes, or whose key request fails, fails
   before anything is uploaded; a deadline that passes mid-run exits 1 instead of
-  publishing dead links. S3 URLs hold back 30 s of `ExpiresIn` so a slow signing
-  (a role-session refresh) can end a link early but never late — up to ~31 s
-  before the "Expires:" shown. Every object
+  publishing dead links. S3 URLs are signed to the deadline itself: `ExpiresIn` is
+  counted from the whole clock second botocore stamps the signature with, and a
+  signing call that straddles a second (a role-session refresh) is signed again, up
+  to three times, then fails closed — never by parsing the URL. Every object
   URL, the portal page, the stored access record and stdout then carry that same
   instant. `--record-file` writes the URL-free access record as JSON so a workflow
   can read `expires_at` without touching stdout, which carries the bearer portal URL;

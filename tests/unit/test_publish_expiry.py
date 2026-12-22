@@ -207,9 +207,48 @@ class TestS3Deadline:
         deployer = _s3(FakeS3Client())
         deadline = deployer.prepare_signing(NOW + timedelta(hours=2), now=NOW)
         assert deadline == (NOW + timedelta(hours=2)).replace(microsecond=0)
-        # Floored, minus the safety margin: early by seconds, never late.
-        assert deployer._expires_in(now=NOW) == 7199 - 30
-        assert deployer._expires_in(now=NOW + timedelta(hours=1)) == 3599 - 30
+        whole = int(NOW.timestamp())
+        # Counted from the whole second botocore signs in: no margin either way.
+        assert deployer._expires_in(whole) == 7200
+        assert deployer._expires_in(whole + 3600) == 3600
+
+    def test_every_url_ends_at_the_deadline_whatever_second_it_is_signed_in(self):
+        client = FakeS3Client()
+        deployer = _s3(client)
+        deadline = deployer.prepare_signing(NOW + timedelta(hours=2), now=NOW)
+        clocks = (NOW.timestamp(), NOW.timestamp() + 1234.9)
+        for clock in clocks:
+            with patch("cna.delivery_portal.s3_deployer._epoch_now", return_value=clock):
+                deployer.generate_presigned_url("p/a.html")
+        expiries = {
+            int(clock) + call["expires_in"]
+            for clock, call in zip(clocks, client.presign_calls, strict=True)
+        }
+        assert expiries == {int(deadline.timestamp())}
+
+    def test_a_signing_call_that_straddles_a_second_is_signed_again(self):
+        client = FakeS3Client()
+        deployer = _s3(client)
+        deadline = deployer.prepare_signing(NOW + timedelta(hours=2), now=NOW)
+        base = int(NOW.timestamp())
+        # Before/after readings: 1st call crosses base -> base+1, 2nd stays in base+1.
+        ticks = iter([base + 0.9, base + 1.1, base + 1.2, base + 1.8])
+        with patch("cna.delivery_portal.s3_deployer._epoch_now", side_effect=lambda: next(ticks)):
+            deployer.generate_presigned_url("p/a.html")
+        assert [c["expires_in"] for c in client.presign_calls] == [
+            int(deadline.timestamp()) - base,
+            int(deadline.timestamp()) - base - 1,
+        ]
+
+    def test_signing_that_never_settles_in_one_second_fails_closed(self):
+        deployer = _s3(FakeS3Client())
+        deployer.prepare_signing(NOW + timedelta(hours=2), now=NOW)
+        ticks = iter(float(int(NOW.timestamp()) + n) for n in range(100))
+        with (
+            patch("cna.delivery_portal.s3_deployer._epoch_now", side_effect=lambda: next(ticks)),
+            pytest.raises(SigningWindowError),
+        ):
+            deployer.generate_presigned_url("p/a.html")
 
     def test_prepare_never_exceeds_the_deployer_ttl(self):
         deployer = _s3(FakeS3Client(), ttl_seconds=3600)
@@ -224,9 +263,9 @@ class TestS3Deadline:
         deployer = _s3(FakeS3Client())
         deployer.prepare_signing(NOW + timedelta(minutes=10), now=NOW)
         with pytest.raises(SigningWindowError):
-            deployer._expires_in(now=NOW + timedelta(minutes=10) - timedelta(seconds=20))
+            deployer._expires_in(int((NOW + timedelta(minutes=10)).timestamp()))
 
-    def test_a_real_sigv4_url_never_outlives_the_deadline(self):
+    def test_a_real_botocore_url_expires_exactly_at_the_deadline(self):
         import botocore.session
 
         session = botocore.session.get_session()
@@ -244,7 +283,7 @@ class TestS3Deadline:
             expiry = signed + timedelta(seconds=int(query["X-Amz-Expires"]))
         else:  # SigV2 query auth: absolute epoch seconds
             expiry = datetime.fromtimestamp(int(query["Expires"]), UTC)
-        assert expiry <= deadline
+        assert expiry == deadline
 
 
 # ── Azure: one delegation key, a legal window, the returned expiry respected ──
@@ -398,7 +437,11 @@ class TestPublishRunExpiry:
         client = FakeS3Client()
         expires_at = (datetime.now(UTC) + timedelta(hours=2)).replace(microsecond=0)
         record_file = tmp_path / "record.json"
-        with patch.object(S3Deployer, "_make_client", return_value=client):
+        clock = datetime.now(UTC).timestamp()
+        with (
+            patch.object(S3Deployer, "_make_client", return_value=client),
+            patch("cna.delivery_portal.s3_deployer._epoch_now", return_value=clock),
+        ):
             result = _publish(
                 tmp_path,
                 "--cloud", "aws", "--bucket", "bucket",
@@ -410,8 +453,10 @@ class TestPublishRunExpiry:
         assert record == fake_store.written
         assert datetime.fromisoformat(record["expires_at"]) == expires_at
         assert "http" not in record_file.read_text("utf-8")
-        assert all(c["expires_in"] <= 2 * 3600 for c in client.presign_calls)
-        assert all(c["expires_in"] > 2 * 3600 - 120 for c in client.presign_calls)
+        # Every URL dies at the very instant the record, the page and stdout show.
+        assert {int(clock) + c["expires_in"] for c in client.presign_calls} == {
+            int(expires_at.timestamp())
+        }
         assert len(client.presign_calls) == 2  # the deliverable and the portal page
         page = client.uploaded[f"{ENGAGEMENT_ID}/index.html"].decode()
         assert record["expires_at"] in page

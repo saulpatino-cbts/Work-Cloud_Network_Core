@@ -51,6 +51,58 @@
 export const REDACTION_PLACEHOLDER = "[redacted]";
 
 /**
+ * A delivery-portal URL path's TOKEN SEGMENT (`/api/portal/<token>`), matched
+ * anywhere in a string, case-insensitively, with `/`, `\`, URL-encoded
+ * (`%2F` / `%5C`), double-encoded (`%252F` / `%255C`) or JSON-escaped
+ * (`\u002F` / `\u005C`) separators (CORE #320). Group 1 is the prefix, kept;
+ * the segment after it — up to the next separator or escape, whitespace,
+ * quote, `?`, `#` or `)` — is the token, and only it is replaced, so a stack
+ * frame such as `…/api/portal/[token]/route.js:1:2` keeps its file and line.
+ *
+ * The prefix starts at ONE separator rather than a run of them, and the run
+ * before `portal` is bounded: a leading `\/+` backtracks quadratically on a
+ * long run of slashes, and this runs on caller-influenced error text.
+ */
+const SEPARATOR = String.raw`(?:\/|\\(?!u)|%2f|%5c|%252f|%255c|\\u002f|\\u005c)`;
+const PORTAL_PATH_TOKEN = new RegExp(
+  String.raw`(${SEPARATOR}api${SEPARATOR}{1,8}portal${SEPARATOR})(?:(?!%2f|%5c|%3f|%23|%25|\\u00)[^/\\\s"'<>` +
+    "`" +
+    String.raw`?#)])+`,
+  "gi",
+);
+
+/**
+ * A bare `v1.<payload>.<signature>` portal token (`lib/portal-token.ts`),
+ * which an error message could carry without its path, or URL-encoded after
+ * a `%XX` escape. Not preceded by a base64url character (so it is a whole
+ * token), unless that character ends a `%XX`, double-encoded `%25XX` or
+ * JSON `\u00XX` escape. Both parts are base64url; the lower bounds keep
+ * ordinary dotted text like `v1.2.3` intact.
+ */
+const BARE_PORTAL_TOKEN =
+  /(?:(?<![A-Za-z0-9_-])|(?<=%[0-9A-Fa-f]{2}|%25[0-9A-Fa-f]{2}|\\u00[0-9A-Fa-f]{2}))v1\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}/g;
+
+/** What a portal path reads as once its token has been removed. */
+export const REDACTED_PORTAL_PATH = `/api/portal/${REDACTION_PLACEHOLDER}`;
+
+/**
+ * Removes delivery-portal tokens from text bound for a log (CORE #320).
+ *
+ * A portal link is a 30-day bearer credential carried in the URL path, so any
+ * log line that records a request path, or an error message or stack that
+ * quotes one, would copy the credential into CloudWatch / Log Analytics. Used
+ * on every field `onRequestError` writes that can contain a path.
+ */
+export function redactPortalTokens(text: string): string;
+export function redactPortalTokens(text: string | undefined): string | undefined;
+export function redactPortalTokens(text: string | undefined): string | undefined {
+  if (typeof text !== "string") return text;
+  return text
+    .replace(PORTAL_PATH_TOKEN, `$1${REDACTION_PLACEHOLDER}`)
+    .replace(BARE_PORTAL_TOKEN, REDACTION_PLACEHOLDER);
+}
+
+/**
  * Longest header value written to a log. Bounds log volume (ingestion is
  * billed per GB and a caller controls these lengths) without changing which
  * headers are logged. Declared here, never inlined at a call site.

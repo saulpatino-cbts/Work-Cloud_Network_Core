@@ -14,7 +14,12 @@
 // through `safeRequestHeaders`, which emits an allow-list and nothing else.
 // `lib/log-redaction.guard.test.ts` fails the build if any shipped file under
 // `apps/cna-web` logs headers without it.
-import { safeRequestHeaders } from "@/lib/log-redaction";
+//
+// CORE #320 — a delivery-portal request path CARRIES A 30-DAY BEARER TOKEN
+// (`/api/portal/<token>`). `path`, `message` and `stack` all go through
+// `redactPortalTokens`, so an error that escapes a portal route cannot copy
+// the token into the container log.
+import { redactPortalTokens, safeRequestHeaders } from "@/lib/log-redaction";
 
 // CORE #165: one warn-only keyring check at server start (see
 // lib/credential-keyring-check.ts for why it never throws). Node runtime only:
@@ -46,10 +51,10 @@ export async function onRequestError(
     JSON.stringify({
       level: "error",
       source: "onRequestError",
-      message: error.message,
+      message: redactPortalTokens(error.message),
       digest: (error as Error & { digest?: string }).digest,
-      stack: error.stack,
-      path: request.path,
+      stack: redactPortalTokens(error.stack),
+      path: redactPortalTokens(request.path),
       method: request.method,
       route: context.routePath,
       routeType: context.routeType,

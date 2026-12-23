@@ -18,6 +18,10 @@ Design (the retired Kiro spec `batch-offline-import`; recover it from git histor
     in transit; it is NOT a substitute for the no-secrets rule.
   - This is the single-customer model: one appliance = one customer, so merging
     unifies that customer's own sources; there is no cross-customer path.
+  - `discovery/aws-skipped-accounts.json` (CORE #311) is NOT exported. It is a
+    run-level list with no source id, so newest-by-source merging has no
+    meaning for it, and an importing engagement keeps its own runs' list. Its
+    stem is not a platform name, so the platform filter below drops it.
 """
 
 from __future__ import annotations

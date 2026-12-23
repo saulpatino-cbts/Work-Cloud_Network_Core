@@ -81,12 +81,14 @@ def analyze(engagement_id, load_aws, load_azure, dry_run, no_recommendations, da
         click.echo("\u25b6 Loading AWS topology checkpoints...")
         try:
             aws_topology = store.load_aws_topology(engagement_id)
-            regions = len(aws_topology.regions) if aws_topology else 0
-            blocked = sum(
-                1 for r in (aws_topology.regions if aws_topology else []) if r.discovery_blocked
-            )
-            click.echo(f"  \u2713 {regions} regions loaded ({blocked} blocked)")
         except FileNotFoundError:
+            pass
+        if aws_topology and aws_topology.regions:
+            blocked = sum(1 for r in aws_topology.regions if r.discovery_blocked)
+            click.echo(f"  \u2713 {len(aws_topology.regions)} regions loaded ({blocked} blocked)")
+        else:
+            # A skipped-account sidecar alone is readable, but not analyzable.
+            aws_topology = None
             click.echo("  \u26a0 No AWS checkpoints found. Run `cna discover aws` first.", err=True)
             if not load_azure:
                 sys.exit(1)

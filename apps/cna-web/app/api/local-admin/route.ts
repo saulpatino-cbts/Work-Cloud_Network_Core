@@ -53,7 +53,13 @@ export async function POST(req: NextRequest) {
     // logging nothing would make the attack silent from the moment it starts
     // working, since the failed-login lines below stop once the key is
     // limited.
-    if (await consumeRateLimitNotice(plan.key, LOCAL_ADMIN_RATE_LIMIT_ACTION)) {
+    if (
+      await consumeRateLimitNotice(
+        plan.key,
+        LOCAL_ADMIN_RATE_LIMIT_ACTION,
+        plan.policy.windowMs
+      )
+    ) {
       console.warn("[local-admin] rate limit reached", {
         client,
         trustedEdge: plan.trusted,

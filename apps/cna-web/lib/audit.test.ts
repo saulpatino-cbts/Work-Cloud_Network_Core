@@ -15,15 +15,21 @@ import {
   recordRefusedAttempt,
   sanitizeAuditMetadata,
 } from "./audit";
+import { setRateLimitStoreForTesting } from "./rate-limit";
+import { createMemoryRateLimitStore } from "./rate-limit-memory";
 
 // DATA-009 / CORE T-708. `audit.guard.test.ts` proves nothing bypasses this
 // module; this file proves the module itself holds its contract.
 
 beforeEach(() => {
+  setRateLimitStoreForTesting(createMemoryRateLimitStore());
   mocks.create.mockReset().mockResolvedValue({});
   vi.spyOn(console, "error").mockImplementation(() => {});
 });
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  setRateLimitStoreForTesting(null);
+  vi.restoreAllMocks();
+});
 
 /** The `data` object of the single row the call under test wrote. */
 function writtenRow(): Record<string, unknown> {

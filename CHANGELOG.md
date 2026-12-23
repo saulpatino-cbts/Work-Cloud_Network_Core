@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Web replicas share rate-limit budgets (CORE #314).** PostgreSQL now
+  enforces the same sliding-window limits across all updated web replicas.
+  Rate-limited requests are refused if the store is unavailable. Apply the
+  additive migration before rolling out the web image; older images can
+  still run against the migrated database.
+
 - **Azure credential saves preserve AWS credentials (CORE #313).** Single and
   bulk saves return a fixed conflict if the label belongs to an AWS credential
   in the same engagement. A conflicting bulk save leaves the entire batch unchanged.

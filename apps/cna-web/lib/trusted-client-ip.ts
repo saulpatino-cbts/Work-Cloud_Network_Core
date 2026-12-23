@@ -95,10 +95,8 @@
  * them 2^64 buckets — the budget would be meaningless. The cost is that
  * subscribers sharing a /64 share a bucket.
  *
- * SCOPE LIMIT, recorded as a follow-up: the counter behind this is the
- * per-process in-memory limiter in `./rate-limit`, so the effective budget is
- * multiplied by the replica count. Fixing the key is independent of fixing
- * the counter; a shared (database-backed) counter is tracked separately.
+ * The shared PostgreSQL counter applies this budget appliance-wide across
+ * replicas; only the key resolution and policy are defined here.
  */
 
 import { isIP } from "node:net";
@@ -114,7 +112,7 @@ export interface RateLimitPolicy {
 
 /**
  * Budget for a caller whose address the trusted edge established.
- * NOTE: multiplied by the replica count — see the scope limit above.
+ * Applied appliance-wide by the shared limiter.
  */
 export const TRUSTED_RATE_LIMIT: RateLimitPolicy = {
   attempts: 5,

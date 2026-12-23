@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({ create: vi.fn() }));
+const mocks = vi.hoisted(() => ({ create: vi.fn(), checkRateLimit: vi.fn() }));
 vi.mock("@/lib/prisma", () => ({ prisma: { auditEvent: { create: mocks.create } } }));
+vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: mocks.checkRateLimit }));
 
 import {
   AUDIT_ACTIONS,
@@ -21,6 +22,7 @@ import {
 
 beforeEach(() => {
   mocks.create.mockReset().mockResolvedValue({});
+  mocks.checkRateLimit.mockReset().mockResolvedValue(true);
   vi.spyOn(console, "error").mockImplementation(() => {});
 });
 afterEach(() => vi.restoreAllMocks());
@@ -185,10 +187,9 @@ describe("sanitizeAuditMetadata", () => {
 
 // ── refused attempts (board CORE #261, part 2) ───────────────────────────────
 //
-// The real `lib/rate-limit` runs here, not a mock: the bound is the point of
-// these tests, and a mocked limiter would prove only that the call was made.
-// Each test therefore uses its own actor id so one test cannot spend another's
-// budget.
+// The limiter is isolated from this audit-row unit suite. Its shared rolling
+// window and database concurrency are covered in `rate-limit.test.ts`; here a
+// controlled allow/deny sequence keeps these assertions database-independent.
 
 describe("recordRefusedAttempt", () => {
   it("writes a failure row naming the actor, the action and the target", async () => {
@@ -242,6 +243,11 @@ describe("recordRefusedAttempt", () => {
   // An unauthorised caller can hit these endpoints in a loop. One row per
   // refused request would be a write primitive; the bound is explicit.
   it("bounds how many rows one actor may write for one action", async () => {
+    for (let i = 0; i < REFUSAL_AUDIT_ROWS_PER_WINDOW; i += 1) {
+      mocks.checkRateLimit.mockResolvedValueOnce(true);
+    }
+    mocks.checkRateLimit.mockResolvedValue(false);
+
     const attempt = () =>
       recordRefusedAttempt({
         action: "portal.access.revoke",

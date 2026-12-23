@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { checkRateLimit, resetRateLimit } from "./rate-limit";
+import { createRateLimiter } from "./rate-limit";
+import { createMemoryRateLimitStore } from "./rate-limit-memory-store";
 import {
   EDGE_REJECTED_RATE_LIMIT,
   EDGE_REJECTED_RATE_LIMIT_KEY,
@@ -388,9 +389,12 @@ describe("rateLimitPlanFor", () => {
 });
 
 describe("the limit actually trips", () => {
+  let testLimiter: ReturnType<typeof createRateLimiter>;
+
   beforeEach(() => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-10T00:00:00Z"));
+    testLimiter = createRateLimiter(createMemoryRateLimitStore());
   });
   afterEach(() => {
     vi.useRealTimers();
@@ -401,7 +405,7 @@ describe("the limit actually trips", () => {
     const plan = rateLimitPlanFor(resolveTrustedClientIp(headers, cloud));
     return {
       plan,
-      allowed: await checkRateLimit(plan.key, action, plan.policy.attempts, plan.policy.windowMs, {
+      allowed: await testLimiter.check(plan.key, action, plan.policy.attempts, plan.policy.windowMs, {
         reserved: plan.reserved,
       }),
     };
@@ -499,7 +503,7 @@ describe("the limit actually trips", () => {
     expect((await attempt(headers, "azure", action)).allowed).toBe(false);
 
     // The route calls this only after the password verified.
-    await resetRateLimit("198.51.100.10", action);
+    await testLimiter.reset("198.51.100.10", action);
     expect((await attempt(headers, "azure", action)).allowed).toBe(true);
   });
 });

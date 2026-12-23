@@ -380,6 +380,7 @@ def test_lifespan_is_not_blocked_by_the_byo_ack_startup_check(api_main, db, monk
     def blocked():
         calls.append(1)
         release.wait(5)
+        return chat.ByoConfigObservation(epoch="e1", changed=False, deleted_ack=None)
 
     monkeypatch.setattr(chat, "observe_byo_config", blocked)
     monkeypatch.setattr(chat, "BYO_ACK_STARTUP_TIMEOUT_SECONDS", 0.05)
@@ -430,19 +431,28 @@ def test_lifespan_retries_the_byo_observation_until_shutdown(api_main, db, monke
 
 
 def test_lifespan_observes_the_byo_configuration_in_saas_mode(api_main, db, monkeypatch):
-    """CORE #318 S2: the observation runs in every mode, saas included, and ends
-    after one committed observation."""
+    """CORE #318 S2 / PR #332 review F3: the observation runs in every mode,
+    saas included; after a commit it keeps re-observing on the interval until
+    shutdown cancels it."""
     from fastapi.testclient import TestClient
 
     chat = sys.modules["routers.chat"]
     monkeypatch.setenv("CNA_AI_MODE", "saas")
     seen: list[tuple] = []
-    monkeypatch.setattr(chat, "observe_byo_config", lambda: seen.append(chat._current_byo_config()))
+
+    def observe():
+        seen.append(chat._current_byo_config())
+        return chat.ByoConfigObservation(epoch="e1", changed=False, deleted_ack=None)
+
+    monkeypatch.setattr(chat, "observe_byo_config", observe)
     observers = _capture_byo_observers(api_main, monkeypatch)
     with TestClient(api_main.app):
         assert observers[0].observed is True
+        task = observers[0].task
+        assert task is not None and not task.done()  # waiting out the 60 s interval
     assert seen == [((), None)]
     assert observers[0].attempts == 1
+    assert task.cancelled()
 
 
 @pytest.mark.parametrize(

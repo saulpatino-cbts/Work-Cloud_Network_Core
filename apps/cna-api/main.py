@@ -300,10 +300,11 @@ async def _lifespan(_app: FastAPI):
     # CORE #179 / #318: record this process's AI configuration (the BYO
     # configuration epoch) and retire an ack it does not cover, even if no chat
     # reads it before a revert. One background task per process, in every mode,
-    # retried with backoff until one observation commits (an invalid
-    # configuration is logged once and not retried); startup waits for the
-    # first attempt only up to BYO_ACK_STARTUP_TIMEOUT_SECONDS and never
-    # cancels or duplicates it. Cancelled at shutdown.
+    # re-observing every 60 s after a commit and retrying a failure with
+    # backoff (an invalid configuration withdraws the ack and records nothing,
+    # logged once); startup waits for the first attempt only up to
+    # BYO_ACK_STARTUP_TIMEOUT_SECONDS and never cancels or duplicates it.
+    # Cancelled at shutdown.
     byo_config_observer = ByoConfigObserver()
     byo_config_observer.start()
     await byo_config_observer.wait_first_attempt()

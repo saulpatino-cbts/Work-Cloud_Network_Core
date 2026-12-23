@@ -23,10 +23,12 @@ import logging
 import os
 import re
 import sys
+import threading
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -300,10 +302,13 @@ BYO_ACK_STATEMENT_TIMEOUT_MS = 5_000
 # How long startup waits for the first observation attempt; the attempt itself
 # is never cancelled by this bound (see ByoConfigObserver).
 BYO_ACK_STARTUP_TIMEOUT_SECONDS = 10.0
-# Retry of a failed observation (CORE #318, R6): 5 s doubling, capped at 300 s,
-# until one observation commits.
+# Retry of a failed observation (CORE #318, R6): 5 s doubling, capped at 300 s.
+# After each committed observation the observer re-observes every
+# BYO_CONFIG_REOBSERVE_INTERVAL_SECONDS for the life of the process (PR #332
+# review F3). Pinned by the fixture's observerSchedule in both tiers.
 BYO_CONFIG_OBSERVE_RETRY_INITIAL_SECONDS = 5.0
 BYO_CONFIG_OBSERVE_RETRY_MAX_SECONDS = 300.0
+BYO_CONFIG_REOBSERVE_INTERVAL_SECONDS = 60.0
 # How long shutdown waits for an observation attempt already running in its
 # worker thread before the lifespan closes the connection pool (it is never
 # cancelled; its lock/statement timeouts bound it).
@@ -329,6 +334,10 @@ ACK_WITHDRAWN_BY_BYO_DISABLED = "byo-disabled"
 # change with the same providers, a legacy ack without configEpoch, or an ack
 # confirmed under an earlier epoch.
 BYO_ACK_WITHDRAWN_BY_CONFIG_EPOCH = "config-epoch-change"
+# The runtime AI configuration is invalid (a malformed CNA_AI_CONFIG_EPOCH, or
+# an invalid CNA_BYO_AI_PROVIDERS in byo-api): the observation withdraws the
+# ack and records nothing (PR #332 review F2).
+BYO_ACK_WITHDRAWN_BY_CONFIG_INVALID = "config-invalid"
 SYSTEM_AUDIT_ROLE = "system"
 BYO_ACK_CLEAR_AUDIT_ACTION = "ai.byo-egress-ack.clear"
 AUDIT_OUTCOME_SUCCESS = "success"
@@ -455,7 +464,8 @@ def _current_byo_config() -> ByoConfig:
     """The configuration this process runs: (sorted unique BYO providers in
     byo-api mode, else (); deploy epoch). Raises ChatConfigError for an invalid
     CNA_BYO_AI_PROVIDERS (byo-api only) or CNA_AI_CONFIG_EPOCH (any mode); a
-    caller then writes nothing (R7)."""
+    caller then records no configuration (R7; observe_byo_config() only
+    withdraws the ack, F2)."""
     deploy_epoch = deploy_ai_config_epoch()
     providers = configured_byo_ai_providers() if resolve_ai_mode() == MODE_BYO_API else ()
     return tuple(sorted(set(providers))), deploy_epoch
@@ -558,13 +568,30 @@ def _byo_ack_withdrawal_reason(withdrawn_value: str, providers: tuple[str, ...])
 
 @dataclass(frozen=True)
 class ByoConfigObservation:
-    """A committed observation: the stored epoch token after it, whether this
-    observation minted it for a changed configuration, and the ack value it
-    deleted (None when it deleted none)."""
+    """A committed observation: the stored epoch token after it (None when an
+    invalid configuration found no epoch row), whether this observation minted
+    it for a changed configuration, the ack value it deleted (None when it
+    deleted none), and whether the runtime configuration was invalid (then
+    nothing was recorded and only the ack was withdrawn, F2)."""
 
-    epoch: str
+    epoch: str | None
     changed: bool
     deleted_ack: str | None
+    config_invalid: bool = False
+
+
+# An invalid runtime configuration is fixed for the process: logged once.
+_invalid_config_logged = threading.Event()
+
+
+def _log_invalid_byo_config(exc: ChatConfigError) -> None:
+    if not _invalid_config_logged.is_set():
+        _invalid_config_logged.set()
+        logger.warning(
+            "BYO configuration invalid (%s); every observation withdraws the"
+            " acknowledgement and records nothing until it is fixed",
+            type(exc).__name__,
+        )
 
 
 class ByoConfigObservationError(RuntimeError):
@@ -600,13 +627,22 @@ def observe_byo_config() -> ByoConfigObservation | None:
        configEpoch is not the stored token (R3): a bump, a legacy ack without
        configEpoch and a malformed ack are all retired.
 
+    An invalid runtime configuration (a malformed CNA_AI_CONFIG_EPOCH, or an
+    invalid CNA_BYO_AI_PROVIDERS in byo-api; PR #332 review F2) still
+    withdraws consent durably, in the same lock order: the epoch row is
+    locked FOR UPDATE if it exists but never inserted or updated (nothing is
+    stored or minted, R7), and the ack is deleted unconditionally. That
+    committed transaction is a successful observation (config_invalid=True).
+    The invalid configuration is logged once per process, class name only.
+
     After the commit a deleted ack is audited once, best effort, as the
     ai.byo-egress-ack.clear row with the system actor
-    (_record_byo_ack_withdrawal_audit); a lost audit row never undoes the
-    withdrawal. Returns the observation, or None when no DATABASE_URL is
-    configured. Raises ChatConfigError before any database access when the
-    runtime configuration is invalid (R7: no write at all), and the database
-    error when the transaction fails; callers log the class name only.
+    (_record_byo_ack_withdrawal_audit) and the reason config-invalid,
+    byo-disabled, provider-change or config-epoch-change; a lost audit row
+    never undoes the withdrawal. Returns the observation, or None when no
+    DATABASE_URL is configured (nothing was observed; the observer retries).
+    Raises the database error when the transaction fails; callers log the
+    class name only.
 
     Limits, stated rather than hidden:
     - Rolling deploys and a web/api configuration mismatch (R5): replicas
@@ -620,19 +656,20 @@ def observe_byo_config() -> ByoConfigObservation | None:
       CNA_AI_CONFIG_EPOCH and changes it on every AI-configuration change,
       including a revert or a rollback (R8).
     """
-    current = _current_byo_config()
+    try:
+        current: ByoConfig | None = _current_byo_config()
+    except ChatConfigError as exc:
+        _log_invalid_byo_config(exc)
+        current = None
     if not DATABASE_URL:
         return None
+    if current is None:
+        return _observe_invalid_byo_config()
     providers = current[0]
     deleted_ack: str | None = None
     with _get_db() as conn:
         with conn.cursor() as cur:
-            # set_config(..., true) is SET LOCAL: it ends with this transaction.
-            cur.execute(
-                "SELECT set_config('lock_timeout', %s, true),"
-                " set_config('statement_timeout', %s, true)",
-                (f"{BYO_ACK_LOCK_TIMEOUT_MS}ms", f"{BYO_ACK_STATEMENT_TIMEOUT_MS}ms"),
-            )
+            _set_byo_observation_timeouts(cur)
             cur.execute(
                 BYO_CONFIG_EPOCH_INSERT_SQL,
                 (BYO_CONFIG_EPOCH_KEY, _byo_config_epoch_value(str(uuid.uuid4()), current)),
@@ -656,41 +693,86 @@ def observe_byo_config() -> ByoConfigObservation | None:
             if ack_row is not None and not _ack_bound_to_epoch(
                 _ack_config_epoch(ack_row["value"]), stored_epoch
             ):
-                cur.execute(BYO_ACK_DELETE_RETURNING_SQL, (BYO_DATA_EGRESS_ACK_KEY,))
-                deleted = cur.fetchone()
-                deleted_ack = deleted["value"] if deleted is not None else None
+                deleted_ack = _delete_byo_ack(cur)
     if deleted_ack is not None:
-        reason = _byo_ack_withdrawal_reason(deleted_ack, providers)
-        # The delete has committed. The audit row is the same
-        # ai.byo-egress-ack.clear row the web tier writes; best effort.
-        logger.warning("BYO data-egress acknowledgement withdrawn (%s)", reason)
-        _record_byo_ack_withdrawal_audit(reason, deleted_ack, providers)
+        _audit_byo_ack_withdrawal(
+            _byo_ack_withdrawal_reason(deleted_ack, providers), deleted_ack, providers
+        )
     return ByoConfigObservation(epoch=stored_epoch, changed=changed, deleted_ack=deleted_ack)
 
 
+def _set_byo_observation_timeouts(cur: Any) -> None:
+    # set_config(..., true) is SET LOCAL: it ends with this transaction.
+    cur.execute(
+        "SELECT set_config('lock_timeout', %s, true), set_config('statement_timeout', %s, true)",
+        (f"{BYO_ACK_LOCK_TIMEOUT_MS}ms", f"{BYO_ACK_STATEMENT_TIMEOUT_MS}ms"),
+    )
+
+
+def _delete_byo_ack(cur: Any) -> str | None:
+    cur.execute(BYO_ACK_DELETE_RETURNING_SQL, (BYO_DATA_EGRESS_ACK_KEY,))
+    deleted = cur.fetchone()
+    return deleted["value"] if deleted is not None else None
+
+
+def _audit_byo_ack_withdrawal(reason: str, deleted_ack: str, providers: tuple[str, ...]) -> None:
+    # The delete has committed. The audit row is the same
+    # ai.byo-egress-ack.clear row the web tier writes; best effort.
+    logger.warning("BYO data-egress acknowledgement withdrawn (%s)", reason)
+    _record_byo_ack_withdrawal_audit(reason, deleted_ack, providers)
+
+
+def _observe_invalid_byo_config() -> ByoConfigObservation:
+    """The F2 observation under an invalid configuration: lock the epoch row
+    if it exists (same lock order as a valid observation; never inserted or
+    updated), delete the ack RETURNING it, commit, then audit the committed
+    delete with reason config-invalid. currentProviders is empty: an invalid
+    configuration names no provider set."""
+    deleted_ack: str | None = None
+    with _get_db() as conn:
+        with conn.cursor() as cur:
+            _set_byo_observation_timeouts(cur)
+            cur.execute(BYO_SETTING_SELECT_FOR_UPDATE_SQL, (BYO_CONFIG_EPOCH_KEY,))
+            row = cur.fetchone()
+            stored_epoch = _stored_byo_config_epoch(row["value"]) if row is not None else None
+            deleted_ack = _delete_byo_ack(cur)
+    if deleted_ack is not None:
+        _audit_byo_ack_withdrawal(BYO_ACK_WITHDRAWN_BY_CONFIG_INVALID, deleted_ack, ())
+    return ByoConfigObservation(
+        epoch=stored_epoch, changed=False, deleted_ack=deleted_ack, config_invalid=True
+    )
+
+
 class ByoConfigObserver:
-    """The per-process observation retry (CORE #318, R6), owned by the api
-    lifespan (main.py). Runs in every mode, saas included, so a process that
-    started while the database was down still records its configuration (and
-    retires the ack) once the database is back (S2).
+    """The per-process observation loop (CORE #318, R6; PR #332 review F3),
+    owned by the api lifespan (main.py). Runs in every mode, saas included, so
+    a process that started while the database was down still records its
+    configuration (and retires the ack) once the database is back (S2), and a
+    saas replica keeps re-fencing an ack recorded by an overlapping BYO
+    replica.
 
     - One asyncio task per observer, and one observer per process. It runs
       observe_byo_config() via asyncio.to_thread and awaits each attempt to
       completion; the database timeouts bound an attempt. A caller that stops
       waiting never starts a second attempt.
-    - After a failure it waits 5 s, doubling up to 300 s, and retries until
-      one observation commits; then the task ends. Env is fixed per process,
-      so one committed observation suffices. An invalid configuration
-      (ChatConfigError) is fixed for the process too: it is logged once by
-      class name, writes nothing (R7) and is not retried, as in the web tier.
+    - After each committed observation it waits
+      BYO_CONFIG_REOBSERVE_INTERVAL_SECONDS (60 s) and observes again, for the
+      life of the process. An invalid configuration re-runs the F2 path
+      (withdraw the ack, record nothing), which also counts as committed.
+    - A failed attempt (a database error, or no DATABASE_URL: F4) waits 5 s,
+      doubling up to 300 s; the next commit returns to the interval.
+    - Logs: one line per failure (class name only, bounded by the backoff),
+      the invalid configuration once per process, nothing per success.
+    - ``observed`` means at least one observation committed.
     - Startup awaits the first attempt for at most
       BYO_ACK_STARTUP_TIMEOUT_SECONDS through asyncio.shield, so the timeout
       neither cancels nor duplicates it.
-    - stop() cancels the task at shutdown, then waits up to
-      BYO_CONFIG_OBSERVE_STOP_TIMEOUT_SECONDS for an attempt already inside its
-      worker thread to commit or roll back, so the lifespan closes the pool
-      after it. The thread is never interrupted; past the bound it ends on its
-      own database timeouts (one transaction: committed or rolled back whole).
+    - stop() cancels the task at shutdown (also during an interval or backoff
+      sleep), then waits up to BYO_CONFIG_OBSERVE_STOP_TIMEOUT_SECONDS for an
+      attempt already inside its worker thread to commit or roll back, so the
+      lifespan closes the pool after it. The thread is never interrupted; past
+      the bound it ends on its own database timeouts (one transaction:
+      committed or rolled back whole).
     """
 
     def __init__(
@@ -698,12 +780,18 @@ class ByoConfigObserver:
         *,
         initial_delay: float | None = None,
         max_delay: float | None = None,
+        reobserve_interval: float | None = None,
         sleep: Callable[[float], Awaitable[object]] | None = None,
     ) -> None:
         self._initial_delay = (
             BYO_CONFIG_OBSERVE_RETRY_INITIAL_SECONDS if initial_delay is None else initial_delay
         )
         self._max_delay = BYO_CONFIG_OBSERVE_RETRY_MAX_SECONDS if max_delay is None else max_delay
+        self._reobserve_interval = (
+            BYO_CONFIG_REOBSERVE_INTERVAL_SECONDS
+            if reobserve_interval is None
+            else reobserve_interval
+        )
         self._sleep = asyncio.sleep if sleep is None else sleep
         self._task: asyncio.Task[None] | None = None
         self._first_attempt: asyncio.Future[bool] | None = None
@@ -723,9 +811,9 @@ class ByoConfigObserver:
         self._first_attempt = loop.create_future()
         self._task = loop.create_task(self._run(), name="byo-config-observer")
 
-    async def _attempt(self) -> bool | None:
-        """True when committed, False after a failure worth retrying, None for
-        an invalid configuration (fixed for the process; nothing was written)."""
+    async def _attempt(self) -> str | None:
+        """None when the observation committed, else the failure's class name
+        (the attempt is retried with backoff)."""
         self.attempts += 1
         # The attempt runs as its own future, awaited through shield: cancelling
         # the task at shutdown abandons the wait, not the attempt, and stop()
@@ -734,30 +822,29 @@ class ByoConfigObserver:
         in_flight.add_done_callback(_consume_attempt_outcome)
         self._in_flight = in_flight
         try:
-            await asyncio.shield(in_flight)
-        except ChatConfigError as exc:
-            logger.warning(
-                "BYO configuration observation skipped (invalid configuration: %s)",
-                type(exc).__name__,
-            )
-            return None
+            result = await asyncio.shield(in_flight)
         except Exception as exc:  # noqa: BLE001 — retried; never fails the process
-            logger.warning("BYO configuration observation failed (%s)", type(exc).__name__)
-            return False
-        return True
+            return type(exc).__name__
+        if result is None:
+            # No DATABASE_URL: nothing was observed (F4; the web tier's Prisma
+            # throws here), so this is a failure and the backoff continues.
+            return "DATABASE_URL not configured"
+        return None
 
     async def _run(self) -> None:
         delay = self._initial_delay
         while True:
-            outcome = await self._attempt()
+            failure = await self._attempt()
             if self._first_attempt is not None and not self._first_attempt.done():
-                self._first_attempt.set_result(outcome is True)
-            if outcome is None:
-                return
-            if outcome:
+                self._first_attempt.set_result(failure is None)
+            if failure is None:
                 self.observed = True
-                return
-            logger.warning("BYO configuration observation retry in %gs", delay)
+                delay = self._initial_delay
+                await self._sleep(self._reobserve_interval)
+                continue
+            logger.warning(
+                "BYO configuration observation failed (%s); retry in %gs", failure, delay
+            )
             await self._sleep(delay)
             delay = min(delay * 2, self._max_delay)
 
@@ -854,8 +941,8 @@ def _load_byo_credentials(
     configuration was never validated against it: it runs
     observe_byo_config() (recording the configuration and retiring the ack;
     a failure is logged by class name only) and refuses this read either way.
-    An invalid CNA_AI_CONFIG_EPOCH is a configuration error and writes
-    nothing (R7)."""
+    An invalid CNA_AI_CONFIG_EPOCH is a configuration error: the read refuses
+    with it and writes nothing; the observer withdraws the ack (F2)."""
     if resolve_ai_mode() != MODE_BYO_API:
         return {}, {}
     configured_providers = configured_byo_ai_providers()

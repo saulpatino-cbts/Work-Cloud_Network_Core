@@ -4,6 +4,7 @@ import asyncio
 import gc
 import hashlib
 import json
+import logging
 import re
 import sys
 import threading
@@ -84,8 +85,10 @@ EPOCH_ROW_ANTHROPIC = _epoch_row(["anthropic"])
 
 @pytest.fixture(autouse=True)
 def _no_deploy_epoch(monkeypatch):
-    """CNA_AI_CONFIG_EPOCH is unset unless a test sets it."""
+    """CNA_AI_CONFIG_EPOCH is unset unless a test sets it, and the
+    once-per-process invalid-configuration log starts unlogged."""
     monkeypatch.delenv("CNA_AI_CONFIG_EPOCH", raising=False)
+    monkeypatch.setattr(chat_router, "_invalid_config_logged", threading.Event(), raising=False)
 
 
 def test_chat_settings_fetch_only_allowlisted_provider_keys(monkeypatch):
@@ -699,7 +702,18 @@ def test_fixture_names_match_the_api_constants():
         "byoDisabled": chat_router.ACK_WITHDRAWN_BY_BYO_DISABLED,
         "providerChange": chat_router.ACK_WITHDRAWN_BY_PROVIDER_CHANGE,
         "configEpochChange": chat_router.BYO_ACK_WITHDRAWN_BY_CONFIG_EPOCH,
+        "configInvalid": chat_router.BYO_ACK_WITHDRAWN_BY_CONFIG_INVALID,
     }
+
+
+def test_observer_schedule_matches_the_shared_fixture():
+    schedule = FIXTURE["observerSchedule"]
+    assert schedule == {"initialRetryMs": 5000, "maxRetryMs": 300000, "reobserveIntervalMs": 60000}
+    assert chat_router.BYO_CONFIG_OBSERVE_RETRY_INITIAL_SECONDS * 1000 == schedule["initialRetryMs"]
+    assert chat_router.BYO_CONFIG_OBSERVE_RETRY_MAX_SECONDS * 1000 == schedule["maxRetryMs"]
+    assert (
+        chat_router.BYO_CONFIG_REOBSERVE_INTERVAL_SECONDS * 1000 == schedule["reobserveIntervalMs"]
+    )
 
 
 @pytest.mark.parametrize("raw", FIXTURE["deployEpoch"]["unset"])
@@ -957,22 +971,159 @@ def test_a_vanished_epoch_row_fails_the_observation_and_rolls_back(monkeypatch):
     assert store.rows[ACK_KEY] == ACK_VALUE
 
 
-# --- R7: an invalid runtime configuration writes nothing -----------------------
+# --- R7 / F2: an invalid runtime configuration records nothing but withdraws ---
+
+
+INVALID_CONFIGS = [
+    pytest.param(["anthropic"], "bad epoch", id="byo-api, invalid epoch"),
+    pytest.param(None, "bad epoch", id="saas, invalid epoch"),
+    pytest.param(["not-a-provider"], None, id="invalid providers"),
+]
 
 
 @pytest.mark.parametrize("mode_providers", [["anthropic"], None], ids=["byo-api", "saas"])
 @pytest.mark.parametrize("raw", FIXTURE["deployEpoch"]["invalid"], ids=lambda raw: raw[:24])
-def test_invalid_deploy_epoch_observes_nothing(monkeypatch, caplog, raw, mode_providers):
+def test_invalid_deploy_epoch_withdraws_the_ack_and_records_nothing(
+    monkeypatch, raw, mode_providers
+):
     _byo_env(monkeypatch, mode_providers, raw)
     store = _acked_store()
+    epoch_row = store.rows[EPOCH_KEY]
+    store.install(monkeypatch)
+
+    observation = chat_router.observe_byo_config()
+
+    assert observation is not None and observation.config_invalid
+    assert observation.deleted_ack == ACK_VALUE
+    assert observation.epoch == json.loads(epoch_row)["epoch"]
+    assert store.rows[EPOCH_KEY] == epoch_row
+    assert ACK_KEY not in store.rows
+    assert store.labels(1) == ["TIMEOUTS", "LOCK_EPOCH", "ACK_DELETE", "COMMIT"]
+    assert _audit_metadata(store) == [
+        {"reason": "config-invalid", "previousProviders": "anthropic", "currentProviders": ""}
+    ]
+
+
+def test_invalid_provider_config_withdraws_the_ack_and_records_nothing(monkeypatch):
+    _byo_env(monkeypatch, ["not-a-provider"])
+    store = _acked_store()
+    epoch_row = store.rows[EPOCH_KEY]
+    store.install(monkeypatch)
+
+    observation = chat_router.observe_byo_config()
+
+    assert observation is not None and observation.config_invalid
+    assert store.rows[EPOCH_KEY] == epoch_row
+    assert ACK_KEY not in store.rows
+    assert [m["reason"] for m in _audit_metadata(store)] == ["config-invalid"]
+
+
+@pytest.mark.parametrize(("providers", "deploy_epoch"), INVALID_CONFIGS)
+def test_invalid_config_without_an_epoch_row_inserts_nothing(monkeypatch, providers, deploy_epoch):
+    _byo_env(monkeypatch, providers, deploy_epoch)
+    store = _AppSettingStore({ACK_KEY: ACK_VALUE})
+    store.install(monkeypatch)
+
+    observation = chat_router.observe_byo_config()
+
+    assert observation == chat_router.ByoConfigObservation(
+        epoch=None, changed=False, deleted_ack=ACK_VALUE, config_invalid=True
+    )
+    assert store.rows == {}
+    assert "EPOCH_INSERT" not in store.labels(1)
+    assert "EPOCH_UPDATE" not in store.labels(1)
+    assert len(store.audits) == 1
+
+
+@pytest.mark.parametrize(("providers", "deploy_epoch"), INVALID_CONFIGS)
+def test_invalid_config_without_an_ack_commits_and_audits_nothing(
+    monkeypatch, providers, deploy_epoch
+):
+    _byo_env(monkeypatch, providers, deploy_epoch)
+    store = _AppSettingStore({EPOCH_KEY: _epoch_row(["anthropic"], None)})
     before = dict(store.rows)
     store.install(monkeypatch)
 
-    with pytest.raises(chat_router.ChatConfigError, match="CNA_AI_CONFIG_EPOCH"):
+    observation = chat_router.observe_byo_config()
+
+    assert observation is not None and observation.deleted_ack is None
+    assert store.rows == before
+    assert store.labels(1)[-1] == "COMMIT"
+    assert store.audits == []
+
+
+def test_invalid_config_withdrawal_rolls_back_whole_on_a_database_error(monkeypatch):
+    _byo_env(monkeypatch, ["anthropic"], "bad epoch")
+    store = _acked_store()
+    before = dict(store.rows)
+    store.fail_on["ACK_DELETE"] = TimeoutError("lock timeout")
+    store.install(monkeypatch)
+
+    with pytest.raises(TimeoutError):
         chat_router.observe_byo_config()
 
-    assert store.connections == 0
     assert store.rows == before
+    assert store.labels(1)[-1] == "ROLLBACK"
+    assert store.audits == []
+
+
+def test_invalid_config_withdrawal_survives_a_failed_audit(monkeypatch):
+    _byo_env(monkeypatch, None, "bad epoch")
+    store = _acked_store()
+    store.fail_audit = RuntimeError("audit down")
+    store.install(monkeypatch)
+
+    observation = chat_router.observe_byo_config()
+
+    assert observation is not None and observation.deleted_ack == ACK_VALUE
+    assert ACK_KEY not in store.rows
+    assert store.labels(1)[-1] == "COMMIT"
+
+
+def test_invalid_config_is_logged_once_per_process_by_class_name(monkeypatch, caplog):
+    _byo_env(monkeypatch, ["anthropic"], "secret;epoch")
+    store = _acked_store()
+    store.install(monkeypatch)
+
+    with caplog.at_level(logging.WARNING, logger="cna-api.chat"):
+        chat_router.observe_byo_config()
+        chat_router.observe_byo_config()
+        chat_router.observe_byo_config()
+
+    invalid = [r.getMessage() for r in caplog.records if "configuration invalid" in r.getMessage()]
+    assert invalid == [
+        "BYO configuration invalid (ChatConfigError); every observation withdraws the"
+        " acknowledgement and records nothing until it is fixed"
+    ]
+    assert "secret" not in caplog.text
+    # Only the first observation found an ack to withdraw and audit.
+    assert len(store.audits) == 1
+
+
+def test_returning_to_a_valid_config_after_an_invalid_one_does_not_accept_the_old_ack(
+    monkeypatch,
+):
+    # Acknowledged under the valid configuration; an invalid deploy observes
+    # (withdrawing the ack); the operator restores the valid configuration.
+    _byo_env(monkeypatch, ["anthropic"])
+    store = _acked_store()
+    epoch_row = store.rows[EPOCH_KEY]
+    store.install(monkeypatch)
+
+    _byo_env(monkeypatch, ["anthropic"], "bad epoch")
+    chat_router.observe_byo_config()
+    assert ACK_KEY not in store.rows
+    assert store.rows[EPOCH_KEY] == epoch_row
+
+    _byo_env(monkeypatch, ["anthropic"])
+    monkeypatch.setattr(chat_router, "decrypt", lambda _blob: pytest.fail("no decrypt"))
+    with pytest.raises(chat_router.ChatConfigError, match="acknowledg"):
+        _chat_credentials(monkeypatch, ["anthropic"])
+    # The observation under the restored configuration never recreates it;
+    # only a new admin confirmation can.
+    assert chat_router.observe_byo_config().deleted_ack is None
+    assert ACK_KEY not in store.rows
+    assert [m["reason"] for m in _audit_metadata(store)] == ["config-invalid"]
 
 
 @pytest.mark.parametrize("raw", FIXTURE["deployEpoch"]["invalid"], ids=lambda raw: raw[:24])
@@ -988,18 +1139,6 @@ def test_invalid_deploy_epoch_refuses_the_read_and_writes_nothing(monkeypatch, r
     with pytest.raises(chat_router.ChatConfigError, match="CNA_AI_CONFIG_EPOCH"):
         chat_router._load_byo_credentials(dict(before), ("anthropic",))
 
-    assert store.connections == 0
-    assert store.rows == before
-
-
-def test_invalid_provider_config_observes_nothing(monkeypatch):
-    _byo_env(monkeypatch, ["not-a-provider"])
-    store = _acked_store()
-    before = dict(store.rows)
-    store.install(monkeypatch)
-
-    with pytest.raises(chat_router.ChatConfigError, match="CNA_BYO_AI_PROVIDERS"):
-        chat_router.observe_byo_config()
     assert store.connections == 0
     assert store.rows == before
 
@@ -1314,7 +1453,11 @@ def test_s2_saas_observation_records_no_providers_and_retires_the_ack(monkeypatc
         _chat_credentials(monkeypatch, ["anthropic"])
 
 
-# --- The per-process retry (R6) ----------------------------------------------------
+# --- The per-process observer: retry (R6), re-observation (F3), F4 ----------------
+
+
+# What a committed observe_byo_config() returns; None means no DATABASE_URL.
+COMMITTED = chat_router.ByoConfigObservation(epoch=EPOCH, changed=False, deleted_ack=None)
 
 
 def _recording_sleep(sleeps: list[float], block_after: int | None = None):
@@ -1326,57 +1469,167 @@ def _recording_sleep(sleeps: list[float], block_after: int | None = None):
     return sleep
 
 
-def test_observer_retries_with_backoff_until_one_commit(monkeypatch, caplog):
-    outcomes: list[Exception | None] = [ConnectionError("db.internal down")] * 9 + [None]
-    calls: list[int] = []
+async def _until(condition, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() > deadline:
+            pytest.fail("condition not reached")
+        await asyncio.sleep(0.005)
 
-    def flaky():
+
+def _scripted(outcomes: list[Exception | None], calls: list[int]):
+    """observe_byo_config() stand-in: raises each Exception, commits on None;
+    commits after the script ends."""
+
+    def observe():
         calls.append(1)
-        outcome = outcomes[len(calls) - 1]
+        outcome = outcomes[len(calls) - 1] if len(calls) <= len(outcomes) else None
         if outcome is not None:
             raise outcome
-        return None
+        return COMMITTED
 
-    monkeypatch.setattr(chat_router, "observe_byo_config", flaky)
+    return observe
+
+
+def test_observer_retries_with_backoff_then_re_observes_on_the_interval(monkeypatch, caplog):
+    calls: list[int] = []
+    monkeypatch.setattr(
+        chat_router,
+        "observe_byo_config",
+        _scripted([ConnectionError("db.internal down")] * 9, calls),
+    )
     sleeps: list[float] = []
 
     async def scenario():
-        observer = chat_router.ByoConfigObserver(sleep=_recording_sleep(sleeps))
+        observer = chat_router.ByoConfigObserver(sleep=_recording_sleep(sleeps, block_after=10))
         observer.start()
         first = await observer.wait_first_attempt(timeout=5)
-        await asyncio.wait_for(observer.task, 5)
+        await _until(lambda: len(sleeps) == 10)
+        await observer.stop()
         return observer, first
 
     with caplog.at_level("WARNING", logger="cna-api.chat"):
         observer, first = asyncio.run(scenario())
 
     assert first is False
-    assert sleeps == [5, 10, 20, 40, 80, 160, 300, 300, 300]
+    assert sleeps == [5, 10, 20, 40, 80, 160, 300, 300, 300, 60]
     assert len(calls) == observer.attempts == 10
     assert observer.observed is True
-    assert "BYO configuration observation failed (ConnectionError)" in caplog.text
+    assert caplog.text.count("BYO configuration observation failed (ConnectionError)") == 9
     assert "db.internal" not in caplog.text
 
 
-def test_observer_stops_after_the_first_commit(monkeypatch):
+def test_observer_re_observes_for_the_life_of_the_process(monkeypatch, caplog):
+    """F3: a commit no longer ends the task; each commit is followed by the
+    60 s interval, and successes log nothing."""
     calls: list[int] = []
-    monkeypatch.setattr(chat_router, "observe_byo_config", lambda: calls.append(1))
+    monkeypatch.setattr(chat_router, "observe_byo_config", _scripted([], calls))
     sleeps: list[float] = []
 
     async def scenario():
-        observer = chat_router.ByoConfigObserver(sleep=_recording_sleep(sleeps))
+        observer = chat_router.ByoConfigObserver(sleep=_recording_sleep(sleeps, block_after=3))
         observer.start()
         first = await observer.wait_first_attempt(timeout=5)
-        await asyncio.wait_for(observer.task, 5)
-        await asyncio.sleep(0.05)
+        await _until(lambda: len(sleeps) == 3)
+        done_before_stop = observer.task.done()
+        await observer.stop()
+        return observer, first, done_before_stop
+
+    with caplog.at_level("DEBUG", logger="cna-api.chat"):
+        observer, first, done_before_stop = asyncio.run(scenario())
+
+    assert first is True and done_before_stop is False
+    assert calls == [1, 1, 1] and sleeps == [60, 60, 60]
+    assert observer.observed is True and observer.task.cancelled()
+    assert caplog.text == ""
+
+
+def test_observer_interval_resumes_after_a_failure(monkeypatch):
+    calls: list[int] = []
+    down = ConnectionError("down")
+    monkeypatch.setattr(
+        chat_router, "observe_byo_config", _scripted([None, down, down, None, down], calls)
+    )
+    sleeps: list[float] = []
+
+    async def scenario():
+        observer = chat_router.ByoConfigObserver(sleep=_recording_sleep(sleeps, block_after=6))
+        observer.start()
+        await _until(lambda: len(sleeps) == 6)
+        await observer.stop()
+        return observer
+
+    observer = asyncio.run(scenario())
+
+    # Commit -> 60 s; failures back off from 5 s; the next commit returns to
+    # 60 s and resets the backoff.
+    assert sleeps == [60, 5, 10, 60, 5, 60]
+    assert observer.attempts == 6 and observer.observed is True
+
+
+def test_observer_without_a_database_url_keeps_retrying(monkeypatch, caplog):
+    """F4: no DATABASE_URL observes nothing, so it is a failed attempt and the
+    backoff continues (the web tier's Prisma throws here)."""
+    monkeypatch.setattr(chat_router, "DATABASE_URL", "")
+    sleeps: list[float] = []
+
+    async def scenario():
+        observer = chat_router.ByoConfigObserver(sleep=_recording_sleep(sleeps, block_after=4))
+        observer.start()
+        first = await observer.wait_first_attempt(timeout=5)
+        await _until(lambda: len(sleeps) == 4)
         await observer.stop()
         return observer, first
 
-    observer, first = asyncio.run(scenario())
+    with caplog.at_level("WARNING", logger="cna-api.chat"):
+        observer, first = asyncio.run(scenario())
 
-    assert first is True
-    assert calls == [1] and sleeps == []
-    assert observer.observed is True and observer.task.done()
+    assert first is False
+    assert sleeps == [5, 10, 20, 40]
+    assert observer.attempts == 4 and observer.observed is False
+    assert "observation failed (DATABASE_URL not configured); retry in 5s" in caplog.text
+
+
+def test_observer_re_fences_an_ack_recorded_by_an_overlapping_byo_replica(monkeypatch):
+    """F3: this saas replica has observed; an overlapping BYO replica then
+    records its configuration and an admin confirms an ack under it. The next
+    re-observation after the interval withdraws that ack."""
+    _byo_env(monkeypatch, None)
+    store = _AppSettingStore({"ai.byo.anthropic.apiKey": STORED_CIPHERTEXT})
+    store.install(monkeypatch)
+    sleeps: list[float] = []
+
+    async def scenario():
+        gate: asyncio.Queue[None] = asyncio.Queue()
+
+        async def gated_sleep(delay: float) -> None:
+            sleeps.append(delay)
+            await gate.get()
+
+        observer = chat_router.ByoConfigObserver(sleep=gated_sleep)
+        observer.start()
+        assert await observer.wait_first_attempt(timeout=5) is True
+        await _until(lambda: len(sleeps) == 1)
+        assert _stored_config(store)["providers"] == []
+        # The BYO replica (another process) re-records its configuration and
+        # the admin acknowledges under the new token.
+        store.rows[EPOCH_KEY] = _epoch_row(["anthropic"], epoch="byo-replica-token")
+        store.rows[ACK_KEY] = _ack(
+            ["anthropic"],
+            hashlib.sha256(VERSION_INPUT_ANTHROPIC).hexdigest(),
+            config_epoch="byo-replica-token",
+        )
+        gate.put_nowait(None)  # the 60 s interval elapses
+        await _until(lambda: len(sleeps) == 2)
+        await observer.stop()
+        return observer
+
+    observer = asyncio.run(scenario())
+
+    assert sleeps == [60, 60] and observer.attempts == 2
+    assert ACK_KEY not in store.rows
+    assert _stored_config(store)["providers"] == []
+    assert [m["reason"] for m in _audit_metadata(store)] == ["byo-disabled"]
 
 
 def test_observer_keeps_one_attempt_in_flight_under_a_startup_timeout(monkeypatch, caplog):
@@ -1386,11 +1639,13 @@ def test_observer_keeps_one_attempt_in_flight_under_a_startup_timeout(monkeypatc
     def blocked():
         calls.append(1)
         release.wait(5)
+        return COMMITTED
 
     monkeypatch.setattr(chat_router, "observe_byo_config", blocked)
+    sleeps: list[float] = []
 
     async def scenario():
-        observer = chat_router.ByoConfigObserver(initial_delay=0.01, max_delay=0.01)
+        observer = chat_router.ByoConfigObserver(sleep=_recording_sleep(sleeps, block_after=1))
         observer.start()
         observer.start()  # a second start is a no-op: one task per observer
         started = time.monotonic()
@@ -1403,7 +1658,8 @@ def test_observer_keeps_one_attempt_in_flight_under_a_startup_timeout(monkeypatc
             in_flight = len(calls)
         finally:
             release.set()
-        await asyncio.wait_for(observer.task, 5)
+        await _until(lambda: observer.observed)
+        await observer.stop()
         return observer, first, again, elapsed, in_flight
 
     with caplog.at_level("WARNING", logger="cna-api.chat"):
@@ -1414,6 +1670,7 @@ def test_observer_keeps_one_attempt_in_flight_under_a_startup_timeout(monkeypatc
     assert in_flight == 1
     # The timed-out attempt was not cancelled: it ran to completion and counted.
     assert calls == [1] and observer.attempts == 1 and observer.observed is True
+    assert sleeps == [60]
     assert "BYO configuration observation still running after 0.05s" in caplog.text
 
 
@@ -1440,6 +1697,25 @@ def test_observer_is_cancelled_at_shutdown(monkeypatch):
     assert calls == [1] and observer.observed is False
 
 
+def test_observer_stop_during_the_interval_sleep_returns_promptly(monkeypatch):
+    """F3: the real 60 s interval sleep is cancelled by stop()."""
+    monkeypatch.setattr(chat_router, "observe_byo_config", lambda: COMMITTED)
+
+    async def scenario():
+        observer = chat_router.ByoConfigObserver()
+        observer.start()
+        assert await observer.wait_first_attempt(timeout=5) is True
+        await asyncio.sleep(0.05)
+        started = time.monotonic()
+        drained = await observer.stop()
+        return observer, drained, time.monotonic() - started
+
+    observer, drained, elapsed = asyncio.run(scenario())
+
+    assert drained is True and elapsed < 1
+    assert observer.attempts == 1 and observer.task.cancelled()
+
+
 def test_observer_stop_waits_for_the_attempt_in_flight_to_finish(monkeypatch):
     """Review Low (PR #332): stop() cancels the task but waits, without
     cancelling it, for an attempt already in its worker thread."""
@@ -1449,6 +1725,7 @@ def test_observer_stop_waits_for_the_attempt_in_flight_to_finish(monkeypatch):
     def blocked():
         release.wait(5)
         order.append("attempt committed")
+        return COMMITTED
 
     monkeypatch.setattr(chat_router, "observe_byo_config", blocked)
 
@@ -1515,13 +1792,13 @@ def test_observer_stop_is_bounded_and_never_cancels_the_attempt(monkeypatch, cap
 
 
 def test_observer_stop_without_an_attempt_in_flight_returns_at_once(monkeypatch):
-    monkeypatch.setattr(chat_router, "observe_byo_config", lambda: None)
+    monkeypatch.setattr(chat_router, "observe_byo_config", lambda: COMMITTED)
 
     async def scenario():
         observer = chat_router.ByoConfigObserver()
         assert await observer.stop() is True  # never started
         observer.start()
-        await asyncio.wait_for(observer.task, 5)
+        await _until(lambda: observer.observed)
         return await observer.stop(timeout=0)
 
     assert asyncio.run(scenario()) is True
@@ -1546,41 +1823,49 @@ def test_s2_retry_records_saas_once_the_database_recovers(monkeypatch):
     sleeps: list[float] = []
 
     async def scenario():
-        observer = chat_router.ByoConfigObserver(sleep=_recording_sleep(sleeps))
+        observer = chat_router.ByoConfigObserver(sleep=_recording_sleep(sleeps, block_after=3))
         observer.start()
-        await asyncio.wait_for(observer.task, 5)
+        await _until(lambda: len(sleeps) == 3)
+        await observer.stop()
         return observer
 
     observer = asyncio.run(scenario())
 
     assert observer.attempts == 3 and observer.observed is True
-    assert sleeps == [5, 10]
+    assert sleeps == [5, 10, 60]
     assert _stored_config(store)["providers"] == []
     assert ACK_KEY not in store.rows
     assert [m["reason"] for m in _audit_metadata(store)] == ["byo-disabled"]
 
 
-@pytest.mark.parametrize(
-    ("providers", "deploy_epoch"),
-    [(None, "has space"), (["anthropic"], "has space"), (["not-a-provider"], None)],
-    ids=["saas, invalid epoch", "byo-api, invalid epoch", "invalid providers"],
-)
-def test_observer_logs_an_invalid_configuration_once_and_does_not_retry(
+@pytest.mark.parametrize(("providers", "deploy_epoch"), INVALID_CONFIGS)
+def test_observer_withdraws_under_an_invalid_configuration_and_keeps_observing(
     monkeypatch, caplog, providers, deploy_epoch
 ):
-    """As in the web tier: an invalid configuration is fixed for the life of
-    the process, so it is logged once, writes nothing (R7) and is not retried."""
+    """F2 + F3: an invalid configuration withdraws the ack (one config-invalid
+    audit), records nothing, counts as committed, is logged once and re-runs
+    on the interval; a database failure on that path backs off."""
     _byo_env(monkeypatch, providers, deploy_epoch)
     store = _acked_store()
-    before = dict(store.rows)
+    epoch_row = store.rows[EPOCH_KEY]
     store.install(monkeypatch)
+    real_connection = chat_router.db.connection
+    opened = {"n": 0}
+
+    def down_once(url):
+        opened["n"] += 1
+        if opened["n"] == 1:
+            raise ConnectionError("database unreachable")
+        return real_connection(url)
+
+    monkeypatch.setattr(chat_router.db, "connection", down_once)
     sleeps: list[float] = []
 
     async def scenario():
-        observer = chat_router.ByoConfigObserver(sleep=_recording_sleep(sleeps))
+        observer = chat_router.ByoConfigObserver(sleep=_recording_sleep(sleeps, block_after=4))
         observer.start()
         first = await observer.wait_first_attempt(timeout=5)
-        await asyncio.wait_for(observer.task, 5)
+        await _until(lambda: len(sleeps) == 4)
         await observer.stop()
         return observer, first
 
@@ -1588,17 +1873,13 @@ def test_observer_logs_an_invalid_configuration_once_and_does_not_retry(
         observer, first = asyncio.run(scenario())
 
     assert first is False
-    assert observer.attempts == 1 and observer.observed is False and sleeps == []
-    assert observer.task is not None and observer.task.done() and not observer.task.cancelled()
-    assert store.connections == 0 and store.rows == before
-    assert (
-        caplog.text.count(
-            "BYO configuration observation skipped (invalid configuration: ChatConfigError)"
-        )
-        == 1
-    )
-    assert "observation failed" not in caplog.text and "retry in" not in caplog.text
-    assert "has space" not in caplog.text and "not-a-provider" not in caplog.text
+    assert sleeps == [5, 60, 60, 60]
+    assert observer.attempts == 4 and observer.observed is True
+    assert ACK_KEY not in store.rows and store.rows[EPOCH_KEY] == epoch_row
+    assert [m["reason"] for m in _audit_metadata(store)] == ["config-invalid"]
+    assert caplog.text.count("BYO configuration invalid (ChatConfigError)") == 1
+    assert caplog.text.count("observation failed (ConnectionError)") == 1
+    assert "bad epoch" not in caplog.text and "not-a-provider" not in caplog.text
 
 
 # --- The api-tier withdrawal audit row (CORE #318, #327) ---------------------------

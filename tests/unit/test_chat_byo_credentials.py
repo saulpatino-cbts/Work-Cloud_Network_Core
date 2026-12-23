@@ -2042,10 +2042,16 @@ def test_withdrawal_audit_row_matches_the_web_tier():
     assert chat_router.ACK_WITHDRAWN_BY_BYO_DISABLED == _ts_string_const(
         source, "ACK_WITHDRAWN_BY_BYO_DISABLED"
     )
+    assert chat_router.BYO_ACK_WITHDRAWN_BY_CONFIG_INVALID == _ts_string_const(
+        source, "ACK_WITHDRAWN_BY_CONFIG_INVALID"
+    )
     assert chat_router.SYSTEM_AUDIT_ROLE == _ts_string_const(source, "SYSTEM_AUDIT_ROLE")
 
-    # The web tier's system withdrawal audit lives in observeByoConfig() (CORE #318).
-    body = source.split("async function observeByoConfig(", 1)[1]
+    # The web tier's system withdrawal audit lives in auditSystemWithdrawal(),
+    # called by observeByoConfig() for every committed delete (CORE #318).
+    observe = source.split("async function observeByoConfig(", 1)[1].split("\n}\n", 1)[0]
+    assert observe.count("await auditSystemWithdrawal(") == 2
+    body = source.split("async function auditSystemWithdrawal(", 1)[1]
     body = body.split("\n}\n", 1)[0]
     audit = body.split("recordAuditEvent({", 1)[1].split("});", 1)[0]
     action = re.search(r'action: "([^"]+)"', audit)

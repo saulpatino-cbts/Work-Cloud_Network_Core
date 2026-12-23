@@ -228,6 +228,7 @@ describe("createPostgresRateLimitStore", () => {
       [],
       [{ nowMs: BigInt(1_800_000_000_000), attempts: null }],
       [],
+      [{ nowMs: BigInt(1_800_000_000_000), attempts: null }],
       [{ count: 0 }],
       [{ nowMs: BigInt(1_800_000_000_000) }],
       [{ count: 1 }],
@@ -259,6 +260,7 @@ describe("createPostgresRateLimitStore", () => {
       [],
       [{ nowMs: BigInt(1_800_000_000_000), attempts: null }],
       [],
+      [{ nowMs: BigInt(1_800_000_000_000), attempts: null }],
       [{ count: 0 }],
       [{ nowMs: BigInt(1_800_000_000_000) }],
       [{ count: 1 }],
@@ -288,6 +290,7 @@ describe("createPostgresRateLimitStore", () => {
       [],
       [{ nowMs: BigInt(1_800_000_000_000), attempts: null }],
       [],
+      [{ nowMs: BigInt(1_800_000_000_000), attempts: null }],
       [{ count: 1 }],
     ]);
     const store = createPostgresRateLimitStore(async () => sql);
@@ -318,6 +321,7 @@ describe("createPostgresRateLimitStore", () => {
       [],
       [{ nowMs: BigInt(10_000), attempts: null }],
       [],
+      [{ nowMs: BigInt(20_000), attempts: null }],
       [{ count: 0 }],
       [{ nowMs: BigInt(20_000) }],
       [{ count: 1 }],
@@ -336,6 +340,31 @@ describe("createPostgresRateLimitStore", () => {
     )!;
     expect(values[3]).toBe(JSON.stringify(["20000"]));
     expect(values[4]).toBe(25_000);
+  });
+
+  it("rechecks the row cap when an expired key was pruned during admission", async () => {
+    const { sql, capturedQueries } = fakeSql([
+      [],
+      [{ nowMs: BigInt(10_000), attempts: [BigInt(1)] }],
+      [],
+      [{ nowMs: BigInt(20_000), attempts: null }],
+      [{ count: 1 }],
+    ]);
+    const store = createPostgresRateLimitStore(async () => sql);
+    expect(await store.increment({
+      action: "a",
+      keyHash: "expired",
+      windowMs: 1_000,
+      limit: 1,
+      reserved: false,
+      maxKeys: 1,
+    })).toBeNull();
+    expect(capturedQueries.some(([query]) =>
+      query.join("").includes("pg_advisory_xact_lock"),
+    )).toBe(true);
+    expect(capturedQueries.some(([query]) =>
+      query.join("").includes('INSERT INTO "RateLimitCounter"'),
+    )).toBe(false);
   });
 
   it("denies through the limiter when the client cannot be loaded", async () => {
@@ -417,6 +446,29 @@ describe.skipIf(!databaseUrl)("PostgreSQL store (CNA_RATE_LIMIT_TEST_DATABASE_UR
     expect(await replicaB.check("new", capped, 5, 3_600_000)).toBe(false);
     expect(await replicaB.check("k-0", capped, 5, 3_600_000)).toBe(true);
     expect(await replicaB.check("edge-absent", capped, 3, 3_600_000, { reserved: true })).toBe(true);
+  });
+
+  it("does not reactivate an expired key past the cap while racing a new key", async () => {
+    const capped = `${action}-expired-cap`;
+    await sqlA.$executeRaw`
+      INSERT INTO "RateLimitCounter" ("action", "keyHash", "windowMs", "attempts", "expiresAt")
+      VALUES (${capped}, ${hashRateLimitKey("expired")}, 60000, ARRAY[1::bigint], 1)`;
+    const cappedA = createRateLimiter(
+      createPostgresRateLimitStore(async () => sqlA),
+      { maxKeys: 1 },
+    );
+    const cappedB = createRateLimiter(
+      createPostgresRateLimitStore(async () => sqlB),
+      { maxKeys: 1 },
+    );
+    const results = await Promise.all([
+      cappedA.check("expired", capped, 1, 60_000),
+      cappedB.check("new", capped, 1, 60_000),
+    ]);
+    expect(results.filter(Boolean)).toHaveLength(1);
+    const rows = await sqlA.$queryRaw<Array<{ count: bigint }>>`
+      SELECT count(*) FROM "RateLimitCounter" WHERE "action" = ${capped}`;
+    expect(Number(rows[0].count)).toBe(1);
   });
 
   it("shares the notice and the reset across replicas", async () => {

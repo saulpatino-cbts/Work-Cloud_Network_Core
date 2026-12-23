@@ -569,10 +569,12 @@ def _byo_ack_withdrawal_reason(withdrawn_value: str, providers: tuple[str, ...])
 @dataclass(frozen=True)
 class ByoConfigObservation:
     """A committed observation: the stored epoch token after it (None when an
-    invalid configuration found no epoch row), whether this observation minted
-    it for a changed configuration, the ack value it deleted (None when it
-    deleted none), and whether the runtime configuration was invalid (then
-    nothing was recorded and only the ack was withdrawn, F2)."""
+    invalid configuration found no valid epoch row), whether this observation
+    minted it for a changed configuration (always False under an invalid
+    configuration, which records no configuration), the ack value it deleted
+    (None when it deleted none), and whether the runtime configuration was
+    invalid (F2: the ack was withdrawn, and a valid stored row re-minted for
+    its stored configuration only when an ack was deleted)."""
 
     epoch: str | None
     changed: bool
@@ -630,8 +632,11 @@ def observe_byo_config() -> ByoConfigObservation | None:
     An invalid runtime configuration (a malformed CNA_AI_CONFIG_EPOCH, or an
     invalid CNA_BYO_AI_PROVIDERS in byo-api; PR #332 review F2) still
     withdraws consent durably, in the same lock order: the epoch row is
-    locked FOR UPDATE if it exists but never inserted or updated (nothing is
-    stored or minted, R7), and the ack is deleted unconditionally. That
+    locked FOR UPDATE if it exists but never inserted, and the ack is deleted
+    unconditionally. The current (invalid) configuration is never recorded
+    (R7); only when an ack was deleted is a valid stored row re-minted for its
+    own stored configuration, so R2 stays strict (_observe_invalid_byo_config).
+    That
     committed transaction is a successful observation (config_invalid=True).
     The invalid configuration is logged once per process, class name only.
 
@@ -724,18 +729,41 @@ def _audit_byo_ack_withdrawal(reason: str, deleted_ack: str, providers: tuple[st
 
 def _observe_invalid_byo_config() -> ByoConfigObservation:
     """The F2 observation under an invalid configuration: lock the epoch row
-    if it exists (same lock order as a valid observation; never inserted or
-    updated), delete the ack RETURNING it, commit, then audit the committed
-    delete with reason config-invalid. currentProviders is empty: an invalid
-    configuration names no provider set."""
+    if it exists (same lock order as a valid observation; never inserted),
+    delete the ack RETURNING it, commit, then audit the committed delete with
+    reason config-invalid. currentProviders is empty: an invalid
+    configuration names no provider set.
+
+    R2 stays strict: when an ack row was actually deleted and the locked
+    epoch row parses as a stored configuration, the same transaction rewrites
+    that row for the stored configuration (providers and deployEpoch exactly
+    as stored) with a fresh token, as the web tier's
+    writeConfigEpochRow(tx, stored) does, so a form loaded before the
+    withdrawal can no longer confirm. With no ack, or an absent or malformed
+    epoch row, nothing is written, so the token does not churn on every
+    re-observation. The observation's epoch is the token stored after the
+    transaction (fresh when rewritten; None without a valid row)."""
     deleted_ack: str | None = None
     with _get_db() as conn:
         with conn.cursor() as cur:
             _set_byo_observation_timeouts(cur)
             cur.execute(BYO_SETTING_SELECT_FOR_UPDATE_SQL, (BYO_CONFIG_EPOCH_KEY,))
             row = cur.fetchone()
-            stored_epoch = _stored_byo_config_epoch(row["value"]) if row is not None else None
+            stored = _parse_byo_config_epoch(row["value"]) if row is not None else None
+            stored_epoch = stored[0] if stored is not None else None
             deleted_ack = _delete_byo_ack(cur)
+            if deleted_ack is not None and stored is not None:
+                _epoch, stored_providers, stored_deploy_epoch = stored
+                stored_epoch = str(uuid.uuid4())
+                cur.execute(
+                    BYO_CONFIG_EPOCH_UPDATE_SQL,
+                    (
+                        _byo_config_epoch_value(
+                            stored_epoch, (stored_providers, stored_deploy_epoch)
+                        ),
+                        BYO_CONFIG_EPOCH_KEY,
+                    ),
+                )
     if deleted_ack is not None:
         _audit_byo_ack_withdrawal(BYO_ACK_WITHDRAWN_BY_CONFIG_INVALID, deleted_ack, ())
     return ByoConfigObservation(

@@ -981,6 +981,17 @@ INVALID_CONFIGS = [
 ]
 
 
+def _assert_re_minted_for_the_stored_config(store: _AppSettingStore, before_row: str) -> str:
+    """R2 strict: the epoch row got a fresh token, providers and deployEpoch
+    exactly as stored. Returns the new token."""
+    before, after = json.loads(before_row), _stored_config(store)
+    assert after["epoch"] != before["epoch"]
+    uuid.UUID(after["epoch"])
+    assert after["providers"] == before["providers"]
+    assert after["deployEpoch"] == before["deployEpoch"]
+    return after["epoch"]
+
+
 @pytest.mark.parametrize("mode_providers", [["anthropic"], None], ids=["byo-api", "saas"])
 @pytest.mark.parametrize("raw", FIXTURE["deployEpoch"]["invalid"], ids=lambda raw: raw[:24])
 def test_invalid_deploy_epoch_withdraws_the_ack_and_records_nothing(
@@ -994,11 +1005,11 @@ def test_invalid_deploy_epoch_withdraws_the_ack_and_records_nothing(
     observation = chat_router.observe_byo_config()
 
     assert observation is not None and observation.config_invalid
-    assert observation.deleted_ack == ACK_VALUE
-    assert observation.epoch == json.loads(epoch_row)["epoch"]
-    assert store.rows[EPOCH_KEY] == epoch_row
+    assert observation.deleted_ack == ACK_VALUE and observation.changed is False
+    token = _assert_re_minted_for_the_stored_config(store, epoch_row)
+    assert observation.epoch == token
     assert ACK_KEY not in store.rows
-    assert store.labels(1) == ["TIMEOUTS", "LOCK_EPOCH", "ACK_DELETE", "COMMIT"]
+    assert store.labels(1) == ["TIMEOUTS", "LOCK_EPOCH", "ACK_DELETE", "EPOCH_UPDATE", "COMMIT"]
     assert _audit_metadata(store) == [
         {"reason": "config-invalid", "previousProviders": "anthropic", "currentProviders": ""}
     ]
@@ -1013,9 +1024,48 @@ def test_invalid_provider_config_withdraws_the_ack_and_records_nothing(monkeypat
     observation = chat_router.observe_byo_config()
 
     assert observation is not None and observation.config_invalid
-    assert store.rows[EPOCH_KEY] == epoch_row
+    assert observation.epoch == _assert_re_minted_for_the_stored_config(store, epoch_row)
     assert ACK_KEY not in store.rows
     assert [m["reason"] for m in _audit_metadata(store)] == ["config-invalid"]
+
+
+@pytest.mark.parametrize(("providers", "deploy_epoch"), INVALID_CONFIGS)
+def test_invalid_config_re_mint_keeps_the_stored_row_verbatim_but_the_token(
+    monkeypatch, providers, deploy_epoch
+):
+    """The rewrite records the stored configuration, not the current one:
+    duplicates, order and deployEpoch are kept as stored."""
+    _byo_env(monkeypatch, providers, deploy_epoch)
+    stored_row = json.dumps(
+        {"epoch": EPOCH, "providers": ["openai", "anthropic", "openai"], "deployEpoch": "rel-7"}
+    )
+    store = _AppSettingStore({EPOCH_KEY: stored_row, ACK_KEY: ACK_VALUE})
+    store.install(monkeypatch)
+
+    chat_router.observe_byo_config()
+
+    assert _stored_config(store) == {
+        "epoch": _assert_re_minted_for_the_stored_config(store, stored_row),
+        "providers": ["openai", "anthropic", "openai"],
+        "deployEpoch": "rel-7",
+    }
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    ["not-json", "[]", '{"epoch":"","providers":[]}', '{"epoch":"e1","providers":[1]}'],
+)
+def test_invalid_config_leaves_a_malformed_epoch_row_byte_identical(monkeypatch, malformed):
+    _byo_env(monkeypatch, ["anthropic"], "bad epoch")
+    store = _AppSettingStore({EPOCH_KEY: malformed, ACK_KEY: ACK_VALUE})
+    store.install(monkeypatch)
+
+    observation = chat_router.observe_byo_config()
+
+    assert observation is not None and observation.epoch is None
+    assert observation.deleted_ack == ACK_VALUE
+    assert store.rows == {EPOCH_KEY: malformed}
+    assert "EPOCH_UPDATE" not in store.labels(1)
 
 
 @pytest.mark.parametrize(("providers", "deploy_epoch"), INVALID_CONFIGS)
@@ -1047,7 +1097,9 @@ def test_invalid_config_without_an_ack_commits_and_audits_nothing(
     observation = chat_router.observe_byo_config()
 
     assert observation is not None and observation.deleted_ack is None
-    assert store.rows == before
+    assert observation.epoch == EPOCH
+    assert store.rows == before  # byte-identical: no token churn every 60 s
+    assert "EPOCH_UPDATE" not in store.labels(1)
     assert store.labels(1)[-1] == "COMMIT"
     assert store.audits == []
 
@@ -1113,12 +1165,21 @@ def test_returning_to_a_valid_config_after_an_invalid_one_does_not_accept_the_ol
     _byo_env(monkeypatch, ["anthropic"], "bad epoch")
     chat_router.observe_byo_config()
     assert ACK_KEY not in store.rows
-    assert store.rows[EPOCH_KEY] == epoch_row
+    token = _assert_re_minted_for_the_stored_config(store, epoch_row)
+    # Re-observing under the invalid configuration churns nothing.
+    chat_router.observe_byo_config()
+    assert _stored_config(store)["epoch"] == token
 
     _byo_env(monkeypatch, ["anthropic"])
     monkeypatch.setattr(chat_router, "decrypt", lambda _blob: pytest.fail("no decrypt"))
     with pytest.raises(chat_router.ChatConfigError, match="acknowledg"):
         _chat_credentials(monkeypatch, ["anthropic"])
+    # R2: a form loaded before the withdrawal confirms under the old token;
+    # that ack is not bound to the re-minted token and is refused.
+    store.rows[ACK_KEY] = ACK_VALUE
+    with pytest.raises(chat_router.ChatConfigError, match="acknowledg"):
+        _chat_credentials(monkeypatch, ["anthropic"])
+    del store.rows[ACK_KEY]
     # The observation under the restored configuration never recreates it;
     # only a new admin confirmation can.
     assert chat_router.observe_byo_config().deleted_ack is None
@@ -1875,7 +1936,10 @@ def test_observer_withdraws_under_an_invalid_configuration_and_keeps_observing(
     assert first is False
     assert sleeps == [5, 60, 60, 60]
     assert observer.attempts == 4 and observer.observed is True
-    assert ACK_KEY not in store.rows and store.rows[EPOCH_KEY] == epoch_row
+    assert ACK_KEY not in store.rows
+    # Re-minted once, with the withdrawal; later observations churn nothing.
+    _assert_re_minted_for_the_stored_config(store, epoch_row)
+    assert [label for _conn, label in store.events].count("EPOCH_UPDATE") == 1
     assert [m["reason"] for m in _audit_metadata(store)] == ["config-invalid"]
     assert caplog.text.count("BYO configuration invalid (ChatConfigError)") == 1
     assert caplog.text.count("observation failed (ConnectionError)") == 1

@@ -28,7 +28,6 @@ const mocks = vi.hoisted(() => ({
   auth: vi.fn(),
   member: vi.fn(),
   // mutating sinks — if any of these is touched by a denied role, the gate failed
-  credentialUpsert: vi.fn(),
   credentialUpdateMany: vi.fn(),
   credentialCreate: vi.fn(),
   credentialDeleteMany: vi.fn(),
@@ -72,7 +71,7 @@ vi.mock("@/lib/prisma", () => ({
   prisma: {
     engagementMember: { findUnique: mocks.member, findFirst: mocks.memberFindFirst },
     cloudCredential: {
-      upsert: mocks.credentialUpsert, deleteMany: mocks.credentialDeleteMany,
+      deleteMany: mocks.credentialDeleteMany,
       updateMany: mocks.credentialUpdateMany, create: mocks.credentialCreate,
       findMany: mocks.credentialFindMany, findFirst: mocks.credentialFindFirst,
       findUnique: mocks.credentialFindUnique,
@@ -141,7 +140,7 @@ vi.mock("next/navigation", () => ({
 
 import {
   addAwsCredential, addBulkCredentials, addCloudCredential, deleteCloudCredential,
-  testAwsConnection, testAzureConnection,
+  prepareAwsApplianceCredential, testAwsConnection, testAzureConnection, verifyAwsApplianceCredential,
 } from "../app/(dashboard)/engagements/[id]/cloud-credentials/actions";
 import { cancelDiscovery, startAllDiscovery, startDiscovery } from "../app/(dashboard)/engagements/[id]/discovery/actions";
 import { runAllAnalysis, runAnalysis } from "../app/(dashboard)/engagements/[id]/analysis/actions";
@@ -237,15 +236,33 @@ type Case = {
 const CASES: Case[] = [
   // ── cloud credentials ──────────────────────────────────────────────────────
   { name: "addCloudCredential", capability: "credential:manage", denialError: "Access denied.",
-    run: () => addCloudCredential(null, form()), mutators: () => [mocks.credentialUpsert] },
+    run: () => addCloudCredential(null, form()), mutators: () => [mocks.credentialUpdateMany, mocks.credentialCreate] },
   { name: "addAwsCredential", capability: "credential:manage", denialError: "Access denied.",
     run: () => addAwsCredential(null, form()),
-    mutators: () => [mocks.credentialUpsert, mocks.credentialUpdateMany, mocks.credentialCreate] },
+    mutators: () => [mocks.credentialUpdateMany, mocks.credentialCreate] },
   { name: "addBulkCredentials", capability: "credential:manage", denialError: "Access denied.",
     run: () => addBulkCredentials({
       engagementId: ENGAGEMENT, tenantId: "t", spClientId: "c", spClientSecret: PLACEHOLDER,
       subscriptions: [{ name: "sub-one", subscriptionId: "sub-1" }],
-    }), mutators: () => [mocks.credentialUpsert, mocks.transaction] },
+    }), mutators: () => [mocks.credentialUpdateMany, mocks.credentialCreate, mocks.transaction] },
+  { name: "prepareAwsApplianceCredential", capability: "credential:manage", denialError: "Access denied.",
+    run: () => {
+      vi.stubEnv("CNA_APPLIANCE_CLOUD", "aws");
+      mocks.credentialFindFirst.mockResolvedValue(null);
+      return prepareAwsApplianceCredential({ engagementId: ENGAGEMENT, label: "synthetic-aws" });
+    }, mutators: () => [mocks.credentialCreate, mocks.credentialUpdateMany] },
+  { name: "verifyAwsApplianceCredential", capability: "credential:manage", denialError: "Access denied.",
+    run: () => {
+      vi.stubEnv("CNA_APPLIANCE_CLOUD", "aws");
+      vi.mocked(checkRateLimit).mockResolvedValue(true);
+      mocks.credentialFindFirst.mockResolvedValue({
+        id: "cred-a", awsApplianceExternalId: `cna-${ENGAGEMENT}-${"0".repeat(32)}`,
+      });
+      return verifyAwsApplianceCredential({
+        engagementId: ENGAGEMENT, label: "synthetic-aws",
+        roleArn: "arn:aws:iam::000000000000:role/CNA-ReadOnly", regions: [],
+      });
+    }, mutators: () => [mocks.credentialCreate, mocks.credentialUpdateMany, mocks.fetch] },
   { name: "deleteCloudCredential", capability: "credential:manage", denialError: "Access denied.",
     run: () => deleteCloudCredential(null, form()), mutators: () => [mocks.credentialDeleteMany, mocks.findingDeleteMany] },
 
@@ -327,8 +344,14 @@ beforeEach(() => {
   vi.stubEnv("AZURE_STORAGE_ACCOUNT_NAME", "cnateststorage");
 
   mocks.fetch.mockResolvedValue({ ok: true, status: 200, json: async () => ({}), text: async () => "" });
-  mocks.transaction.mockResolvedValue([{ id: "job-1" }]);
-  mocks.credentialUpsert.mockResolvedValue({ id: "cred-a" });
+  mocks.transaction.mockImplementation(async (work: unknown) => {
+    if (typeof work === "function") {
+      return work({ cloudCredential: { create: mocks.credentialCreate, updateMany: mocks.credentialUpdateMany } });
+    }
+    return [{ id: "job-1" }];
+  });
+  mocks.credentialUpdateMany.mockResolvedValue({ count: 1 });
+  mocks.credentialCreate.mockResolvedValue({ id: "cred-a" });
   mocks.credentialFindMany.mockResolvedValue([{ id: "cred-a", engagementId: ENGAGEMENT, platform: "AZURE", subscriptionIds: [] }]);
   mocks.credentialFindFirst.mockResolvedValue({ id: "cred-a" });
   mocks.credentialFindUnique.mockResolvedValue({ id: "cred-a", engagementId: ENGAGEMENT, platform: "AZURE", subscriptionIds: [] });

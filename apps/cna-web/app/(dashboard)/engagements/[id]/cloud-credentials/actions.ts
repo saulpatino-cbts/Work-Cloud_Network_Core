@@ -1,5 +1,6 @@
 "use server";
 
+import type { Prisma } from "@prisma/client";
 import { recordAuditEvent } from "@/lib/audit";
 import {
   authorizeAnyEngagement,
@@ -25,6 +26,32 @@ import {
   type AwsAuthModeValue,
 } from "@/lib/aws-auth-mode";
 import { revalidatePath } from "next/cache";
+
+type AzureCredentialFields = {
+  tenantId: string;
+  subscriptionIds: string[];
+  spClientId: string;
+  spSecretEnc: string;
+};
+
+async function saveAzureCredential(
+  db: Pick<Prisma.TransactionClient, "cloudCredential">,
+  engagementId: string,
+  label: string,
+  fields: AzureCredentialFields,
+): Promise<void> {
+  // Enforce the platform in the write. If no Azure row matches, the unique
+  // engagement/label index makes a conflicting insert fail, not overwrite.
+  const { count } = await db.cloudCredential.updateMany({
+    where: { engagementId, label, platform: "AZURE" },
+    data: fields,
+  });
+  if (count === 0) {
+    await db.cloudCredential.create({
+      data: { engagementId, label, platform: "AZURE", ...fields },
+    });
+  }
+}
 
 // ─── Add credential ───────────────────────────────────────────────────────────
 
@@ -66,24 +93,17 @@ export async function addCloudCredential(
 
   const spSecretEnc = encrypt(spClientSecret);
 
-  await prisma.cloudCredential.upsert({
-    where: { engagementId_label: { engagementId, label } },
-    create: {
-      engagementId,
-      platform: "AZURE",
-      label,
+  try {
+    await saveAzureCredential(prisma, engagementId, label, {
       tenantId,
       subscriptionIds,
       spClientId,
       spSecretEnc,
-    },
-    update: {
-      tenantId,
-      subscriptionIds,
-      spClientId,
-      spSecretEnc,
-    },
-  });
+    });
+  } catch (err: unknown) {
+    if (!isUniqueViolation(err)) throw err;
+    return { error: CREDENTIAL_LABEL_CONFLICT_ERROR };
+  }
 
   // DATA-009: that the credential changed, and which one. Never the secret,
   // and never the encrypted secret either.
@@ -103,6 +123,10 @@ export async function addCloudCredential(
 }
 
 // ─── Bulk-add credentials (one per subscription) ─────────────────────────────
+
+const AZURE_BULK_SAVE_TIMEOUT_MS = 30_000;
+const AZURE_BULK_SAVE_TRANSACTION_ERROR =
+  "The bulk save could not finish. Try again with fewer subscriptions.";
 
 export async function addBulkCredentials(params: {
   engagementId: string;
@@ -137,29 +161,24 @@ export async function addBulkCredentials(params: {
   for (const sub of subscriptions) byLabel.set(sub.name, sub);
   const unique = Array.from(byLabel.values());
 
-  await prisma.$transaction(
-    unique.map((sub) => {
-      const effectiveTenantId = (sub.tenantId?.trim() || tenantId).trim();
-      return prisma.cloudCredential.upsert({
-        where: { engagementId_label: { engagementId, label: sub.name } },
-        create: {
-          engagementId,
-          platform: "AZURE",
-          label: sub.name,
+  try {
+    await prisma.$transaction(async (tx) => {
+      for (const sub of unique) {
+        const effectiveTenantId = (sub.tenantId?.trim() || tenantId).trim();
+        await saveAzureCredential(tx, engagementId, sub.name, {
           tenantId: effectiveTenantId,
           subscriptionIds: [sub.subscriptionId],
           spClientId,
           spSecretEnc,
-        },
-        update: {
-          tenantId: effectiveTenantId,
-          subscriptionIds: [sub.subscriptionId],
-          spClientId,
-          spSecretEnc,
-        },
-      });
-    }),
-  );
+        });
+      }
+    }, { timeout: AZURE_BULK_SAVE_TIMEOUT_MS });
+  } catch (err: unknown) {
+    // Translate known errors only after the enclosing transaction has failed.
+    if (isUniqueViolation(err)) return { error: CREDENTIAL_LABEL_CONFLICT_ERROR };
+    if (isPrismaErrorCode(err, "P2028")) return { error: AZURE_BULK_SAVE_TRANSACTION_ERROR };
+    throw err;
+  }
 
   await recordAuditEvent({
     action: "credential.save",
@@ -416,10 +435,14 @@ async function findApplianceCredential(engagementId: string, label: string) {
 const CREDENTIAL_LABEL_CONFLICT_ERROR =
   "A credential with this label already exists in another mode, or was changed while saving. Reload the page, then delete it or choose another label.";
 
-// Prisma's unique-constraint error (P2002), matched by code so the check does
+// Match Prisma errors by code so the check does
 // not depend on the client's runtime error classes.
+function isPrismaErrorCode(err: unknown, code: string): boolean {
+  return typeof err === "object" && err !== null && "code" in err && err.code === code;
+}
+
 function isUniqueViolation(err: unknown): boolean {
-  return typeof err === "object" && err !== null && (err as { code?: unknown }).code === "P2002";
+  return isPrismaErrorCode(err, "P2002");
 }
 
 // ─── Add AWS credential (access key) ─────────────────────────────────────────

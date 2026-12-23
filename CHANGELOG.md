@@ -1163,6 +1163,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **AWS discovery keeps skipped accounts in offline engagements (CORE #311).**
+  `cna discover aws` prints each skipped account and its reason category. The
+  latest account scan's list is saved in `discovery/aws-skipped-accounts.json`
+  and restored when loading the local topology, even if all selected accounts
+  were skipped. Portable batch records still contain only source checkpoints.
+
 - **A batch record's schema versions are gated on semantic-version compatibility, not
   string identity (#246).** `_validate_manifest` in `cna/core/batch_record.py` compared
   both `schema_version` and `topology_schema_version` for exact equality. #245 moved

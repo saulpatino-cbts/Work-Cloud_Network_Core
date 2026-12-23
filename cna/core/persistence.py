@@ -22,16 +22,27 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
+from pydantic import BaseModel, ConfigDict, ValidationError
+
 from cna.core.engagement import EngagementConfig
 from cna.core.findings_schema import FindingsReport
 from cna.core.topology_schema import (
+    TOPOLOGY_SCHEMA_VERSION,
     AWSRegionTopology,
+    AWSSkippedAccount,
     AWSTopology,
     AzureSubscriptionTopology,
     AzureTopology,
 )
 
 logger = logging.getLogger("cna.core.persistence")
+
+
+class _AWSSkippedAccountsSidecar(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    schema_version: str
+    skipped_accounts: list[AWSSkippedAccount]
 
 
 def generate_engagement_id(client_slug: str) -> str:
@@ -71,6 +82,7 @@ class EngagementStore:
     FINDINGS_REPORT_FILE = "findings_report.json"
     DELIVERABLE_MANIFEST_FILE = "deliverable_manifest.json"
     ACCESS_RECORD_FILE = "access_record.json"
+    AWS_SKIPPED_ACCOUNTS_FILE = "aws-skipped-accounts.json"
 
     def __init__(self, data_dir: Path | None = None, engagement_id: str | None = None):
         env_dir = os.environ.get("CNA_DATA_DIR", "./engagements")
@@ -219,6 +231,40 @@ class EngagementStore:
         logger.debug("Deliverable manifest written: %s", manifest_path)
         return manifest_path
 
+    def write_aws_skipped_accounts(
+        self, engagement_id: str, skipped: list[AWSSkippedAccount]
+    ) -> Path:
+        """Persist the accounts the current AWS discovery run did not enter (CORE #311).
+
+        File: discovery/aws-skipped-accounts.json, overwritten on every write so
+        it always describes the latest run. The hyphen keeps it outside the
+        `aws_*.json` checkpoint glob, so it is never read as a region checkpoint
+        and never counted by `--resume`. It holds account IDs and fixed reason
+        categories only, never AWS's error text.
+        """
+        disc_dir = self.engagement_dir(engagement_id) / self.DISCOVERY_DIR
+        disc_dir.mkdir(parents=True, exist_ok=True)
+        path = disc_dir / self.AWS_SKIPPED_ACCOUNTS_FILE
+        sidecar = _AWSSkippedAccountsSidecar(
+            schema_version=TOPOLOGY_SCHEMA_VERSION, skipped_accounts=skipped
+        )
+        self._atomic_write(path, sidecar.model_dump(mode="json"))
+        return path
+
+    def load_aws_skipped_accounts(self, engagement_id: str) -> list[AWSSkippedAccount]:
+        """Return recorded skips, or an empty list if the sidecar is absent.
+
+        A present but malformed sidecar is a validation error.
+        """
+        path = (
+            self.engagement_dir(engagement_id) / self.DISCOVERY_DIR / self.AWS_SKIPPED_ACCOUNTS_FILE
+        )
+        try:
+            payload = path.read_bytes()
+        except FileNotFoundError:
+            return []
+        return _AWSSkippedAccountsSidecar.model_validate_json(payload).skipped_accounts
+
     def load_aws_topology(self, engagement_id: str) -> AWSTopology:
         """Reassemble an AWSTopology from per-region discovery checkpoints (TODO.md T-412).
 
@@ -226,15 +272,34 @@ class EngagementStore:
         (`discovery/aws_*.json`, each an `AWSRegionTopology` dump); the full
         `AWSTopology` is never persisted, so it is rebuilt here. Account and
         organization metadata is not carried by the checkpoints and stays at
-        the model defaults.
+        the model defaults. The accounts the latest run skipped come from
+        `discovery/aws-skipped-accounts.json` (CORE #311) and can be loaded even
+        if no region checkpoint was written. Malformed skip metadata is logged
+        without its contents and does not prevent loading region checkpoints.
 
         Raises:
-            FileNotFoundError: If no AWS checkpoints exist for the engagement.
+            FileNotFoundError: If there are neither AWS checkpoints nor recorded skips.
         """
+        try:
+            skipped_accounts = self.load_aws_skipped_accounts(engagement_id)
+        except ValidationError:
+            logger.warning(
+                "[%s] Invalid %s; ignoring skipped-account metadata.",
+                engagement_id,
+                self.AWS_SKIPPED_ACCOUNTS_FILE,
+            )
+            skipped_accounts = []
         regions = [
-            AWSRegionTopology(**data) for data in self._load_checkpoints(engagement_id, "aws")
+            AWSRegionTopology(**data)
+            for data in self._load_checkpoints(
+                engagement_id, "aws", allow_empty=bool(skipped_accounts)
+            )
         ]
-        return AWSTopology(engagement_id=engagement_id, regions=regions)
+        return AWSTopology(
+            engagement_id=engagement_id,
+            regions=regions,
+            skipped_accounts=skipped_accounts,
+        )
 
     def load_azure_topology(self, engagement_id: str) -> AzureTopology:
         """Reassemble an AzureTopology from per-subscription checkpoints (TODO.md T-412).
@@ -257,11 +322,13 @@ class EngagementStore:
             subscriptions=subscriptions,
         )
 
-    def _load_checkpoints(self, engagement_id: str, platform: str) -> list[dict]:
+    def _load_checkpoints(
+        self, engagement_id: str, platform: str, *, allow_empty: bool = False
+    ) -> list[dict]:
         """Read every discovery checkpoint for one platform, oldest filename first."""
         disc_dir = self.engagement_dir(engagement_id) / self.DISCOVERY_DIR
         paths = sorted(disc_dir.glob(f"{platform}_*.json")) if disc_dir.exists() else []
-        if not paths:
+        if not paths and not allow_empty:
             raise FileNotFoundError(
                 f"No {platform} discovery checkpoints found for engagement "
                 f"'{engagement_id}' in {disc_dir}. Run `cna discover {platform}` first."

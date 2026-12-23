@@ -5,8 +5,10 @@
   "withdrawalReasons": {
     "byoDisabled": "byo-disabled",
     "providerChange": "provider-change",
-    "configEpochChange": "config-epoch-change"
+    "configEpochChange": "config-epoch-change",
+    "configInvalid": "config-invalid"
   },
+  "observerSchedule": {"initialRetryMs": 5000, "maxRetryMs": 300000, "reobserveIntervalMs": 60000},
   "deployEpoch": {
     "unset": [null, "", "   "],
     "valid": [

@@ -38,6 +38,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     configurations keep re-recording their own and deleting the
     acknowledgement. BYO is refused until they agree.
 
+- **Web lockfile clears two new npm advisories.** Transitive `es-toolkit`
+  (via `recharts`) moves 1.47.1 → 1.54.0 for GHSA-mc5p-3gj7-h877 (high), and
+  `postcss-selector-parser` (via `@tailwindcss/typography`) moves 7.1.7 →
+  7.2.1 for GHSA-67xj-gfww-g738 (moderate). Lockfile only; `package.json` is
+  unchanged and the `npm audit --audit-level=high` gate is unchanged.
+
 - **Azure credential saves preserve AWS credentials (CORE #313).** Single and
   bulk saves return a fixed conflict if the label belongs to an AWS credential
   in the same engagement. A conflicting bulk save leaves the entire batch unchanged.

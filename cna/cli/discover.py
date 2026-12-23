@@ -109,6 +109,9 @@ def discover_aws(  # noqa: PLR0913
         click.echo(f"   Regions  : {len(topology.regions)}")
         click.echo(f"   VPCs     : {total_vpcs}")
         click.echo(f"   Blocked  : {blocked}")
+        click.echo(f"   Skipped  : {len(topology.skipped_accounts)}")
+        for skipped in topology.skipped_accounts:
+            click.echo(f"     - {skipped.account_id}: {skipped.reason}")
 
     except CNAAuthError as e:
         click.echo(f"\u274c Auth error: {e}", err=True)

@@ -122,7 +122,7 @@ class RenderPipeline:
             azure = self.store.load_azure_topology(self.engagement_id)
         except FileNotFoundError:
             pass
-        if aws is None and azure is None:
+        if (aws is None or not aws.regions) and azure is None:
             return None
         return build_network_graph(aws=aws, azure=azure)
 

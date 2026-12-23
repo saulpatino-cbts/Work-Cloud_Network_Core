@@ -1434,6 +1434,9 @@ class AWSDiscovery:
             topology.skipped_accounts.append(
                 AWSSkippedAccount(account_id=account_id, reason=category)
             )
+            # Save the observed skip before auditing or advancing to another
+            # account, so an interrupted run retains its latest evidence.
+            self.store.write_aws_skipped_accounts(engagement_id, topology.skipped_accounts)
             # `cloud` travels inside the event dict: write_audit_event takes
             # (engagement_id, event) only, and passing "aws" positionally bound
             # it to `event`, so the following keyword raised TypeError — in the
@@ -1524,7 +1527,10 @@ class AWSDiscovery:
             management_account_id=mgmt_account_id,
         )
 
-        # 3. Discover each account
+        # 3. Start the account scan with an empty skipped-accounts file (CORE #311).
+        # Startup auth and account enumeration have succeeded; only a new skip
+        # rewrites the sidecar from here.
+        self.store.write_aws_skipped_accounts(engagement_id, topology.skipped_accounts)
         for account in accounts:
             self._progress(
                 f"Discovering account {account.account_id}"

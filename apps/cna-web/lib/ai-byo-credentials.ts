@@ -216,9 +216,11 @@ export async function clearByoApiKey(provider: ByoProvider): Promise<ByoKeyChang
  * (startByoConfigObservation()), so a replica re-fences an ack recorded by a
  * replica with another configuration within about a minute. An invalid
  * configuration (CNA_BYO_AI_PROVIDERS in byo-api, CNA_AI_CONFIG_EPOCH in any
- * mode) records nothing and mints nothing, but the observation still deletes
- * the ack (audited as config-invalid); requests and confirmations keep
- * refusing with the configuration error.
+ * mode) is never recorded, but the observation still deletes the ack
+ * (audited as config-invalid) and, when it deleted one and the stored row is
+ * valid, gives the stored configuration a fresh token so older forms are
+ * stale (R2); requests and confirmations keep refusing with the configuration
+ * error.
  * Lock order everywhere: epoch row -> key rows -> ack row. Keep in sync with
  * apps/cna-api/routers/chat.py; both test suites load
  * tests/fixtures/byo_config_epoch_vectors.json.
@@ -534,14 +536,27 @@ async function deleteAckRowInTx(tx: Tx, ackValue: string): Promise<string | null
 
 /**
  * Invalid configuration (PR #332 review, F2): under the same lock order
- * (epoch row FOR UPDATE when it exists, then the ack row), delete the ack and
- * nothing else. The epoch row is never inserted or updated and no token is
- * minted: there is no valid configuration to record.
+ * (epoch row FOR UPDATE when it exists, then the ack row), delete the ack.
+ * The invalid configuration itself is never recorded: the epoch row is never
+ * inserted, and its stored providers and deployEpoch are never changed.
+ *
+ * When (and only when) an ack row was deleted AND the locked epoch row parses
+ * as a valid stored configuration, the row is rewritten for that same stored
+ * configuration with a fresh token (the R2 rule `mintConfigEpochInTx` applies
+ * with no valid `current`), so a form loaded before this withdrawal is stale
+ * once the configuration is valid again. With no ack, or an absent or
+ * malformed row, nothing is written, so a long-running invalid replica does
+ * not churn the token on every re-observation.
  */
 async function withdrawAckForInvalidConfigInTx(tx: Tx): Promise<string | null> {
-  await lockConfigEpochRow(tx);
+  const row = await lockConfigEpochRow(tx);
   const ack = await lockAckRow(tx);
-  return ack ? deleteAckRowInTx(tx, ack.value) : null;
+  const deleted = ack ? await deleteAckRowInTx(tx, ack.value) : null;
+  if (deleted !== null && row) {
+    const stored = parseStoredByoConfig(row.value);
+    if (stored) await writeConfigEpochRow(tx, stored);
+  }
+  return deleted;
 }
 
 async function observeByoConfigInTx(tx: Tx, current: ByoConfig): Promise<ByoConfigObservation> {
@@ -588,7 +603,9 @@ export function byoAckWithdrawalReason(deletedAckValue: string, currentProviders
  *
  * An invalid CNA_BYO_AI_PROVIDERS (byo-api) or CNA_AI_CONFIG_EPOCH (any mode)
  * records nothing (R7) but still withdraws consent durably (PR #332 review,
- * F2): one transaction deletes the ack, a deletion is audited with reason
+ * F2): one transaction deletes the ack and, only if it deleted one and the
+ * stored epoch row is valid, re-tokens that stored configuration (R2); a
+ * deletion is audited with reason
  * `config-invalid`, and the result carries `invalidConfiguration` and a null
  * epoch. That committed transaction is a successful observation.
  */

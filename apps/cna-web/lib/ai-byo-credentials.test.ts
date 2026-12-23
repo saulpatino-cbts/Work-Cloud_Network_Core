@@ -634,7 +634,7 @@ describe("configuration epoch: observation (CORE #318 item 1)", () => {
     seed(ANTHROPIC_KEY, ANTHROPIC_BLOB);
     await confirm(await loadForm());
     const ackValue = db.state.rows.get(BYO_DATA_EGRESS_ACK_KEY)!.value;
-    const epochBefore = db.state.rows.get(BYO_CONFIG_EPOCH_KEY)!.value;
+    const storedBefore = epochRow()!;
     vi.clearAllMocks();
     db.state.log.length = 0;
 
@@ -646,13 +646,21 @@ describe("configuration epoch: observation (CORE #318 item 1)", () => {
       invalidConfiguration: "AiEngineConfigurationError",
     });
     expect(ackRow()).toBeNull();
-    expect(db.state.rows.get(BYO_CONFIG_EPOCH_KEY)!.value).toBe(epochBefore);
+    // An ack was deleted: a fresh token for the same stored configuration
+    // (R2), so forms loaded before the withdrawal are stale; the invalid
+    // configuration itself is never recorded.
+    const storedAfter = epochRow()!;
+    expect(storedAfter.epoch).not.toBe(storedBefore.epoch);
+    expect(storedAfter.providers).toEqual(storedBefore.providers);
+    expect(storedAfter.deployEpoch).toBe(storedBefore.deployEpoch);
+    const epochAfterWithdrawal = db.state.rows.get(BYO_CONFIG_EPOCH_KEY)!.value;
     expect(db.state.log).toEqual([
       "begin",
       "set_config",
       `lock:${BYO_CONFIG_EPOCH_KEY}`,
       `lock:${BYO_DATA_EGRESS_ACK_KEY}`,
       `delete:${BYO_DATA_EGRESS_ACK_KEY}`,
+      `update:${BYO_CONFIG_EPOCH_KEY}`,
       "commit",
     ]);
     expect(audit.recordAuditEvent).toHaveBeenCalledTimes(1);
@@ -666,16 +674,66 @@ describe("configuration epoch: observation (CORE #318 item 1)", () => {
       metadata: { reason: ACK_WITHDRAWN_BY_CONFIG_INVALID, previousProviders: "anthropic", currentProviders: "" },
     });
 
-    // Nothing left to withdraw: no second audit.
+    // Nothing left to withdraw: no second audit and no token churn.
+    db.state.log.length = 0;
     await expect(observeByoConfig()).resolves.toMatchObject({ deletedAckValue: null });
     expect(audit.recordAuditEvent).toHaveBeenCalledTimes(1);
-    expect(db.state.rows.get(BYO_CONFIG_EPOCH_KEY)!.value).toBe(epochBefore);
+    expect(db.state.rows.get(BYO_CONFIG_EPOCH_KEY)!.value).toBe(epochAfterWithdrawal);
+    expect(db.state.log.some((entry) => entry.startsWith("update:") || entry.startsWith("insert:"))).toBe(false);
 
     // Back to valid A: the old consent is gone and needs a fresh decision.
     configure(["anthropic"]);
     expect(await getByoDataEgressAck()).toBeNull();
     expect((await getByoAdminState()).ack).toBeNull();
     await expect(getAcknowledgedByoKeyBlob("anthropic")).resolves.toEqual({ ack: null, encryptedKey: null });
+  });
+
+  it("F2: a form loaded under valid A before a config-invalid withdrawal is stale once A is valid again", async () => {
+    seed(ANTHROPIC_KEY, ANTHROPIC_BLOB);
+    await confirm(await loadForm());
+    // A second admin loads the form under valid A (ack present, same token).
+    const formBeforeWithdrawal = await loadForm();
+    expect(formBeforeWithdrawal.configEpoch).toBe(epochRow()!.epoch);
+
+    configure(["anthropic"], "has space");
+    await expect(observeByoConfig()).resolves.toMatchObject({ invalidConfiguration: "AiEngineConfigurationError" });
+    expect(ackRow()).toBeNull();
+
+    configure(["anthropic"]);
+    await expect(confirm(formBeforeWithdrawal, "admin-2")).rejects.toBeInstanceOf(ByoAckStaleError);
+    expect(ackRow()).toBeNull();
+    // A form loaded after the withdrawal confirms normally.
+    await confirm(await loadForm(), "admin-2");
+    await expect(getByoDataEgressAck()).resolves.toMatchObject({ actorId: "admin-2" });
+  });
+
+  it.each([
+    ["no ack exists", () => {
+      db.state.rows.delete(BYO_DATA_EGRESS_ACK_KEY);
+    }],
+    ["the epoch row is malformed", () => {
+      db.state.rows.set(BYO_CONFIG_EPOCH_KEY, { value: "{not json", updatedBy: null });
+    }],
+    ["the epoch row is absent", () => {
+      db.state.rows.delete(BYO_CONFIG_EPOCH_KEY);
+    }],
+  ])("F2: an invalid-config observation leaves the epoch row byte-identical when %s", async (_name, arrange) => {
+    seed(ANTHROPIC_KEY, ANTHROPIC_BLOB);
+    await confirm(await loadForm());
+    arrange();
+    const epochBefore = db.state.rows.get(BYO_CONFIG_EPOCH_KEY)?.value;
+    const hadAck = db.state.rows.has(BYO_DATA_EGRESS_ACK_KEY);
+    db.state.log.length = 0;
+
+    configure(["anthropic"], "has space");
+    await expect(observeByoConfig()).resolves.toMatchObject({
+      epoch: null,
+      deletedAckValue: hadAck ? expect.any(String) : null,
+      invalidConfiguration: "AiEngineConfigurationError",
+    });
+    expect(ackRow()).toBeNull();
+    expect(db.state.rows.get(BYO_CONFIG_EPOCH_KEY)?.value).toBe(epochBefore);
+    expect(db.state.log.some((entry) => entry.startsWith("update:") || entry.startsWith("insert:"))).toBe(false);
   });
 
   it("keeps a key clear working under an invalid configuration without creating an epoch row", async () => {

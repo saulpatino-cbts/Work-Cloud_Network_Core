@@ -36,7 +36,8 @@ export async function register() {
     // (every 60 s after a commit, 5 s doubling to 300 s after a failure; one
     // attempt in flight), so this replica re-fences an ack recorded under
     // another replica's configuration. An invalid configuration still
-    // withdraws the ack and records nothing. Its timers are unref'd, so they
+    // withdraws the ack (re-tokening a valid stored row) but is never
+    // recorded. Its timers are unref'd, so they
     // never hold the process open: the loop ends with the process, and no
     // shutdown listener is installed (one would suppress Node's default
     // signal exit). Never throws; logs the error class only.

@@ -313,10 +313,14 @@ describe.skipIf(!PG_ENABLED)("BYO configuration epoch against PostgreSQL (CORE #
     await storeKey("anthropic");
     await confirmAsShown();
     const ackValue = await rowValue(ACK_KEY);
-    const epochBefore = await rowValue(EPOCH_KEY);
+    const storedBefore = await epochRow();
     expect(ackValue).not.toBeNull();
+    // A form loaded under valid A before the withdrawal.
+    const { binding: formBeforeWithdrawal } = await byo.getByoAdminState();
+    expect(formBeforeWithdrawal.configEpoch).toBe(storedBefore.epoch);
 
-    // A malformed deploy epoch: the epoch row is locked, never written.
+    // A malformed deploy epoch: the invalid configuration is never recorded;
+    // the deleted ack re-tokens the stored configuration (R2).
     setConfig({ providers: A, deployEpoch: "has space" });
     const invalid = await byo.observeByoConfig();
     expect(invalid).toEqual({
@@ -326,7 +330,11 @@ describe.skipIf(!PG_ENABLED)("BYO configuration epoch against PostgreSQL (CORE #
       invalidConfiguration: "AiEngineConfigurationError",
     });
     expect(await rowValue(ACK_KEY)).toBeNull();
-    expect(await rowValue(EPOCH_KEY)).toBe(epochBefore);
+    const storedAfter = await epochRow();
+    expect(storedAfter.epoch).not.toBe(storedBefore.epoch);
+    expect(storedAfter.providers).toEqual(storedBefore.providers);
+    expect(storedAfter.deployEpoch).toBe(storedBefore.deployEpoch);
+    const epochAfterWithdrawal = await rowValue(EPOCH_KEY);
     expect(await clearAudits()).toEqual([
       expect.objectContaining({
         reason: "config-invalid",
@@ -340,13 +348,17 @@ describe.skipIf(!PG_ENABLED)("BYO configuration epoch against PostgreSQL (CORE #
     await expect(byo.getByoDataEgressAck()).rejects.toThrow("CNA_AI_CONFIG_EPOCH");
     await expect(byo.getAcknowledgedByoKeyBlob("anthropic")).rejects.toThrow("CNA_AI_CONFIG_EPOCH");
 
-    // Nothing left to withdraw: no second audit, still nothing recorded.
+    // Nothing left to withdraw: no second audit and the row is byte-identical.
     expect((await byo.observeByoConfig()).deletedAckValue).toBeNull();
     expect(await clearAudits()).toHaveLength(1);
-    expect(await rowValue(EPOCH_KEY)).toBe(epochBefore);
+    expect(await rowValue(EPOCH_KEY)).toBe(epochAfterWithdrawal);
+
+    // Back to valid A: the form loaded before the withdrawal is stale.
+    setConfig({ providers: A });
+    await expectStale(formBeforeWithdrawal);
+    expect(await rowValue(ACK_KEY)).toBeNull();
 
     // An invalid provider list in byo-api takes the same path.
-    setConfig({ providers: A });
     await confirmAsShown();
     process.env.CNA_BYO_AI_PROVIDERS = "not-json";
     const invalidProviders = await byo.observeByoConfig();
@@ -354,6 +366,14 @@ describe.skipIf(!PG_ENABLED)("BYO configuration epoch against PostgreSQL (CORE #
     expect(invalidProviders.deletedAckValue).not.toBeNull();
     expect(await rowValue(ACK_KEY)).toBeNull();
     expect((await clearAudits()).map((audit) => audit.reason)).toEqual(["config-invalid", "config-invalid"]);
+
+    // A malformed stored row is left byte-identical (nothing to re-token).
+    setConfig({ providers: A });
+    await confirmAsShown();
+    await prisma.appSetting.update({ where: { key: EPOCH_KEY }, data: { value: "{not json" } });
+    setConfig({ providers: A, deployEpoch: "has space" });
+    expect((await byo.observeByoConfig()).deletedAckValue).not.toBeNull();
+    expect(await rowValue(EPOCH_KEY)).toBe("{not json");
 
     // Back to valid A: the old consent does not come back.
     setConfig({ providers: A });

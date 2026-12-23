@@ -15,7 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   uses an atomic PostgreSQL counter, preserving each configured budget and
   failing closed when the shared store is unavailable. Bounded key admission
   and expiry cleanup prevent untrusted key churn from growing the counter
-  table without bound.
+  table without bound. Deploy the migrator before the web tier: the new web
+  image needs the additive `RateLimitCounter` table and denies rate-limited
+  actions until it exists.
 - **Azure credential saves preserve AWS credentials (CORE #313).** Single and
   bulk saves return a fixed conflict if the label belongs to an AWS credential
   in the same engagement. A conflicting bulk save leaves the entire batch unchanged.

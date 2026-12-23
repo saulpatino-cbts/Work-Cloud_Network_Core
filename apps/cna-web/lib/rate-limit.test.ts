@@ -230,7 +230,6 @@ describe("createPostgresRateLimitStore", () => {
       [],
       [{ nowMs: BigInt(1_800_000_000_000), attempts: null }],
       [{ count: 0 }],
-      [{ nowMs: BigInt(1_800_000_000_000) }],
       [{ count: 1 }],
     ]);
     const store = createPostgresRateLimitStore(async () => sql);
@@ -262,7 +261,6 @@ describe("createPostgresRateLimitStore", () => {
       [],
       [{ nowMs: BigInt(1_800_000_000_000), attempts: null }],
       [{ count: 0 }],
-      [{ nowMs: BigInt(1_800_000_000_000) }],
       [{ count: 1 }],
     ]);
     const store = createPostgresRateLimitStore(async () => sql);
@@ -300,7 +298,7 @@ describe("createPostgresRateLimitStore", () => {
   });
 
   it("keeps the rolling attempt history inside the caller's window", async () => {
-    const { sql } = fakeSql([
+    const { sql, capturedQueries } = fakeSql([
       [],
       [{ nowMs: BigInt(10_000), attempts: [BigInt(5_000)] }],
       [{ count: 2 }],
@@ -314,6 +312,34 @@ describe("createPostgresRateLimitStore", () => {
       reserved: false,
       maxKeys: 1,
     })).toBe(2);
+    const sqlText = capturedQueries.map(([strings]) => strings.join("$")).join("\n");
+    expect(sqlText).toContain('UPDATE "RateLimitCounter"');
+    expect(sqlText).not.toContain("INSERT");
+  });
+
+  it("never re-creates a live key whose row was pruned in flight without the cap check", async () => {
+    // F1: the key was live when read, then expired and was pruned before the
+    // write. The UPDATE finds nothing, so it goes through locked admission.
+    const { sql, capturedQueries } = fakeSql([
+      [],
+      [{ nowMs: BigInt(10_000), attempts: [BigInt(9_999)] }],
+      [],
+      [],
+      [{ nowMs: BigInt(10_001), attempts: null }],
+      [{ count: 1 }],
+    ]);
+    const store = createPostgresRateLimitStore(async () => sql);
+    expect(await store.increment({
+      action: "a",
+      keyHash: "edge",
+      windowMs: 1_000,
+      limit: 5,
+      reserved: false,
+      maxKeys: 1,
+    })).toBeNull();
+    const sqlText = capturedQueries.map(([strings]) => strings.join("$")).join("\n");
+    expect(sqlText).toContain('UPDATE "RateLimitCounter"');
+    expect(sqlText).not.toContain("INSERT");
   });
 
   it("timestamps a new key after waiting for the action admission lock", async () => {
@@ -323,7 +349,6 @@ describe("createPostgresRateLimitStore", () => {
       [],
       [{ nowMs: BigInt(20_000), attempts: null }],
       [{ count: 0 }],
-      [{ nowMs: BigInt(20_000) }],
       [{ count: 1 }],
     ]);
     const store = createPostgresRateLimitStore(async () => sql);
@@ -359,9 +384,15 @@ describe("createPostgresRateLimitStore", () => {
       reserved: false,
       maxKeys: 1,
     })).toBeNull();
-    expect(capturedQueries.some(([query]) =>
-      query.join("").includes("pg_advisory_xact_lock"),
-    )).toBe(true);
+    const lockValues = capturedQueries
+      .filter(([query]) => query.join("").includes("pg_advisory_xact_lock"))
+      .map(([, values]) => values[0]);
+    // Per-key lock first, then the action lock, then the reread.
+    expect(lockValues).toEqual([JSON.stringify(["a", "expired", 1_000]), "a"]);
+    const actionLockAt = capturedQueries.findIndex(
+      ([query, values]) => query.join("").includes("pg_advisory_xact_lock") && values[0] === "a",
+    );
+    expect(capturedQueries[actionLockAt + 1][0].join("")).toContain("LEFT JOIN");
     expect(capturedQueries.some(([query]) =>
       query.join("").includes('INSERT INTO "RateLimitCounter"'),
     )).toBe(false);

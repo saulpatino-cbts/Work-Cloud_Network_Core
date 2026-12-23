@@ -235,54 +235,10 @@ export function createPostgresRateLimitStore(getSql: () => Promise<RateLimitSql>
       const sql = await getSql();
       return sql.$transaction(
         async (transaction) => {
-          const lockKey = JSON.stringify([action, keyHash, windowMs]);
-          await transaction.$queryRaw`
-            SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`;
+          type CounterState = { nowMs: number; stored: boolean; activeAttempts: number[] };
 
-          const state = await transaction.$queryRaw<
-            Array<{ nowMs: bigint | number | string; attempts: bigint[] | string[] | null }>
-          >`
-            WITH clock AS (
-              SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint AS "nowMs"
-            )
-            SELECT clock."nowMs", counter."attempts"
-              FROM clock
-              LEFT JOIN "RateLimitCounter" AS counter
-                ON counter."action" = ${action}
-               AND counter."keyHash" = ${keyHash}
-               AND counter."windowMs" = ${windowMs}::int`;
-          if (state.length !== 1) throw new Error("Invalid rate-limit counter state");
-
-          let nowMs = Number(state[0].nowMs);
-          if (!Number.isSafeInteger(nowMs)) throw new Error("Invalid rate-limit database clock");
-          let storedAttempts = state[0].attempts;
-          if (storedAttempts !== null && !Array.isArray(storedAttempts)) {
-            throw new Error("Invalid rate-limit attempt history");
-          }
-          let timestamps = (storedAttempts ?? []).map(Number);
-          if (timestamps.some((timestamp) => !Number.isSafeInteger(timestamp))) {
-            throw new Error("Invalid rate-limit attempt history");
-          }
-          let activeAttempts = timestamps.filter(
-            (timestamp) => timestamp <= nowMs && nowMs - timestamp < windowMs,
-          );
-          if (activeAttempts.length >= limit) return activeAttempts.length + 1;
-
-          if (storedAttempts === null || activeAttempts.length === 0) {
-            // Serialize new keys and renewals whose expired row may be pruned
-            // while this transaction is waiting for the action lock.
-            await transaction.$queryRaw`
-              SELECT pg_advisory_xact_lock(hashtextextended(${action}, 0))`;
-            await transaction.$executeRaw`
-              DELETE FROM "RateLimitCounter"
-               WHERE ctid = ANY(ARRAY(
-                 SELECT ctid FROM "RateLimitCounter"
-                  WHERE "action" = ${action}
-                    AND "expiresAt" <= floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint
-                  LIMIT ${RATE_LIMIT_CLEANUP_BATCH_SIZE}::int
-               ))`;
-
-            const admissionState = await transaction.$queryRaw<
+          const readState = async (): Promise<CounterState> => {
+            const state = await transaction.$queryRaw<
               Array<{ nowMs: bigint | number | string; attempts: bigint[] | string[] | null }>
             >`
               WITH clock AS (
@@ -294,47 +250,88 @@ export function createPostgresRateLimitStore(getSql: () => Promise<RateLimitSql>
                   ON counter."action" = ${action}
                  AND counter."keyHash" = ${keyHash}
                  AND counter."windowMs" = ${windowMs}::int`;
-            if (admissionState.length !== 1) throw new Error("Invalid rate-limit counter state");
-            nowMs = Number(admissionState[0].nowMs);
+            if (state.length !== 1) throw new Error("Invalid rate-limit counter state");
+            const nowMs = Number(state[0].nowMs);
             if (!Number.isSafeInteger(nowMs)) throw new Error("Invalid rate-limit database clock");
-            storedAttempts = admissionState[0].attempts;
+            const storedAttempts = state[0].attempts;
             if (storedAttempts !== null && !Array.isArray(storedAttempts)) {
               throw new Error("Invalid rate-limit attempt history");
             }
-            timestamps = (storedAttempts ?? []).map(Number);
+            const timestamps = (storedAttempts ?? []).map(Number);
             if (timestamps.some((timestamp) => !Number.isSafeInteger(timestamp))) {
               throw new Error("Invalid rate-limit attempt history");
             }
-            activeAttempts = timestamps.filter(
-              (timestamp) => timestamp <= nowMs && nowMs - timestamp < windowMs,
-            );
-            if (activeAttempts.length >= limit) return activeAttempts.length + 1;
+            return {
+              nowMs,
+              stored: storedAttempts !== null,
+              activeAttempts: timestamps.filter(
+                (timestamp) => timestamp <= nowMs && nowMs - timestamp < windowMs,
+              ),
+            };
+          };
 
-            if (storedAttempts === null) {
-              const maxRows = maxKeys + (reserved ? MAX_RATE_LIMIT_RESERVED_KEYS : 0);
-              const rows = await transaction.$queryRaw<Array<{ count: bigint | number | string }>>`
-                SELECT count(*) AS "count" FROM (
-                  SELECT 1 FROM "RateLimitCounter"
-                   WHERE "action" = ${action}
-                   LIMIT ${maxRows}::int
-                ) AS capped`;
-              if (rows.length !== 1 || !Number.isSafeInteger(Number(rows[0]?.count))) {
-                throw new Error("Invalid rate-limit key count");
-              }
-              if (Number(rows[0]?.count) >= maxRows) return null;
-            }
+          const encode = (attempts: number[]) => JSON.stringify(attempts.map(String));
 
-            const admissionClock = await transaction.$queryRaw<
-              Array<{ nowMs: bigint | number | string }>
-            >`
-              SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint AS "nowMs"`;
-            if (admissionClock.length !== 1) throw new Error("Invalid rate-limit database clock");
-            nowMs = Number(admissionClock[0].nowMs);
-            if (!Number.isSafeInteger(nowMs)) throw new Error("Invalid rate-limit database clock");
+          const lockKey = JSON.stringify([action, keyHash, windowMs]);
+          await transaction.$queryRaw`
+            SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`;
+
+          let state = await readState();
+          if (state.activeAttempts.length >= limit) return state.activeAttempts.length + 1;
+
+          if (state.stored && state.activeAttempts.length > 0) {
+            // Renewing a live row never adds one, so it skips the action lock.
+            // UPDATE only: if cleanup removed the row in flight, nothing is
+            // re-created here; the locked admission path below decides it.
+            const nextAttempts = [...state.activeAttempts, state.nowMs];
+            const updated = await transaction.$queryRaw<Array<{ count: number }>>`
+              UPDATE "RateLimitCounter"
+                 SET "attempts" = ARRAY(
+                       SELECT item.value::bigint
+                         FROM jsonb_array_elements_text(${encode(nextAttempts)}::jsonb) AS item(value)
+                     ),
+                     "expiresAt" = ${state.nowMs + windowMs}::bigint
+               WHERE "action" = ${action}
+                 AND "keyHash" = ${keyHash}
+                 AND "windowMs" = ${windowMs}::int
+              RETURNING cardinality("attempts") AS "count"`;
+            if (updated.length === 1) return Number(updated[0].count);
           }
 
-          const nextAttempts = [...activeAttempts, nowMs];
-          const encodedAttempts = JSON.stringify(nextAttempts.map(String));
+          // New keys, expired renewals and rows pruned in flight are admitted
+          // one at a time per action, so concurrent admissions cannot race
+          // past the cap. Only this path inserts.
+          await transaction.$queryRaw`
+            SELECT pg_advisory_xact_lock(hashtextextended(${action}, 0))`;
+          await transaction.$executeRaw`
+            DELETE FROM "RateLimitCounter"
+             WHERE ctid = ANY(ARRAY(
+               SELECT ctid FROM "RateLimitCounter"
+                WHERE "action" = ${action}
+                  AND "expiresAt" <= floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint
+                LIMIT ${RATE_LIMIT_CLEANUP_BATCH_SIZE}::int
+             ))`;
+
+          // Reread after waiting for the lock: the row may be gone, and the
+          // attempt is timestamped when it is admitted, not when it queued.
+          state = await readState();
+          if (state.activeAttempts.length >= limit) return state.activeAttempts.length + 1;
+
+          if (!state.stored) {
+            const maxRows = maxKeys + (reserved ? MAX_RATE_LIMIT_RESERVED_KEYS : 0);
+            const rows = await transaction.$queryRaw<Array<{ count: bigint | number | string }>>`
+              SELECT count(*) AS "count" FROM (
+                SELECT 1 FROM "RateLimitCounter"
+                 WHERE "action" = ${action}
+                 LIMIT ${maxRows}::int
+              ) AS capped`;
+            if (rows.length !== 1 || !Number.isSafeInteger(Number(rows[0]?.count))) {
+              throw new Error("Invalid rate-limit key count");
+            }
+            if (Number(rows[0]?.count) >= maxRows) return null;
+          }
+
+          const nextAttempts = [...state.activeAttempts, state.nowMs];
           const inserted = await transaction.$queryRaw<Array<{ count: number }>>`
             INSERT INTO "RateLimitCounter" ("action", "keyHash", "windowMs", "attempts", "expiresAt")
             VALUES (
@@ -343,9 +340,9 @@ export function createPostgresRateLimitStore(getSql: () => Promise<RateLimitSql>
               ${windowMs}::int,
               ARRAY(
                 SELECT item.value::bigint
-                  FROM jsonb_array_elements_text(${encodedAttempts}::jsonb) AS item(value)
+                  FROM jsonb_array_elements_text(${encode(nextAttempts)}::jsonb) AS item(value)
               ),
-              ${nowMs + windowMs}::bigint
+              ${state.nowMs + windowMs}::bigint
             )
             ON CONFLICT ("action", "keyHash", "windowMs")
             DO UPDATE SET

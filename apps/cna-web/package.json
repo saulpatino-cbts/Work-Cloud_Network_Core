@@ -29,7 +29,7 @@
     "brace-expansion@^5.0.5": "5.0.12",
     "minimatch@^10": "11.0.12",
     "minimatch@^11": "11.0.12",
-    "postcss-selector-parser": "^7.1.6",
+    "postcss-selector-parser": "^7.1.8",
     "deepmerge-ts": "^8.0.1",
     "browserslist": "^4.29.0",
     "baseline-browser-mapping": "^2.11.0",

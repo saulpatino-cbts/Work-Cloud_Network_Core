@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 import { PrismaClient } from "@prisma/client";
 import { afterAll, describe, expect, it } from "vitest";
@@ -83,4 +83,50 @@ describe.skipIf(!disposableDatabaseUrl)("PostgreSQL rate-limit store integration
     },
     15_000
   );
+
+  it("reclaims expired capacity before admitting a new caller without evicting live buckets", async () => {
+    const client = createTestClient();
+    const store = createPostgresRateLimitStore(client, { maxKeysPerNamespace: 2, cleanupBatch: 1 });
+    const namespace = `integration-${randomUUID()}`;
+    const windowMs = 60_000;
+    const liveKey = "synthetic-live";
+    const hash = (key: string) => createHash("sha256").update(key).digest("hex");
+    const now = Date.now();
+    const expiredHit = new Date(now - 2 * windowMs);
+    await client.rateLimitBucket.createMany({
+      data: [
+        { namespace, keyHash: hash(liveKey), windowMs, hits: [new Date(now)], expiresAt: new Date(now + windowMs) },
+        { namespace, keyHash: hash("synthetic-expired"), windowMs, hits: [expiredHit], expiresAt: new Date(now - windowMs) },
+      ],
+    });
+
+    try {
+      expect(await store.check(namespace, "synthetic-new", 1, windowMs, false)).toBe(true);
+      expect(await store.check(namespace, liveKey, 1, windowMs, false)).toBe(false);
+      expect(await store.check(namespace, "synthetic-overflow", 1, windowMs, false)).toBe(false);
+    } finally {
+      await client.rateLimitBucket.deleteMany({ where: { namespace } });
+    }
+  });
+
+  it("cancels a check that cannot acquire the bucket lock", async () => {
+    const holder = createTestClient();
+    const store = createPostgresRateLimitStore(createTestClient());
+    const namespace = `integration-${randomUUID()}`;
+    const key = "synthetic-locked";
+    const windowMs = 60_000;
+
+    try {
+      expect(await store.check(namespace, key, 2, windowMs, false)).toBe(true);
+      await holder.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT 1 FROM "RateLimitBucket" WHERE "namespace" = ${namespace} FOR UPDATE`;
+        await expect(store.check(namespace, key, 2, windowMs, false)).rejects.toMatchObject({
+          meta: { code: "55P03" },
+        });
+      });
+      expect(await store.check(namespace, key, 2, windowMs, false)).toBe(true);
+    } finally {
+      await store.reset(namespace, key);
+    }
+  });
 });

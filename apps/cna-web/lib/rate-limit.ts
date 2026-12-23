@@ -10,11 +10,12 @@
 //    "RateLimitBucket", one row per (action, key, window), and every replica decides
 // against the same row:
 //
-//  - ONE statement per check. An INSERT ... ON CONFLICT DO UPDATE ... WHERE
-//    ... RETURNING both decides and records the hit. Concurrent callers for
+//  - An INSERT ... ON CONFLICT DO UPDATE ... WHERE ... RETURNING both
+//    decides and records the hit. Concurrent callers for
 //    the same key serialize on the row lock, and under READ COMMITTED the
 //    conflict WHERE is re-evaluated against the latest row version, so the
-//    decision is atomic across replicas without an explicit transaction.
+//    decision is atomic across replicas. The transaction bounds database wait
+//    times and can reclaim an expired batch before retrying capped admission.
 //  - ONE clock. Every timestamp is the database's `now()`; application clocks
 //    are ignored, so replicas whose clocks disagree still share one window.
 //  - Sliding log, exactly as before: the row holds the hit times inside the
@@ -66,7 +67,7 @@
 
 import { createHash } from "node:crypto";
 
-import { Prisma, type PrismaClient } from "@prisma/client";
+import { Prisma, PrismaClient } from "@prisma/client";
 
 /** Most distinct stored keys one action may hold at once (a soft bound; see the header). */
 export const MAX_RATE_LIMIT_KEYS = 10_000;
@@ -85,6 +86,11 @@ const SWEEP_LOG_ACTION = "rate-limit.sweep";
 
 /** Shape a logged error code must have; anything else is not logged. */
 const SAFE_ERROR_CODE = /^[A-Z0-9_]{1,16}$/;
+
+const LOCK_TIMEOUT = "500ms";
+const STATEMENT_TIMEOUT = "1500ms";
+const TRANSACTION_MAX_WAIT_MS = 500;
+const TRANSACTION_TIMEOUT_MS = 3_000;
 
 /** Default limit and window for `checkRateLimit`: 5 requests per 60 seconds. */
 const DEFAULT_LIMIT = 5;
@@ -132,8 +138,7 @@ export interface PostgresRateLimitStoreOptions {
   cleanupBatch?: number;
 }
 
-/** The only client surface the store uses: bound-parameter raw queries. */
-export type RateLimitSqlClient = Pick<PrismaClient, "$queryRaw" | "$executeRaw">;
+type RateLimitSqlClient = Pick<PrismaClient, "$transaction">;
 
 let lastStoreErrorLogAt = Number.NEGATIVE_INFINITY;
 
@@ -159,8 +164,8 @@ function hashKey(key: string): string {
 }
 
 /**
- * The shared PostgreSQL store. Works with any PrismaClient (or transaction
- * client) whose database has the "RateLimitBucket" table, so an integration
+ * The shared PostgreSQL store. Works with any PrismaClient whose database
+ * has the "RateLimitBucket" table, so an integration
  * test can run two instances against one database. Every statement is a
  * `Prisma.sql` template with bound parameters — never an unsafe raw query.
  */
@@ -173,19 +178,36 @@ export function createPostgresRateLimitStore(
   const cleanupBatch = opts.cleanupBatch ?? RATE_LIMIT_CLEANUP_BATCH;
   let lastCleanupAt = Number.NEGATIVE_INFINITY;
 
-  async function sweepExpired(): Promise<number> {
-    // The outer `"expiresAt" < now()` is re-evaluated against the latest row
-    // version, so a bucket another replica refreshed meanwhile is kept. An
-    // expired row holds no live hit: its expiresAt is its last allowed hit
-    // plus its own window.
-    return client.$executeRaw(Prisma.sql`
+  function bounded<T>(operation: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
+    return client.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT set_config('lock_timeout', ${LOCK_TIMEOUT}, true),
+          set_config('statement_timeout', ${STATEMENT_TIMEOUT}, true)`;
+        return operation(tx);
+      },
+      {
+        isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+        maxWait: TRANSACTION_MAX_WAIT_MS,
+        timeout: TRANSACTION_TIMEOUT_MS,
+      },
+    );
+  }
+
+  function deleteExpired(tx: Prisma.TransactionClient, namespace?: string): Promise<number> {
+    const scope = namespace === undefined ? Prisma.empty : Prisma.sql`AND "namespace" = ${namespace}`;
+    return tx.$executeRaw(Prisma.sql`
       DELETE FROM "RateLimitBucket"
       WHERE "expiresAt" < now()
         AND ctid IN (
           SELECT ctid FROM "RateLimitBucket"
-          WHERE "expiresAt" < now()
+          WHERE "expiresAt" < now() ${scope}
           LIMIT ${cleanupBatch}::int
+          FOR UPDATE SKIP LOCKED
         )`);
+  }
+
+  function sweepExpired(): Promise<number> {
+    return bounded((tx) => deleteExpired(tx));
   }
 
   /** Fire-and-forget, at most once per cleanupIntervalMs; never awaited by a caller. */
@@ -203,22 +225,27 @@ export function createPostgresRateLimitStore(
       // the comparisons so a just-written hit is never "in the future".
       const nowMs = Prisma.sql`now()::timestamptz(3)`;
       const window = Prisma.sql`(${windowMs}::double precision * interval '1 millisecond')`;
-      const rows = await client.$queryRaw<{ allowed: number }[]>(Prisma.sql`
+      const allowed = await bounded(async (tx) => {
+        const attempt = async () => {
+          const [result] = await tx.$queryRaw<{ allowed: boolean; capped: boolean }[]>(Prisma.sql`
+        WITH admission AS (
+          SELECT ${reserved}::boolean
+            OR EXISTS (
+              SELECT 1 FROM "RateLimitBucket"
+              WHERE "namespace" = ${namespace}::text AND "keyHash" = ${keyHash}::text
+                AND "windowMs" = ${windowMs}::int
+            )
+            OR (
+              SELECT count(*) FROM (
+                SELECT 1 FROM "RateLimitBucket"
+                WHERE "namespace" = ${namespace}::text
+                LIMIT ${maxKeys}::int
+              ) AS buckets
+            ) < ${maxKeys}::int AS admitted
+        ), recorded AS (
         INSERT INTO "RateLimitBucket" ("namespace", "keyHash", "windowMs", "hits", "noticed", "expiresAt")
         SELECT ${namespace}::text, ${keyHash}::text, ${windowMs}::int, ARRAY[${nowMs}]::timestamptz(3)[], false, ${nowMs} + ${window}
-        WHERE ${reserved}::boolean
-           OR EXISTS (
-             SELECT 1 FROM "RateLimitBucket"
-             WHERE "namespace" = ${namespace}::text AND "keyHash" = ${keyHash}::text
-               AND "windowMs" = ${windowMs}::int
-           )
-           OR (
-             SELECT count(*) FROM (
-               SELECT 1 FROM "RateLimitBucket"
-               WHERE "namespace" = ${namespace}::text
-               LIMIT ${maxKeys}::int
-             ) AS live
-           ) < ${maxKeys}::int
+        FROM admission WHERE admitted
         ON CONFLICT ("namespace", "keyHash", "windowMs") DO UPDATE SET
           "hits" = array_append(ARRAY(
             SELECT h FROM unnest("RateLimitBucket"."hits") AS h
@@ -231,27 +258,37 @@ export function createPostgresRateLimitStore(
           SELECT count(*) FROM unnest("RateLimitBucket"."hits") AS h
           WHERE h > ${nowMs} - ${window}
         ) < ${limit}::double precision
-        RETURNING 1 AS allowed`);
+        RETURNING 1
+        )
+        SELECT EXISTS (SELECT 1 FROM recorded) AS allowed, NOT admitted AS capped FROM admission`);
+          return result;
+        };
+        const result = await attempt();
+        if (result?.capped && (await deleteExpired(tx, namespace)) > 0) {
+          return (await attempt())?.allowed === true;
+        }
+        return result?.allowed === true;
+      });
       maybeSweep();
-      return rows.length > 0;
+      return allowed;
     },
 
     async consumeNotice(namespace, key, windowMs) {
       const keyHash = hashKey(key);
-      const rows = await client.$queryRaw<{ noticed: number }[]>(Prisma.sql`
+      const rows = await bounded((tx) => tx.$queryRaw<{ noticed: number }[]>(Prisma.sql`
         UPDATE "RateLimitBucket" SET "noticed" = true
         WHERE "namespace" = ${namespace}::text AND "keyHash" = ${keyHash}::text
           AND "windowMs" = ${windowMs}::int
           AND "noticed" = false AND "expiresAt" > now()
-        RETURNING 1 AS noticed`);
+        RETURNING 1 AS noticed`));
       return rows.length > 0;
     },
 
     async reset(namespace, key) {
       const keyHash = hashKey(key);
-      await client.$executeRaw(Prisma.sql`
+      await bounded((tx) => tx.$executeRaw(Prisma.sql`
         DELETE FROM "RateLimitBucket"
-        WHERE "namespace" = ${namespace}::text AND "keyHash" = ${keyHash}::text`);
+        WHERE "namespace" = ${namespace}::text AND "keyHash" = ${keyHash}::text`));
     },
 
     sweepExpired,
@@ -262,11 +299,11 @@ let defaultStore: RateLimitStore | null = null;
 let activeStore: RateLimitStore | null = null;
 
 /** The installed store, or the PostgreSQL store on first use. */
-async function store(): Promise<RateLimitStore> {
+function store(): RateLimitStore {
   if (activeStore) return activeStore;
-  if (defaultStore) return defaultStore;
-  const { prisma } = await import("@/lib/prisma");
-  defaultStore ??= createPostgresRateLimitStore(prisma);
+  // Keep the limiter off the application pool and let only logStoreError
+  // report its failures. The shared Prisma client logs errors automatically.
+  defaultStore ??= createPostgresRateLimitStore(new PrismaClient({ log: [] }));
   return defaultStore;
 }
 
@@ -301,7 +338,7 @@ export async function checkRateLimit(
     return false;
   }
   try {
-    return await (await store()).check(actionName, userId, limit, windowMs, options.reserved === true);
+    return await store().check(actionName, userId, limit, windowMs, options.reserved === true);
   } catch (error) {
     logStoreError(actionName, error);
     return false;
@@ -322,7 +359,7 @@ export async function consumeRateLimitNotice(
 ): Promise<boolean> {
   if (!Number.isSafeInteger(windowMs) || windowMs <= 0) return false;
   try {
-    return await (await store()).consumeNotice(actionName, userId, windowMs);
+    return await store().consumeNotice(actionName, userId, windowMs);
   } catch (error) {
     logStoreError(actionName, error);
     return false;
@@ -339,7 +376,7 @@ export async function consumeRateLimitNotice(
  */
 export async function resetRateLimit(userId: string, actionName: string): Promise<void> {
   try {
-    await (await store()).reset(actionName, userId);
+    await store().reset(actionName, userId);
   } catch (error) {
     logStoreError(actionName, error);
   }

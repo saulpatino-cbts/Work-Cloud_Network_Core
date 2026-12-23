@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Web replicas share rate-limit budgets (CORE #314).** PostgreSQL now
+  enforces the same sliding-window limits across all updated web replicas.
+  Rate-limited requests are refused if the store is unavailable. Apply the
+  additive migration before rolling out the web image; older images can
+  still run against the migrated database.
+
 - **Web npm audit clean again (CORE #335).** The lockfile moves the transitive
   `es-toolkit` (via `recharts`) from 1.47.1 to 1.54.0, past the high advisory
   GHSA-mc5p-3gj7-h877 (`>=1.26.0 <1.53.1`), and the `postcss-selector-parser`

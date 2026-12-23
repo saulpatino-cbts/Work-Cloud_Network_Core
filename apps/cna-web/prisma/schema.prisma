@@ -166,6 +166,35 @@ model AuditEvent {
   @@index([action, createdAt])
 }
 
+// ─── Rate limiting ───────────────────────────────────────────────────────────
+
+// CORE #314: the shared counter behind `lib/rate-limit.ts`. One row per
+// (action name, key), so every web replica spends the same budget instead of
+// each holding its own — before this the budget was multiplied by the replica
+// count.
+//
+// Read and written only through raw, bound-parameter statements in
+// `lib/rate-limit.ts`, each decision one atomic INSERT ... ON CONFLICT
+// against the database clock. `keyHash` is sha256 of the key, never the key:
+// keys include client addresses. `hits` is the sliding log of allowed attempts
+// inside the window. `expiresAt` is the last allowed hit plus that row's OWN
+// window, so an expired row holds no live hit and a throttled background sweep
+// deletes such rows in bounded batches.
+//
+// EPHEMERAL. Deleting every row only resets budgets; nothing else reads it.
+model RateLimitBucket {
+  namespace String
+  keyHash   String
+  windowMs  Int
+  hits      DateTime[] @db.Timestamptz(3)
+  noticed   Boolean    @default(false)
+  expiresAt DateTime   @db.Timestamptz(3)
+
+  @@id([namespace, keyHash, windowMs])
+  @@index([expiresAt])
+  @@index([namespace, expiresAt])
+}
+
 // ─── Engagements ──────────────────────────────────────────────────────────────
 
 model Engagement {

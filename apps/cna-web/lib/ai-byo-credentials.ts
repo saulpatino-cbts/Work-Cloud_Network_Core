@@ -211,8 +211,14 @@ export async function clearByoApiKey(provider: ByoProvider): Promise<ByoKeyChang
  * configEpoch, a malformed ack). A read validates an ack only against an epoch
  * row it saw equal to the current configuration in the same query as the ack
  * and key blobs; otherwise it observes and refuses that read. Every process
- * observes at startup and retries in the background until one observation
- * commits, in every mode including saas (startByoConfigObservation()).
+ * observes at startup and then every 60 s for its whole life (backing off
+ * 5 s doubling to 300 s after a failure), in every mode including saas
+ * (startByoConfigObservation()), so a replica re-fences an ack recorded by a
+ * replica with another configuration within about a minute. An invalid
+ * configuration (CNA_BYO_AI_PROVIDERS in byo-api, CNA_AI_CONFIG_EPOCH in any
+ * mode) records nothing and mints nothing, but the observation still deletes
+ * the ack (audited as config-invalid); requests and confirmations keep
+ * refusing with the configuration error.
  * Lock order everywhere: epoch row -> key rows -> ack row. Keep in sync with
  * apps/cna-api/routers/chat.py; both test suites load
  * tests/fixtures/byo_config_epoch_vectors.json.
@@ -426,6 +432,8 @@ function ackedProviderList(ackValue: string | null | undefined): string[] | null
 export const ACK_WITHDRAWN_BY_PROVIDER_CHANGE = "provider-change";
 export const ACK_WITHDRAWN_BY_BYO_DISABLED = "byo-disabled";
 export const ACK_WITHDRAWN_BY_CONFIG_EPOCH = "config-epoch-change";
+/** Withdrawn because the configuration in force is invalid (PR #332 review, F2). */
+export const ACK_WITHDRAWN_BY_CONFIG_INVALID = "config-invalid";
 /** Actor role recorded when the system, not an admin, withdrew the ack. */
 export const SYSTEM_AUDIT_ROLE = "system";
 /** Upper bound on the startup observation, so an unreachable database cannot delay boot. */
@@ -443,6 +451,8 @@ export const BYO_ACK_TRANSACTION_TIMEOUT_MS = 10_000;
 /** Background observation retry (CORE #318, R6): 5 s doubling, capped at 300 s. */
 export const BYO_OBSERVE_RETRY_INITIAL_MS = 5_000;
 export const BYO_OBSERVE_RETRY_MAX_MS = 300_000;
+/** Steady-state re-observation after a committed one (PR #332 review, F3). */
+export const BYO_OBSERVE_REOBSERVE_INTERVAL_MS = 60_000;
 
 type Tx = Prisma.TransactionClient;
 
@@ -503,13 +513,36 @@ async function mintConfigEpochInTx(tx: Tx, current: ByoConfig | null): Promise<v
 }
 
 export type ByoConfigObservation = {
-  /** The stored epoch token after this observation. */
-  epoch: string;
+  /** The stored epoch token after this observation; null for an invalid configuration. */
+  epoch: string | null;
   /** Whether the stored configuration differed and a new token was minted. */
   changed: boolean;
   /** The ack row deleted because it was not bound to `epoch`, or null. */
   deletedAckValue: string | null;
+  /**
+   * Set (to the error class name) when the configuration in force is invalid:
+   * the observation only withdrew the ack and recorded nothing (F2).
+   */
+  invalidConfiguration?: string;
 };
+
+/** Deletes the ack row if it still holds `ackValue`; returns the deleted value. */
+async function deleteAckRowInTx(tx: Tx, ackValue: string): Promise<string | null> {
+  const deleted = await tx.$queryRaw<Array<{ value: string }>>`DELETE FROM "AppSetting" WHERE key = ${BYO_DATA_EGRESS_ACK_KEY} AND value = ${ackValue} RETURNING value`;
+  return deleted[0]?.value ?? null;
+}
+
+/**
+ * Invalid configuration (PR #332 review, F2): under the same lock order
+ * (epoch row FOR UPDATE when it exists, then the ack row), delete the ack and
+ * nothing else. The epoch row is never inserted or updated and no token is
+ * minted: there is no valid configuration to record.
+ */
+async function withdrawAckForInvalidConfigInTx(tx: Tx): Promise<string | null> {
+  await lockConfigEpochRow(tx);
+  const ack = await lockAckRow(tx);
+  return ack ? deleteAckRowInTx(tx, ack.value) : null;
+}
 
 async function observeByoConfigInTx(tx: Tx, current: ByoConfig): Promise<ByoConfigObservation> {
   await insertConfigEpochIfAbsent(tx, current);
@@ -529,8 +562,7 @@ async function observeByoConfigInTx(tx: Tx, current: ByoConfig): Promise<ByoConf
   let deletedAckValue: string | null = null;
   const ack = await lockAckRow(tx);
   if (ack && !ackBoundToEpoch(ackConfigEpochOf(ack.value), epoch)) {
-    const deleted = await tx.$queryRaw<Array<{ value: string }>>`DELETE FROM "AppSetting" WHERE key = ${BYO_DATA_EGRESS_ACK_KEY} AND value = ${ack.value} RETURNING value`;
-    deletedAckValue = deleted[0]?.value ?? null;
+    deletedAckValue = await deleteAckRowInTx(tx, ack.value);
   }
   return { epoch, changed, deletedAckValue };
 }
@@ -552,33 +584,57 @@ export function byoAckWithdrawalReason(deletedAckValue: string, currentProviders
  * transaction under the epoch row lock: insert the row on first run, mint a
  * fresh token when the stored configuration differs, and delete an ack not
  * bound to the resulting token. After commit, a deletion is audited once as
- * `ai.byo-egress-ack.clear` with a system actor (best effort). An invalid
- * CNA_BYO_AI_PROVIDERS or CNA_AI_CONFIG_EPOCH throws before any database
- * access: no write at all (R7).
+ * `ai.byo-egress-ack.clear` with a system actor (best effort).
+ *
+ * An invalid CNA_BYO_AI_PROVIDERS (byo-api) or CNA_AI_CONFIG_EPOCH (any mode)
+ * records nothing (R7) but still withdraws consent durably (PR #332 review,
+ * F2): one transaction deletes the ack, a deletion is audited with reason
+ * `config-invalid`, and the result carries `invalidConfiguration` and a null
+ * epoch. That committed transaction is a successful observation.
  */
 export async function observeByoConfig(): Promise<ByoConfigObservation> {
-  const current = currentByoConfig();
+  let current: ByoConfig;
+  try {
+    current = currentByoConfig();
+  } catch (error) {
+    if (!(error instanceof AiEngineConfigurationError)) throw error;
+    const deletedAckValue = await runByoTransaction(withdrawAckForInvalidConfigInTx);
+    if (deletedAckValue !== null) await auditSystemWithdrawal(deletedAckValue, ACK_WITHDRAWN_BY_CONFIG_INVALID, []);
+    return { epoch: null, changed: false, deletedAckValue, invalidConfiguration: errorClassName(error) };
+  }
   const result = await runByoTransaction((tx) => observeByoConfigInTx(tx, current));
   if (result.deletedAckValue !== null) {
-    const reason = byoAckWithdrawalReason(result.deletedAckValue, current.providers);
-    console.warn(`[byo-ack] data-egress acknowledgement withdrawn (${reason})`);
-    // Same audit action as an admin clear or a key change (R-2), with a system
-    // actor. Provider ids are not secret. recordAuditEvent never throws.
-    await recordAuditEvent({
-      action: "ai.byo-egress-ack.clear",
-      actorId: null,
-      actorEmail: null,
-      actorRole: SYSTEM_AUDIT_ROLE,
-      targetType: "AppSetting",
-      targetId: BYO_DATA_EGRESS_ACK_KEY,
-      metadata: {
-        reason,
-        previousProviders: (ackedProviderList(result.deletedAckValue) ?? []).join(","),
-        currentProviders: current.providers.join(","),
-      },
-    });
+    await auditSystemWithdrawal(
+      result.deletedAckValue,
+      byoAckWithdrawalReason(result.deletedAckValue, current.providers),
+      current.providers,
+    );
   }
   return result;
+}
+
+/** Logs and audits (best effort) one committed system withdrawal. */
+async function auditSystemWithdrawal(
+  deletedAckValue: string,
+  reason: string,
+  currentProviders: readonly string[],
+): Promise<void> {
+  console.warn(`[byo-ack] data-egress acknowledgement withdrawn (${reason})`);
+  // Same audit action as an admin clear or a key change (R-2), with a system
+  // actor. Provider ids are not secret. recordAuditEvent never throws.
+  await recordAuditEvent({
+    action: "ai.byo-egress-ack.clear",
+    actorId: null,
+    actorEmail: null,
+    actorRole: SYSTEM_AUDIT_ROLE,
+    targetType: "AppSetting",
+    targetId: BYO_DATA_EGRESS_ACK_KEY,
+    metadata: {
+      reason,
+      previousProviders: (ackedProviderList(deletedAckValue) ?? []).join(","),
+      currentProviders: currentProviders.join(","),
+    },
+  });
 }
 
 function errorClassName(error: unknown): string {
@@ -589,44 +645,58 @@ export type ByoConfigObserver = {
   /**
    * Runs (or joins) the observation, bounded by `timeoutMs`; never throws. A
    * timeout abandons the wait, not the attempt, and never starts a second one.
+   * Returns true at once after the first committed observation.
    */
   start(timeoutMs?: number): Promise<boolean>;
   /**
-   * Cancels any pending retry. Used by tests: in a process the retry timers
+   * Cancels any pending attempt timer. Used by tests: in a process the timers
    * are unref'd and never hold it open, so the loop simply ends with the
    * process and no shutdown hook calls this.
    */
   stop(): void;
+  /** At least one observation has committed in this process. */
   readonly observed: boolean;
 };
 
+function invalidConfigurationOf(result: unknown): string | null {
+  if (typeof result !== "object" || result === null) return null;
+  const value = (result as { invalidConfiguration?: unknown }).invalidConfiguration;
+  return typeof value === "string" ? value : null;
+}
+
 /**
- * Per-process observation loop (CORE #318, R6): at most one attempt in flight,
- * each awaited to completion (the transaction timeouts bound it); after a
- * failure, a retry on an unref'd timer with backoff 5 s doubling to 300 s,
- * until one observation commits. The timers never keep the process alive, so
- * the loop ends with the process; no SIGTERM/SIGINT listener is installed,
- * because adding one would suppress Node's default exit on that signal. An
- * invalid configuration is fixed for the life of the process, so it is logged
- * once and not retried (it writes nothing anyway, R7). Logs error class names
- * only.
+ * Per-process observation loop (CORE #318, R6; PR #332 review, F3), in every
+ * mode and for the life of the process: at most one attempt in flight, each
+ * awaited to completion (the transaction timeouts bound it). After a committed
+ * observation the next runs BYO_OBSERVE_REOBSERVE_INTERVAL_MS (60 s) later, so
+ * this replica re-fences an ack another replica recorded under a different
+ * configuration (for example a saas replica after an overlapping byo-api one).
+ * After a failure the next runs after a backoff of 5 s doubling to 300 s; the
+ * next success returns to the 60 s interval. An invalid configuration runs
+ * the withdraw-only observation (F2) on the same schedule and is logged once
+ * per observer (the process has one). An unchanged configuration logs
+ * nothing. The timers are unref'd and never keep the process alive, so the
+ * loop ends with the process; no SIGTERM/SIGINT listener is installed,
+ * because adding one would suppress Node's default exit on that signal. Logs
+ * error class names only.
  */
 export function createByoConfigObserver(
   observe: () => Promise<unknown> = observeByoConfig,
 ): ByoConfigObserver {
   let observed = false;
   let stopped = false;
+  let invalidLogged = false;
   let inFlight: Promise<boolean> | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let nextDelayMs = BYO_OBSERVE_RETRY_INITIAL_MS;
+  let nextBackoffMs = BYO_OBSERVE_RETRY_INITIAL_MS;
 
-  function scheduleRetry(): void {
-    if (observed || stopped || timer) return;
-    const delay = nextDelayMs;
-    nextDelayMs = Math.min(nextDelayMs * 2, BYO_OBSERVE_RETRY_MAX_MS);
+  /** Replaces any pending timer: the latest outcome decides the next attempt. */
+  function scheduleNext(delay: number): void {
+    if (stopped) return;
+    clearTimeout(timer);
     timer = setTimeout(() => {
       timer = undefined;
-      if (!observed && !stopped) void attempt();
+      if (!stopped) void attempt();
     }, delay);
     timer.unref?.();
   }
@@ -639,21 +709,26 @@ export function createByoConfigObserver(
     // inFlight (which would block every later attempt).
     const current = (async () => {
       let ok = false;
-      let retry = true;
       try {
-        await observe();
+        const result = await observe();
         ok = true;
+        const invalid = invalidConfigurationOf(result);
+        if (invalid !== null && !invalidLogged) {
+          invalidLogged = true;
+          console.warn("[byo-ack] configuration invalid; acknowledgement withdrawn, nothing recorded:", invalid);
+        }
       } catch (error) {
-        retry = !(error instanceof AiEngineConfigurationError);
-        console.warn(
-          retry
-            ? "[byo-ack] configuration observation failed, will retry:"
-            : "[byo-ack] configuration observation skipped (invalid configuration):",
-          errorClassName(error),
-        );
+        console.warn("[byo-ack] configuration observation failed, will retry:", errorClassName(error));
       }
-      if (ok) observed = true;
-      else if (retry) scheduleRetry();
+      if (ok) {
+        observed = true;
+        nextBackoffMs = BYO_OBSERVE_RETRY_INITIAL_MS;
+        scheduleNext(BYO_OBSERVE_REOBSERVE_INTERVAL_MS);
+      } else {
+        const delay = nextBackoffMs;
+        nextBackoffMs = Math.min(nextBackoffMs * 2, BYO_OBSERVE_RETRY_MAX_MS);
+        scheduleNext(delay);
+      }
       return ok;
     })();
     inFlight = current;
@@ -697,8 +772,9 @@ const processByoConfigObserver = createByoConfigObserver();
 
 /**
  * The web startup hook (instrumentation.ts), in every mode including saas:
- * observes the configuration once, bounded by `timeoutMs` and never throwing,
- * and keeps retrying in the background until one observation commits.
+ * observes the configuration, bounded by `timeoutMs` and never throwing, then
+ * keeps observing in the background for the life of the process (every 60 s
+ * after a commit, backing off after a failure).
  */
 export function startByoConfigObservation(timeoutMs: number = BYO_ACK_STARTUP_TIMEOUT_MS): Promise<boolean> {
   return processByoConfigObserver.start(timeoutMs);
@@ -739,8 +815,9 @@ async function readByoEgressSnapshot(extraFields: readonly ByoField[] = []): Pro
     ackValue = null;
     try {
       // The committed token for this configuration: a form built on it can
-      // be confirmed; the confirm re-checks everything under the lock.
-      configEpoch = (await observeByoConfig()).epoch;
+      // be confirmed; the confirm re-checks everything under the lock. The
+      // configuration was validated above, so the epoch is never null here.
+      configEpoch = (await observeByoConfig()).epoch ?? "";
     } catch (error) {
       // The ack is refused either way; the next read or the retry loop observes.
       console.warn("[byo-ack] configuration observation failed:", errorClassName(error));

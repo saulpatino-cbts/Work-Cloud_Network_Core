@@ -31,12 +31,15 @@ export async function register() {
     // CORE #318 item 1: record the BYO configuration (configuration epoch) so
     // a provider or deploy-epoch change withdraws the data-egress
     // acknowledgement even if nothing reads it before a revert. In every mode,
-    // including saas. Startup waits at most BYO_ACK_STARTUP_TIMEOUT_MS; until
-    // one observation commits, it keeps retrying in the background (one
-    // attempt in flight). Its timers are unref'd, so they never hold the
-    // process open: the loop ends with the process, and no shutdown listener
-    // is installed (one would suppress Node's default signal exit). Never
-    // throws; logs the error class only.
+    // including saas. Startup waits at most BYO_ACK_STARTUP_TIMEOUT_MS; the
+    // observation then repeats in the background for the life of the process
+    // (every 60 s after a commit, 5 s doubling to 300 s after a failure; one
+    // attempt in flight), so this replica re-fences an ack recorded under
+    // another replica's configuration. An invalid configuration still
+    // withdraws the ack and records nothing. Its timers are unref'd, so they
+    // never hold the process open: the loop ends with the process, and no
+    // shutdown listener is installed (one would suppress Node's default
+    // signal exit). Never throws; logs the error class only.
     try {
       const { startByoConfigObservation } = await import("./lib/ai-byo-credentials");
       await startByoConfigObservation();

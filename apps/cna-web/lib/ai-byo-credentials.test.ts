@@ -191,6 +191,7 @@ import { AiEngineConfigurationError, type ByoProvider } from "./ai-engine-rules"
 import {
   ACK_WITHDRAWN_BY_BYO_DISABLED,
   ACK_WITHDRAWN_BY_CONFIG_EPOCH,
+  ACK_WITHDRAWN_BY_CONFIG_INVALID,
   ACK_WITHDRAWN_BY_PROVIDER_CHANGE,
   AI_CONFIG_EPOCH_ENV,
   BYO_ACK_LOCK_TIMEOUT_MS,
@@ -200,6 +201,7 @@ import {
   BYO_CONFIG_EPOCH_KEY,
   BYO_DATA_EGRESS_ACK_KEY,
   BYO_OBSERVE_RETRY_INITIAL_MS,
+  BYO_OBSERVE_REOBSERVE_INTERVAL_MS,
   BYO_OBSERVE_RETRY_MAX_MS,
   ByoAckStaleError,
   ackBoundToEpoch,
@@ -228,7 +230,8 @@ import {
 type Vectors = {
   settingKey: string;
   deployEpochEnv: string;
-  withdrawalReasons: { byoDisabled: string; providerChange: string; configEpochChange: string };
+  withdrawalReasons: { byoDisabled: string; providerChange: string; configEpochChange: string; configInvalid: string };
+  observerSchedule: { initialRetryMs: number; maxRetryMs: number; reobserveIntervalMs: number };
   deployEpoch: { unset: Array<string | null>; valid: Array<{ raw: string; value: string }>; invalid: string[] };
   configMatch: Array<{
     name: string;
@@ -319,6 +322,13 @@ describe("shared configuration-epoch contract (tests/fixtures/byo_config_epoch_v
     expect(ACK_WITHDRAWN_BY_BYO_DISABLED).toBe(VECTORS.withdrawalReasons.byoDisabled);
     expect(ACK_WITHDRAWN_BY_PROVIDER_CHANGE).toBe(VECTORS.withdrawalReasons.providerChange);
     expect(ACK_WITHDRAWN_BY_CONFIG_EPOCH).toBe(VECTORS.withdrawalReasons.configEpochChange);
+    expect(ACK_WITHDRAWN_BY_CONFIG_INVALID).toBe(VECTORS.withdrawalReasons.configInvalid);
+  });
+
+  it("uses the shared observer schedule", () => {
+    expect(BYO_OBSERVE_RETRY_INITIAL_MS).toBe(VECTORS.observerSchedule.initialRetryMs);
+    expect(BYO_OBSERVE_RETRY_MAX_MS).toBe(VECTORS.observerSchedule.maxRetryMs);
+    expect(BYO_OBSERVE_REOBSERVE_INTERVAL_MS).toBe(VECTORS.observerSchedule.reobserveIntervalMs);
   });
 
   it.each(VECTORS.deployEpoch.unset)("treats deploy epoch %j as unset", (raw) => {
@@ -408,9 +418,18 @@ describe("BYO credential allowlist enforcement", () => {
     await expect(setByoApiKey("anthropic", "not-a-real-key")).rejects.toThrow("CNA_BYO_AI_PROVIDERS");
     await expect(probeByoApiKey("anthropic", "not-a-real-key")).rejects.toThrow("CNA_BYO_AI_PROVIDERS");
     await expect(getAcknowledgedByoKeyBlob("anthropic")).rejects.toThrow("CNA_BYO_AI_PROVIDERS");
-    await expect(observeByoConfig()).rejects.toThrow("CNA_BYO_AI_PROVIDERS");
     expect(db.appSetting.findMany).not.toHaveBeenCalled();
     expect(db.transaction).not.toHaveBeenCalled();
+
+    // The observation records nothing for an invalid configuration (F2).
+    await expect(observeByoConfig()).resolves.toEqual({
+      epoch: null,
+      changed: false,
+      deletedAckValue: null,
+      invalidConfiguration: "AiEngineConfigurationError",
+    });
+    expect(db.state.rows.size).toBe(0);
+    expect(db.appSetting.findMany).not.toHaveBeenCalled();
   });
 
   it("keeps disallowed stored keys deletable for cleanup", async () => {
@@ -569,16 +588,23 @@ describe("configuration epoch: observation (CORE #318 item 1)", () => {
     expect(audit.recordAuditEvent).not.toHaveBeenCalled();
   });
 
-  it("an invalid CNA_AI_CONFIG_EPOCH blocks BYO and writes nothing, in every mode (R7)", async () => {
+  it("an invalid CNA_AI_CONFIG_EPOCH blocks BYO requests and records no configuration, in every mode (R7, F2)", async () => {
     seed(ANTHROPIC_KEY, ANTHROPIC_BLOB);
-    seed(BYO_DATA_EGRESS_ACK_KEY, ackJson());
-    const rowsBefore = new Map(db.state.rows);
     const binding = { providers: ["anthropic" as const], credentialVersion: ANTHROPIC_VERSION, configEpoch: "e1" };
     for (const mode of [["anthropic"], "saas"] as const) {
       configure(mode === "saas" ? "saas" : [...mode], "has space");
-      await expect(observeByoConfig()).rejects.toThrow(AiEngineConfigurationError);
-      await expect(startByoConfigObservationGuard()).resolves.toBeUndefined();
+      await expect(observeByoConfig()).resolves.toMatchObject({ epoch: null, invalidConfiguration: "AiEngineConfigurationError" });
     }
+    // Withdraw-only: the epoch row is only locked, never inserted or written.
+    expect(db.state.log.filter((entry) => !["begin", "commit", "set_config"].includes(entry))).toEqual([
+      `lock:${BYO_CONFIG_EPOCH_KEY}`,
+      `lock:${BYO_DATA_EGRESS_ACK_KEY}`,
+      `lock:${BYO_CONFIG_EPOCH_KEY}`,
+      `lock:${BYO_DATA_EGRESS_ACK_KEY}`,
+    ]);
+    const rowsBefore = new Map(db.state.rows);
+    vi.clearAllMocks();
+
     configure(["anthropic"], "has space");
     await expect(getByoDataEgressAck()).rejects.toThrow("CNA_AI_CONFIG_EPOCH");
     await expect(getByoAdminState()).rejects.toThrow("CNA_AI_CONFIG_EPOCH");
@@ -593,7 +619,63 @@ describe("configuration epoch: observation (CORE #318 item 1)", () => {
     expect(db.transaction).not.toHaveBeenCalled();
     expect(db.appSetting.findMany).not.toHaveBeenCalled();
     expect(db.state.rows).toEqual(rowsBefore);
+    expect(epochRow()).toBeNull();
     expect(audit.recordAuditEvent).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a malformed CNA_AI_CONFIG_EPOCH", () => configure(["anthropic"], "has space")],
+    ["a malformed CNA_AI_CONFIG_EPOCH in saas mode", () => configure("saas", "semi;colon")],
+    ["an invalid CNA_BYO_AI_PROVIDERS", () => {
+      configure(["anthropic"]);
+      process.env.CNA_BYO_AI_PROVIDERS = "not-json";
+    }],
+  ])("F2: %s withdraws the ack durably, records nothing, and A never accepts the old ack again", async (_name, invalidate) => {
+    seed(ANTHROPIC_KEY, ANTHROPIC_BLOB);
+    await confirm(await loadForm());
+    const ackValue = db.state.rows.get(BYO_DATA_EGRESS_ACK_KEY)!.value;
+    const epochBefore = db.state.rows.get(BYO_CONFIG_EPOCH_KEY)!.value;
+    vi.clearAllMocks();
+    db.state.log.length = 0;
+
+    invalidate();
+    await expect(observeByoConfig()).resolves.toEqual({
+      epoch: null,
+      changed: false,
+      deletedAckValue: ackValue,
+      invalidConfiguration: "AiEngineConfigurationError",
+    });
+    expect(ackRow()).toBeNull();
+    expect(db.state.rows.get(BYO_CONFIG_EPOCH_KEY)!.value).toBe(epochBefore);
+    expect(db.state.log).toEqual([
+      "begin",
+      "set_config",
+      `lock:${BYO_CONFIG_EPOCH_KEY}`,
+      `lock:${BYO_DATA_EGRESS_ACK_KEY}`,
+      `delete:${BYO_DATA_EGRESS_ACK_KEY}`,
+      "commit",
+    ]);
+    expect(audit.recordAuditEvent).toHaveBeenCalledTimes(1);
+    expect(audit.recordAuditEvent).toHaveBeenCalledWith({
+      action: "ai.byo-egress-ack.clear",
+      actorId: null,
+      actorEmail: null,
+      actorRole: "system",
+      targetType: "AppSetting",
+      targetId: BYO_DATA_EGRESS_ACK_KEY,
+      metadata: { reason: ACK_WITHDRAWN_BY_CONFIG_INVALID, previousProviders: "anthropic", currentProviders: "" },
+    });
+
+    // Nothing left to withdraw: no second audit.
+    await expect(observeByoConfig()).resolves.toMatchObject({ deletedAckValue: null });
+    expect(audit.recordAuditEvent).toHaveBeenCalledTimes(1);
+    expect(db.state.rows.get(BYO_CONFIG_EPOCH_KEY)!.value).toBe(epochBefore);
+
+    // Back to valid A: the old consent is gone and needs a fresh decision.
+    configure(["anthropic"]);
+    expect(await getByoDataEgressAck()).toBeNull();
+    expect((await getByoAdminState()).ack).toBeNull();
+    await expect(getAcknowledgedByoKeyBlob("anthropic")).resolves.toEqual({ ack: null, encryptedKey: null });
   });
 
   it("keeps a key clear working under an invalid configuration without creating an epoch row", async () => {
@@ -605,19 +687,7 @@ describe("configuration epoch: observation (CORE #318 item 1)", () => {
   });
 });
 
-/** A config-error observer never retries and never writes (used by the R7 test). */
-async function startByoConfigObservationGuard(): Promise<void> {
-  const observer = createByoConfigObserver();
-  vi.useFakeTimers();
-  try {
-    await expect(observer.start(1_000)).resolves.toBe(false);
-    await vi.advanceTimersByTimeAsync(BYO_OBSERVE_RETRY_MAX_MS * 2);
-    expect(observer.observed).toBe(false);
-  } finally {
-    observer.stop();
-    vi.useRealTimers();
-  }
-}
+
 
 describe("S1: a configuration change voids the ack for good (CORE #318)", () => {
   beforeEach(() => seed(ANTHROPIC_KEY, ANTHROPIC_BLOB));
@@ -709,7 +779,7 @@ describe("S2: saas and the startup observation (CORE #318, R6)", () => {
     await expect(getByoDataEgressAck()).resolves.toBeNull();
   });
 
-  it("retries after failures with backoff, one attempt in flight, and stops after success", async () => {
+  it("retries with backoff, one attempt in flight, then re-observes every 60 s for the life of the process (F3)", async () => {
     vi.useFakeTimers();
     const outcomes = [new Error("down"), new Error("down"), new Error("down"), null];
     const observe = vi.fn(async () => {
@@ -733,11 +803,49 @@ describe("S2: saas and the startup observation (CORE #318, R6)", () => {
     await vi.advanceTimersByTimeAsync(4 * BYO_OBSERVE_RETRY_INITIAL_MS);
     expect(observe).toHaveBeenCalledTimes(4);
     expect(observer.observed).toBe(true);
-
-    await vi.advanceTimersByTimeAsync(BYO_OBSERVE_RETRY_MAX_MS * 4);
-    expect(observe).toHaveBeenCalledTimes(4);
     await expect(observer.start()).resolves.toBe(true);
     expect(observe).toHaveBeenCalledTimes(4);
+
+    // Steady state: one observation per interval, and nothing logged.
+    warn.mockClear();
+    await vi.advanceTimersByTimeAsync(BYO_OBSERVE_REOBSERVE_INTERVAL_MS - 1);
+    expect(observe).toHaveBeenCalledTimes(4);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(observe).toHaveBeenCalledTimes(5);
+    await vi.advanceTimersByTimeAsync(10 * BYO_OBSERVE_REOBSERVE_INTERVAL_MS);
+    expect(observe).toHaveBeenCalledTimes(15);
+    expect(warn).not.toHaveBeenCalled();
+    observer.stop();
+    await vi.advanceTimersByTimeAsync(10 * BYO_OBSERVE_REOBSERVE_INTERVAL_MS);
+    expect(observe).toHaveBeenCalledTimes(15);
+  });
+
+  it("after a committed observation, a failure backs off from 5 s and the next success returns to the 60 s interval (F3)", async () => {
+    vi.useFakeTimers();
+    const outcomes: Array<Error | null> = [null, new Error("down"), new Error("down"), null, new Error("down"), null];
+    const observe = vi.fn(async () => {
+      const outcome = outcomes.shift() ?? null;
+      if (outcome) throw outcome;
+    });
+    const observer = createByoConfigObserver(observe);
+
+    await expect(observer.start(1_000)).resolves.toBe(true);
+    await vi.advanceTimersByTimeAsync(BYO_OBSERVE_REOBSERVE_INTERVAL_MS);
+    expect(observe).toHaveBeenCalledTimes(2); // fails
+    expect(observer.observed).toBe(true);
+    await vi.advanceTimersByTimeAsync(BYO_OBSERVE_RETRY_INITIAL_MS);
+    expect(observe).toHaveBeenCalledTimes(3); // fails
+    await vi.advanceTimersByTimeAsync(2 * BYO_OBSERVE_RETRY_INITIAL_MS);
+    expect(observe).toHaveBeenCalledTimes(4); // succeeds
+    // Back on the interval, not the backoff.
+    await vi.advanceTimersByTimeAsync(4 * BYO_OBSERVE_RETRY_INITIAL_MS);
+    expect(observe).toHaveBeenCalledTimes(4);
+    await vi.advanceTimersByTimeAsync(BYO_OBSERVE_REOBSERVE_INTERVAL_MS - 4 * BYO_OBSERVE_RETRY_INITIAL_MS);
+    expect(observe).toHaveBeenCalledTimes(5); // fails
+    // The backoff restarted at 5 s after the success in between.
+    await vi.advanceTimersByTimeAsync(BYO_OBSERVE_RETRY_INITIAL_MS);
+    expect(observe).toHaveBeenCalledTimes(6);
+    observer.stop();
   });
 
   it("caps the backoff at 300 s", async () => {
@@ -781,21 +889,76 @@ describe("S2: saas and the startup observation (CORE #318, R6)", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(observer.observed).toBe(true);
     expect(observe).toHaveBeenCalledTimes(1);
+    observer.stop();
   });
 
-  it("does not retry an invalid configuration (it is fixed for the process and writes nothing)", async () => {
+  it("an invalid configuration counts as observed, re-runs the withdraw-only path every interval, and logs once (F2, F3)", async () => {
     vi.useFakeTimers();
-    const observe = vi.fn(async () => {
-      throw new AiEngineConfigurationError("CNA_AI_CONFIG_EPOCH must be ...");
-    });
+    const observe = vi.fn(async () => ({
+      epoch: null,
+      changed: false,
+      deletedAckValue: null,
+      invalidConfiguration: "AiEngineConfigurationError",
+    }));
     const observer = createByoConfigObserver(observe);
-    await expect(observer.start(1_000)).resolves.toBe(false);
-    await vi.advanceTimersByTimeAsync(BYO_OBSERVE_RETRY_MAX_MS * 2);
-    expect(observe).toHaveBeenCalledTimes(1);
+    await expect(observer.start(1_000)).resolves.toBe(true);
+    expect(observer.observed).toBe(true);
+    await vi.advanceTimersByTimeAsync(5 * BYO_OBSERVE_REOBSERVE_INTERVAL_MS);
+    expect(observe).toHaveBeenCalledTimes(6);
+    expect(warn).toHaveBeenCalledTimes(1);
     expect(warn).toHaveBeenCalledWith(
-      "[byo-ack] configuration observation skipped (invalid configuration):",
+      "[byo-ack] configuration invalid; acknowledgement withdrawn, nothing recorded:",
       "AiEngineConfigurationError",
     );
+    observer.stop();
+  });
+
+  it("F3: re-observation withdraws an ack another replica recorded under a different configuration", async () => {
+    vi.useFakeTimers();
+    seed(ANTHROPIC_KEY, ANTHROPIC_BLOB);
+    // This replica runs saas and observes [].
+    configure("saas");
+    const observer = createByoConfigObserver();
+    await expect(observer.start(1_000)).resolves.toBe(true);
+    expect(epochRow()).toMatchObject({ providers: [] });
+
+    // An overlapping byo-api replica observes A and an admin confirms there.
+    configure(["anthropic"]);
+    await confirm(await loadForm());
+    const ackValue = db.state.rows.get(BYO_DATA_EGRESS_ACK_KEY)!.value;
+    expect(await getByoDataEgressAck()).not.toBeNull();
+    configure("saas");
+    vi.clearAllMocks();
+
+    await vi.advanceTimersByTimeAsync(BYO_OBSERVE_REOBSERVE_INTERVAL_MS - 1);
+    expect(ackRow()).not.toBeNull();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(ackRow()).toBeNull();
+    expect(epochRow()).toMatchObject({ providers: [] });
+    expect(audit.recordAuditEvent).toHaveBeenCalledTimes(1);
+    expect(audit.recordAuditEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        actorRole: "system",
+        metadata: { reason: ACK_WITHDRAWN_BY_BYO_DISABLED, previousProviders: "anthropic", currentProviders: "" },
+      }),
+    );
+    configure(["anthropic"]);
+    expect(await getByoDataEgressAck()).toBeNull();
+    configure("saas");
+    expect(ackValue).toBeTruthy();
+
+    // A failed re-observation backs off from 5 s; the success after it goes back to 60 s.
+    vi.clearAllMocks();
+    db.state.failTransactions = 1;
+    await vi.advanceTimersByTimeAsync(BYO_OBSERVE_REOBSERVE_INTERVAL_MS);
+    expect(db.transaction).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(BYO_OBSERVE_RETRY_INITIAL_MS);
+    expect(db.transaction).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(2 * BYO_OBSERVE_RETRY_INITIAL_MS);
+    expect(db.transaction).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(BYO_OBSERVE_REOBSERVE_INTERVAL_MS - 2 * BYO_OBSERVE_RETRY_INITIAL_MS);
+    expect(db.transaction).toHaveBeenCalledTimes(3);
+    observer.stop();
   });
 
   it("an observer that throws synchronously does not pin the in-flight guard", async () => {
@@ -816,10 +979,12 @@ describe("S2: saas and the startup observation (CORE #318, R6)", () => {
     await expect(observer.start(1_000)).resolves.toBe(false);
     expect(observe).toHaveBeenCalledTimes(2);
 
-    // ...and so does the scheduled retry, which then commits.
-    await vi.advanceTimersByTimeAsync(BYO_OBSERVE_RETRY_INITIAL_MS);
+    // ...and so does the scheduled retry (the second consecutive failure
+    // doubled the backoff), which then commits.
+    await vi.advanceTimersByTimeAsync(2 * BYO_OBSERVE_RETRY_INITIAL_MS);
     expect(observe).toHaveBeenCalledTimes(3);
     expect(observer.observed).toBe(true);
+    observer.stop();
   });
 
   // The per-process observer is a module singleton, so this runs once.
@@ -843,10 +1008,14 @@ describe("S2: saas and the startup observation (CORE #318, R6)", () => {
     expect(ackRow()).toBeNull();
     expect(db.transaction).toHaveBeenCalledTimes(3);
 
-    await vi.advanceTimersByTimeAsync(BYO_OBSERVE_RETRY_MAX_MS * 2);
+    // It keeps observing (F3): one more transaction per interval, never a
+    // second one in between.
+    await vi.advanceTimersByTimeAsync(BYO_OBSERVE_REOBSERVE_INTERVAL_MS - 1);
     expect(db.transaction).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(db.transaction).toHaveBeenCalledTimes(4);
     await expect(startByoConfigObservation(1_000)).resolves.toBe(true);
-    expect(db.transaction).toHaveBeenCalledTimes(3);
+    expect(db.transaction).toHaveBeenCalledTimes(4);
   });
 });
 

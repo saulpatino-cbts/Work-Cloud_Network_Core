@@ -6,6 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import type * as ByoModule from "./ai-byo-credentials";
 import type * as CryptoModule from "./crypto";
 import type * as ReencryptModule from "./credential-reencrypt";
+import { pgIntegrationTargetProblem } from "./pg-integration-target";
 
 /**
  * CORE #318 item 1 (BYO configuration epoch) against a REAL PostgreSQL.
@@ -17,12 +18,18 @@ import type * as ReencryptModule from "./credential-reencrypt";
  * client against the migrated schema and asserts database state after each
  * step.
  *
- * Opt-in: runs only with CNA_PG_INTEGRATION=1 AND DATABASE_URL set, so the
- * default `npx vitest run` and the `web` job of 300-test-codebase skip it. The
- * `migrations` job of 300-test-codebase runs it against its disposable,
- * job-scoped Postgres 16 after `prisma/migrate.sh`. The test deletes every
- * `ai.byo.*` AppSetting row and every `ai.byo-egress-ack.clear` AuditEvent row
- * before each test: never point DATABASE_URL at a database you care about.
+ * Opt-in: runs only with CNA_PG_INTEGRATION=1, so the default `npx vitest
+ * run` and the `web` job of 300-test-codebase skip it. The `migrations` job of
+ * 300-test-codebase runs it against its disposable, job-scoped Postgres 16
+ * (postgresql://postgres@127.0.0.1:5432/cna_migrations) after
+ * `prisma/migrate.sh`. The test deletes every `ai.byo.*` AppSetting row and
+ * every `ai.byo-egress-ack.clear` AuditEvent row before each test, so the
+ * target is checked before Prisma is imported or anything connects (PR #332
+ * review, F1): DATABASE_URL must be a postgres URL on a loopback host
+ * (127.0.0.1, localhost or ::1) whose database is `cna_migrations` or ends in
+ * `_test` (lib/pg-integration-target.ts). With the flag set and any other
+ * target, the prerequisite test FAILS (naming the rule, never the URL) and
+ * nothing else runs.
  *
  * Modules are imported inside beforeAll, so a skipped run never loads Prisma.
  * Only process.env changes between tests (CNA_AI_MODE, CNA_BYO_AI_PROVIDERS,
@@ -31,7 +38,8 @@ import type * as ReencryptModule from "./credential-reencrypt";
  */
 
 const PG_FLAG = process.env.CNA_PG_INTEGRATION === "1";
-const PG_ENABLED = PG_FLAG && Boolean(process.env.DATABASE_URL);
+const PG_TARGET_PROBLEM = PG_FLAG ? pgIntegrationTargetProblem(process.env.DATABASE_URL) : null;
+const PG_ENABLED = PG_FLAG && PG_TARGET_PROBLEM === null;
 
 const ACK_KEY = "ai.byo.dataEgressAck";
 const EPOCH_KEY = "ai.byo.configEpoch";
@@ -50,11 +58,12 @@ const LONG = 120_000;
 type EpochRow = { epoch: string; providers: string[]; deployEpoch: string | null };
 type AckJson = { configEpoch?: string; providers?: string[]; credentialVersion?: string };
 
-// A guard against a silent no-op: the CI step sets the flag, so a missing
-// DATABASE_URL there must fail, not skip every test.
+// A guard against a silent no-op and against a destructive run on the wrong
+// database: with the flag set, an unusable or non-disposable target must fail,
+// not skip. The message names the rule, never the URL or credentials.
 describe.runIf(PG_FLAG && !PG_ENABLED)("BYO configuration epoch (PostgreSQL) prerequisites", () => {
-  it("CNA_PG_INTEGRATION=1 requires DATABASE_URL", () => {
-    expect(process.env.DATABASE_URL, "DATABASE_URL is not set").toBeTruthy();
+  it("CNA_PG_INTEGRATION=1 requires a disposable loopback DATABASE_URL", () => {
+    expect.fail(`Refusing to run the destructive PostgreSQL tests: ${PG_TARGET_PROBLEM}`);
   });
 });
 
@@ -296,6 +305,90 @@ describe.skipIf(!PG_ENABLED)("BYO configuration epoch against PostgreSQL (CORE #
     expect(await byo.getByoDataEgressAck()).toBeNull();
     await expectStale(binding);
     await replantAck(ackValue as string);
+    expect(await byo.getByoDataEgressAck()).toBeNull();
+  });
+
+  it("F2: an invalid configuration deletes the ack in one committed transaction, records nothing, and audits config-invalid", async () => {
+    setConfig({ providers: A });
+    await storeKey("anthropic");
+    await confirmAsShown();
+    const ackValue = await rowValue(ACK_KEY);
+    const epochBefore = await rowValue(EPOCH_KEY);
+    expect(ackValue).not.toBeNull();
+
+    // A malformed deploy epoch: the epoch row is locked, never written.
+    setConfig({ providers: A, deployEpoch: "has space" });
+    const invalid = await byo.observeByoConfig();
+    expect(invalid).toEqual({
+      epoch: null,
+      changed: false,
+      deletedAckValue: ackValue,
+      invalidConfiguration: "AiEngineConfigurationError",
+    });
+    expect(await rowValue(ACK_KEY)).toBeNull();
+    expect(await rowValue(EPOCH_KEY)).toBe(epochBefore);
+    expect(await clearAudits()).toEqual([
+      expect.objectContaining({
+        reason: "config-invalid",
+        previousProviders: "anthropic",
+        currentProviders: "",
+        actorRole: "system",
+        targetId: ACK_KEY,
+      }),
+    ]);
+    // Requests and confirmations keep refusing with the configuration error.
+    await expect(byo.getByoDataEgressAck()).rejects.toThrow("CNA_AI_CONFIG_EPOCH");
+    await expect(byo.getAcknowledgedByoKeyBlob("anthropic")).rejects.toThrow("CNA_AI_CONFIG_EPOCH");
+
+    // Nothing left to withdraw: no second audit, still nothing recorded.
+    expect((await byo.observeByoConfig()).deletedAckValue).toBeNull();
+    expect(await clearAudits()).toHaveLength(1);
+    expect(await rowValue(EPOCH_KEY)).toBe(epochBefore);
+
+    // An invalid provider list in byo-api takes the same path.
+    setConfig({ providers: A });
+    await confirmAsShown();
+    process.env.CNA_BYO_AI_PROVIDERS = "not-json";
+    const invalidProviders = await byo.observeByoConfig();
+    expect(invalidProviders.invalidConfiguration).toBe("AiEngineConfigurationError");
+    expect(invalidProviders.deletedAckValue).not.toBeNull();
+    expect(await rowValue(ACK_KEY)).toBeNull();
+    expect((await clearAudits()).map((audit) => audit.reason)).toEqual(["config-invalid", "config-invalid"]);
+
+    // Back to valid A: the old consent does not come back.
+    setConfig({ providers: A });
+    expect(await byo.getByoDataEgressAck()).toBeNull();
+    expect((await byo.getByoAdminState()).ack).toBeNull();
+  });
+
+  it("F3: a saas replica's re-observation withdraws an ack recorded by an overlapping byo-api replica", async () => {
+    // The saas replica observes [] first.
+    setConfig({ mode: "saas" });
+    expect((await byo.observeByoConfig()).epoch).not.toBeNull();
+    expect((await epochRow()).providers).toEqual([]);
+
+    // An overlapping byo-api replica observes A and an admin confirms there.
+    setConfig({ providers: A });
+    await storeKey("anthropic");
+    await confirmAsShown();
+    const ackValue = await rowValue(ACK_KEY);
+    const epochA = (await epochRow()).epoch;
+    expect((await ackRow())?.configEpoch).toBe(epochA);
+
+    // The saas replica's next periodic observation (every 60 s) re-fences it.
+    setConfig({ mode: "saas" });
+    const reobserved = await byo.observeByoConfig();
+    expect(reobserved.changed).toBe(true);
+    expect(reobserved.deletedAckValue).toBe(ackValue);
+    expect(await ackRow()).toBeNull();
+    const stored = await epochRow();
+    expect(stored.providers).toEqual([]);
+    expect(stored.epoch).not.toBe(epochA);
+    expect(await clearAudits()).toEqual([
+      expect.objectContaining({ reason: "byo-disabled", previousProviders: "anthropic", currentProviders: "" }),
+    ]);
+
+    setConfig({ providers: A });
     expect(await byo.getByoDataEgressAck()).toBeNull();
   });
 

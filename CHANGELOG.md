@@ -28,8 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every 60 s for the life of each process, so a replica still running an
   older configuration re-withdraws an acknowledgement another one recorded. An
   invalid configuration (malformed `CNA_AI_CONFIG_EPOCH` or provider list)
-  stores nothing but still deletes the acknowledgement, with the reason
-  `config-invalid`. The destructive PostgreSQL integration test refuses any
+  records none of its own values but still deletes the acknowledgement, with
+  the reason `config-invalid`; when it deletes one, the stored configuration
+  gets a fresh epoch, so a form loaded earlier cannot confirm. The destructive PostgreSQL integration test refuses any
   `DATABASE_URL` that is not a loopback, test-named database.
   - **Breaking for operators:** existing acknowledgements carry no epoch, so
     they are retired on the first start of this release, with a best-effort audit row. An

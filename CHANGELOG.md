@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Web npm audit clean again (CORE #335).** The lockfile moves the transitive
+  `es-toolkit` (via `recharts`) from 1.47.1 to 1.54.0, past the high advisory
+  GHSA-mc5p-3gj7-h877 (`>=1.26.0 <1.53.1`), and the `postcss-selector-parser`
+  override floor rises from `^7.1.6` to `^7.1.8` (locked 7.2.1), past the
+  moderate GHSA-67xj-gfww-g738. `npm audit --audit-level=high` is unchanged.
+
 - **Azure credential saves preserve AWS credentials (CORE #313).** Single and
   bulk saves return a fixed conflict if the label belongs to an AWS credential
   in the same engagement. A conflicting bulk save leaves the entire batch unchanged.

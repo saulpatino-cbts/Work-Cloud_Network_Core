@@ -24,7 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   recovers. A confirmation re-checks the epoch under a row lock, and a clear or
   a key save mints a new epoch, so a form loaded before a withdrawal can no
   longer recreate consent. Each deletion keeps the `ai.byo-egress-ack.clear`
-  audit, with the new reason `config-epoch-change`.
+  audit, with the new reason `config-epoch-change`. Observation then repeats
+  every 60 s for the life of each process, so a replica still running an
+  older configuration re-withdraws an acknowledgement another one recorded. An
+  invalid configuration (malformed `CNA_AI_CONFIG_EPOCH` or provider list)
+  stores nothing but still deletes the acknowledgement, with the reason
+  `config-invalid`. The destructive PostgreSQL integration test refuses any
+  `DATABASE_URL` that is not a loopback, test-named database.
   - **Breaking for operators:** existing acknowledgements carry no epoch, so
     they are retired on the first start of this release, with a best-effort audit row. An
     admin must acknowledge once more.

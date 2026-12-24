@@ -45,11 +45,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     configurations keep re-recording their own and deleting the
     acknowledgement. BYO is refused until they agree.
 
-- **Web lockfile clears two new npm advisories.** Transitive `es-toolkit`
-  (via `recharts`) moves 1.47.1 → 1.54.0 for GHSA-mc5p-3gj7-h877 (high), and
-  `postcss-selector-parser` (via `@tailwindcss/typography`) moves 7.1.7 →
-  7.2.1 for GHSA-67xj-gfww-g738 (moderate). Lockfile only; `package.json` is
-  unchanged and the `npm audit --audit-level=high` gate is unchanged.
+- **Web replicas share rate-limit budgets (CORE #314).** PostgreSQL now
+  enforces the same sliding-window limits across all updated web replicas.
+  Rate-limited requests are refused if the store is unavailable. Apply the
+  additive migration before rolling out the web image; older images can
+  still run against the migrated database.
+
+- **Web npm audit clean again (CORE #335).** The lockfile moves the transitive
+  `es-toolkit` (via `recharts`) from 1.47.1 to 1.54.0, past the high advisory
+  GHSA-mc5p-3gj7-h877 (`>=1.26.0 <1.53.1`), and the `postcss-selector-parser`
+  override floor rises from `^7.1.6` to `^7.1.8` (locked 7.2.1), past the
+  moderate GHSA-67xj-gfww-g738. `npm audit --audit-level=high` is unchanged.
 
 - **Azure credential saves preserve AWS credentials (CORE #313).** Single and
   bulk saves return a fixed conflict if the label belongs to an AWS credential
@@ -1202,6 +1208,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a service the repository never names cannot contribute its operations.
 
 ### Fixed
+
+- **AWS discovery keeps skipped accounts in offline engagements (CORE #311).**
+  `cna discover aws` prints each skipped account and its reason category. The
+  latest account scan's list is saved in `discovery/aws-skipped-accounts.json`
+  and restored when loading the local topology, even if all selected accounts
+  were skipped. Portable batch records still contain only source checkpoints.
 
 - **A batch record's schema versions are gated on semantic-version compatibility, not
   string identity (#246).** `_validate_manifest` in `cna/core/batch_record.py` compared

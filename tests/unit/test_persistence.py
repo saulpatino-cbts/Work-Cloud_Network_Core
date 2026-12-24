@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from pydantic import ValidationError
 
 from cna.core.engagement import EngagementConfig
 from cna.core.persistence import EngagementStore
@@ -243,6 +244,74 @@ class TestReadSideMethods:
         assert len(topo.regions) == 2
         assert sorted(r.region for r in topo.regions) == ["eu-west-1", "us-east-1"]
         assert sum(1 for r in topo.regions if r.discovery_blocked) == 1
+
+    def test_aws_topology_carries_the_persisted_skipped_accounts(self, store, config):
+        """CORE #311: offline reassembly keeps the accounts discovery skipped."""
+        from cna.core.topology_schema import AWSSkippedAccount
+
+        eid = config.engagement_id
+        self._write_aws_checkpoint(store, eid, "111111111111", "us-east-1")
+        skipped = [AWSSkippedAccount(account_id="222222222222", reason="assume_role_denied")]
+        store.write_aws_skipped_accounts(eid, skipped)
+
+        topo = store.load_aws_topology(eid)
+
+        assert topo.skipped_accounts == skipped
+        # Not a region checkpoint: one region, and --resume never counts it.
+        assert len(topo.regions) == 1
+        assert store.list_completed_checkpoints(eid, "aws") == ["aws-111111111111-us-east-1"]
+
+    def test_skipped_accounts_file_is_overwritten_and_optional(self, store, config):
+        from cna.core.topology_schema import AWSSkippedAccount
+
+        eid = config.engagement_id
+        self._write_aws_checkpoint(store, eid, "111111111111", "us-east-1")
+        assert store.load_aws_topology(eid).skipped_accounts == []
+
+        store.write_aws_skipped_accounts(
+            eid, [AWSSkippedAccount(account_id="222222222222", reason="assume_role_denied")]
+        )
+        store.write_aws_skipped_accounts(eid, [])
+
+        assert store.load_aws_topology(eid).skipped_accounts == []
+
+    def test_empty_skipped_accounts_does_not_substitute_for_checkpoints(self, store, config):
+        eid = config.engagement_id
+        store.write_aws_skipped_accounts(eid, [])
+
+        with pytest.raises(FileNotFoundError, match="No aws discovery checkpoints"):
+            store.load_aws_topology(eid)
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            "{",
+            '{"schema_version": "1.0"}',
+            '{"schema_version": "1.0", "skipped_accounts": {}}',
+            '{"schema_version": "1.0", "skipped_accounts": [{"account_id": "222222222222"}]}',
+        ],
+    )
+    def test_direct_loader_rejects_malformed_aws_skipped_accounts(self, store, config, payload):
+        eid = config.engagement_id
+        path = store.write_aws_skipped_accounts(eid, [])
+        path.write_text(payload, encoding="utf-8")
+
+        with pytest.raises(ValidationError):
+            store.load_aws_skipped_accounts(eid)
+
+    def test_malformed_aws_skipped_accounts_do_not_block_checkpoints(self, store, config, caplog):
+        eid = config.engagement_id
+        path = store.write_aws_skipped_accounts(eid, [])
+        payload = "invalid sidecar contents"
+        path.write_text(payload, encoding="utf-8")
+        self._write_aws_checkpoint(store, eid, "111111111111", "us-east-1")
+
+        topology = store.load_aws_topology(eid)
+
+        assert [region.region for region in topology.regions] == ["us-east-1"]
+        assert topology.skipped_accounts == []
+        assert "Invalid aws-skipped-accounts.json" in caplog.text
+        assert payload not in caplog.text
 
     def test_azure_topology_recovers_tenant_from_checkpoints(self, store, config):
         eid = config.engagement_id

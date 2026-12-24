@@ -11,9 +11,12 @@ import json
 import re
 import zipfile
 
+import pytest
+
 from cna.core.topology_schema import (
     VPC,
     AWSRegionTopology,
+    AWSSkippedAccount,
     AWSTopology,
     AzureSubscriptionTopology,
     AzureTopology,
@@ -231,11 +234,16 @@ class TestPipelineModes:
         labels = {r.label for r in obs}
         assert labels == {"Obsidian Findings Vault", "Obsidian Beehive"}
 
-    def test_beehive_without_topology_skips_cleanly(self, tmp_path):
+    @pytest.mark.parametrize("has_skipped_accounts", [False, True])
+    def test_beehive_without_topology_skips_cleanly(self, tmp_path, has_skipped_accounts):
         from cna.core.persistence import EngagementStore
         from cna.report_engine.render_pipeline import RenderOptions, RenderPipeline
 
         store = EngagementStore(data_dir=tmp_path, engagement_id="eng")  # no checkpoints
+        if has_skipped_accounts:
+            store.write_aws_skipped_accounts(
+                "eng", [AWSSkippedAccount(account_id="111111111111", reason="assume_role_denied")]
+            )
         opts = RenderOptions(
             render_html_preview=False,
             render_executive=False,

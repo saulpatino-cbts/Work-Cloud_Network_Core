@@ -614,6 +614,11 @@ jobs:
           CNA_PG_INTEGRATION: "1"
         run: npx vitest run lib/ai-byo-credentials.pg.test.ts
 
+      - name: PostgreSQL rate-limit integration test
+        env:
+          CNA_RATE_LIMIT_POSTGRES_INTEGRATION: "1"
+        run: npm test -- lib/rate-limit.postgres.integration.test.ts
+
       - name: Report drift between the migrations and schema.prisma
         # `migrate deploy` applies the migration SQL and never looks at the
         # datamodel, so a model edited without a matching migration deploys

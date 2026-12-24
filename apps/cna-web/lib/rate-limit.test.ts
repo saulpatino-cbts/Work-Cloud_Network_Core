@@ -5,14 +5,18 @@ import {
   checkRateLimit,
   consumeRateLimitNotice,
   resetRateLimit,
+  setRateLimitStoreForTesting,
 } from "./rate-limit";
+import { createMemoryRateLimitStore } from "./rate-limit-memory";
 
 describe("checkRateLimit", () => {
   beforeEach(() => {
+    setRateLimitStoreForTesting(createMemoryRateLimitStore());
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-09-23T00:00:00Z"));
   });
   afterEach(() => {
+    setRateLimitStoreForTesting(null);
     vi.useRealTimers();
   });
 
@@ -54,6 +58,29 @@ describe("checkRateLimit", () => {
     expect(await checkRateLimit(user, "act", 2)).toBe(true);
     expect(await checkRateLimit(user, "act", 2)).toBe(true);
     expect(await checkRateLimit(user, "act", 2)).toBe(false);
+  });
+
+  it("keeps a user's budget separate for each action window", async () => {
+    const user = `u-${Math.random()}`;
+    expect(await checkRateLimit(user, "act", 1, 60_000)).toBe(true);
+    expect(await checkRateLimit(user, "act", 1, 300_000)).toBe(true);
+    expect(await checkRateLimit(user, "act", 1, 60_000)).toBe(false);
+  });
+
+  it("refuses requests when the shared store fails without logging keys or error messages", async () => {
+    const check = vi.fn().mockRejectedValue(new Error("private database detail"));
+    const logger = vi.spyOn(console, "error").mockImplementation(() => {});
+    setRateLimitStoreForTesting({ ...createMemoryRateLimitStore(), check });
+    try {
+      expect(await checkRateLimit("private caller key", "act")).toBe(false);
+      expect(await checkRateLimit("private caller key", "act")).toBe(false);
+      expect(logger).toHaveBeenCalledExactlyOnceWith(
+        "[rate-limit] shared store unavailable; refusing",
+        { action: "act", error: "Error" }
+      );
+    } finally {
+      logger.mockRestore();
+    }
   });
 
   it("keeps the action separate from the key even when the key contains colons", async () => {
@@ -147,6 +174,8 @@ describe("checkRateLimit", () => {
     await checkRateLimit(key, action);
     expect(await consumeRateLimitNotice(key, action)).toBe(true);
     expect(await consumeRateLimitNotice(key, action)).toBe(false);
+    expect(await checkRateLimit(key, action, 1, 120_000)).toBe(true);
+    expect(await consumeRateLimitNotice(key, action, 120_000)).toBe(true);
     expect(await consumeRateLimitNotice(key, `${action}-elsewhere`)).toBe(false);
   });
 

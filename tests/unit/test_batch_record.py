@@ -79,6 +79,31 @@ class TestRoundTrip:
         ids = [c["source_id"] for c in manifest["checkpoints"]]
         assert ids == ["111111111111"]
 
+    def test_batch_round_trip_leaves_skipped_accounts_local(self, tmp_path):
+        """CORE #311: skip metadata is neither exported nor changed by import."""
+        from cna.core.topology_schema import AWSSkippedAccount
+
+        src = _store(tmp_path / "src")
+        _write_checkpoint(src, "eng-a", "aws", _aws_ckpt())
+        src.write_aws_skipped_accounts(
+            "eng-a", [AWSSkippedAccount(account_id="222222222222", reason="assume_role_denied")]
+        )
+        rec = export_batch_record(src, "eng-a", None, tmp_path / "rec.zip")
+        with zipfile.ZipFile(rec) as zf:
+            names = zf.namelist()
+            manifest = json.loads(zf.read("manifest.json"))
+        assert not any("skipped" in n for n in names)
+        assert [c["source_id"] for c in manifest["checkpoints"]] == ["123456789012"]
+
+        dst = _store(tmp_path / "dst")
+        local_skips = [AWSSkippedAccount(account_id="333333333333", reason="auth_error")]
+        dst.write_aws_skipped_accounts("eng-b", local_skips)
+
+        result = import_batch_record(dst, "eng-b", rec)
+
+        assert result.imported == ["123456789012"]
+        assert dst.load_aws_topology("eng-b").skipped_accounts == local_skips
+
 
 class TestIdempotencyAndConflict:
     def test_reimport_same_record_is_idempotent(self, tmp_path):

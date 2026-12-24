@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { checkRateLimit, resetRateLimit } from "./rate-limit";
+import { checkRateLimit, resetRateLimit, setRateLimitStoreForTesting } from "./rate-limit";
+import { createMemoryRateLimitStore } from "./rate-limit-memory";
 import {
   EDGE_REJECTED_RATE_LIMIT,
   EDGE_REJECTED_RATE_LIMIT_KEY,
@@ -389,10 +390,12 @@ describe("rateLimitPlanFor", () => {
 
 describe("the limit actually trips", () => {
   beforeEach(() => {
+    setRateLimitStoreForTesting(createMemoryRateLimitStore());
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-10T00:00:00Z"));
   });
   afterEach(() => {
+    setRateLimitStoreForTesting(null);
     vi.useRealTimers();
   });
 

@@ -217,8 +217,8 @@ EXPOSE 3000
 
 # Liveness for orchestrators (Container Apps/ECS/AKS): probe the purpose-built
 # /api/health endpoint rather than "/", which triggers a full auth() DB session
-# lookup and RSC render on every check (IMG-009). Pass on status < 500 so a 503
-# (DB down) still counts as "process alive" for liveness. Uses node (no curl in
+# lookup and RSC render on every check (IMG-009). Pass on status < 500 or
+# exactly 503 (DB down), which still counts as live. Uses node (no curl in
 # the runtime image), over HTTP — or HTTPS when CNA_WEB_TLS_MODE=self-signed, so
 # the probe exercises the listener the ingress uses (CORE #251).
 HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \

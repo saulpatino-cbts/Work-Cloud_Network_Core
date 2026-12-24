@@ -552,9 +552,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SIGTERM`/`SIGINT` the forwarder stops accepting at once while Next.js drains open
   requests and exits (143 on `SIGTERM`, as before).
 
-  **Health and smoke.** The `HEALTHCHECK` now runs `runtime/healthcheck.mjs`, which
-  probes `/api/health` over HTTP, or HTTPS in `self-signed` mode, with the same pass
-  rule as before (`status < 500`). `200-build-images` keeps its default-mode smoke
+  **Health and smoke.** CORE #251 switched `HEALTHCHECK` to `runtime/healthcheck.mjs`,
+  which probes `/api/health` over HTTP, or HTTPS in `self-signed` mode. The original
+  pass rule was `status < 500`; see CORE #338 under Fixed for the 503 exception.
+  `200-build-images` keeps its default-mode smoke
   test unchanged and adds a `self-signed` one (`curl -k` over HTTPS; plain HTTP on the
   TLS port must get no HTTP answer) before signing; `300-test-codebase`'s pull-request
   web image build now smokes both modes and the fail-closed exit. The new smoke steps
@@ -1210,6 +1211,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a service the repository never names cannot contribute its operations.
 
 ### Fixed
+
+- **The web image stays live when the database is down (CORE #338).** Its Docker
+  health check now accepts HTTP 503 from `/api/health`. The endpoint still returns
+  503 to readiness probes; other 5xx responses and transport failures still fail
+  the Docker check.
 
 - **AWS discovery keeps skipped accounts in offline engagements (CORE #311).**
   `cna discover aws` prints each skipped account and its reason category. The

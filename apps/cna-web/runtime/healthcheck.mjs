@@ -3,9 +3,9 @@
 // /api/health on the container's own PORT (never "/", which runs a full auth()
 // session lookup and RSC render: IMG-009), over HTTP or — when
 // CNA_WEB_TLS_MODE=self-signed — HTTPS, so the probe exercises the listener the
-// ingress uses. Passes on status < 500, so a 503 (DB down) still means "process
-// alive". Certificate verification is off for this loopback probe only: the
-// certificate is self-signed per start and there is no trust anchor to check.
+// ingress uses. Passes on status < 500 or exactly 503 (DB down): this is
+// liveness, not readiness. Certificate verification is off for this loopback
+// probe only: the certificate is self-signed and there is no trust anchor.
 import http from "node:http";
 import https from "node:https";
 import { TLS_MODE_SELF_SIGNED, parseTlsMode, resolveListenPort } from "./tls.mjs";
@@ -14,6 +14,7 @@ const PROBE_HOST = "127.0.0.1";
 const PROBE_PATH = "/api/health";
 const PROBE_TIMEOUT_MS = 8000;
 const UNHEALTHY_STATUS = 500;
+const SERVICE_UNAVAILABLE_STATUS = 503;
 
 /** @param {number} code */
 const finish = (code) => process.exit(code);
@@ -29,7 +30,8 @@ const options = { host: PROBE_HOST, port: resolveListenPort(process.env.PORT), p
 /** @param {http.IncomingMessage} res */
 const onResponse = (res) => {
   res.resume();
-  finish((res.statusCode ?? UNHEALTHY_STATUS) < UNHEALTHY_STATUS ? 0 : 1);
+  const status = res.statusCode ?? UNHEALTHY_STATUS;
+  finish(status < UNHEALTHY_STATUS || status === SERVICE_UNAVAILABLE_STATUS ? 0 : 1);
 };
 const request = tlsOn ? https.get({ ...options, rejectUnauthorized: false }, onResponse) : http.get(options, onResponse);
 request.on("timeout", () => request.destroy(new Error("timeout")));

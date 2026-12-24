@@ -11,6 +11,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **The BYO data-egress acknowledgement is bound to a recorded configuration
+  epoch (CORE #318 item 1).** Both tiers record the BYO configuration (the
+  enabled providers, `[]` outside `byo-api`, and the optional new
+  `CNA_AI_CONFIG_EPOCH`) in the `ai.byo.configEpoch` setting. Every change mints
+  a new random epoch and deletes the acknowledgement in the same transaction.
+  An acknowledgement is valid only under the epoch it was confirmed in, so a
+  provider list whose change was recorded and is then reverted does not restore it. The first
+  observation is retried in the background (5 s backoff, doubling to 300 s)
+  until the database answers, in every mode including `saas`, so a BYO → SaaS
+  change made while the database was down still withdraws consent once it
+  recovers. A confirmation re-checks the epoch under a row lock, and a clear or
+  a key save mints a new epoch, so a form loaded before a withdrawal can no
+  longer recreate consent. Each deletion keeps the `ai.byo-egress-ack.clear`
+  audit, with the new reason `config-epoch-change`. Observation then repeats
+  every 60 s for the life of each process, so a replica still running an
+  older configuration re-withdraws an acknowledgement another one recorded. An
+  invalid configuration (malformed `CNA_AI_CONFIG_EPOCH` or provider list)
+  records none of its own values but still deletes the acknowledgement, with
+  the reason `config-invalid`; when it deletes one, the stored configuration
+  gets a fresh epoch, so a form loaded earlier cannot confirm. The destructive PostgreSQL integration test refuses any
+  `DATABASE_URL` that is not a loopback, test-named database.
+  Both tiers take the same transaction lock before reading or creating the
+  epoch row, so a first insert cannot race with a withdrawal that sees no row.
+  - **Breaking for operators:** existing acknowledgements carry no epoch, so
+    they are retired on the first start of this release, with a best-effort audit row. An
+    admin must acknowledge once more.
+  - **Limit:** without `CNA_AI_CONFIG_EPOCH`, a configuration that ran only
+    while the database was unreachable, in processes that all exited before it
+    recovered, leaves no record. A later revert can then make the earlier
+    acknowledgement valid again. Closing that gap needs the deployment to
+    inject a value that changes on every AI-configuration change, including
+    reverts and rollbacks (see `.env.example`).
+  - **Rolling deploys:** replicas, or web and api, running different
+    configurations keep re-recording their own and deleting the
+    acknowledgement. BYO is refused until they agree.
+
 - **Web replicas share rate-limit budgets (CORE #314).** PostgreSQL now
   enforces the same sliding-window limits across all updated web replicas.
   Rate-limited requests are refused if the store is unavailable. Apply the

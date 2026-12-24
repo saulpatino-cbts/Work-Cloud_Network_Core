@@ -122,7 +122,7 @@ from auth import BearerTokenMiddleware  # noqa: E402, I001
 import db  # noqa: E402, I001
 import job_lease  # noqa: E402, I001
 from routers.chat import router as chat_router  # noqa: E402, I001
-from routers.chat import withdraw_byo_ack_on_startup_bounded  # noqa: E402
+from routers.chat import ByoConfigObserver  # noqa: E402
 from routers.metrics import rebuild_metrics  # noqa: E402
 from routers.metrics import router as metrics_router  # noqa: E402
 from routers.reports import router as reports_router  # noqa: E402
@@ -297,10 +297,17 @@ async def _lifespan(_app: FastAPI):
             logger.warning("startup reaper marked %d stale discovery job(s) as ended", reaped)
     except Exception:
         logger.exception("startup stale-job reaper failed")
-    # CORE #179 (PR #305 review): a provider-set change withdraws the BYO
-    # data-egress acknowledgement even if no chat reads it before a revert.
-    # Best effort, off the event loop and time-bounded: never blocks startup.
-    await withdraw_byo_ack_on_startup_bounded()
+    # CORE #179 / #318: record this process's AI configuration (the BYO
+    # configuration epoch) and retire an ack it does not cover, even if no chat
+    # reads it before a revert. One background task per process, in every mode,
+    # re-observing every 60 s after a commit and retrying a failure with
+    # backoff (an invalid configuration withdraws the ack and records nothing,
+    # logged once); startup waits for the first attempt only up to
+    # BYO_ACK_STARTUP_TIMEOUT_SECONDS and never cancels or duplicates it.
+    # Cancelled at shutdown.
+    byo_config_observer = ByoConfigObserver()
+    byo_config_observer.start()
+    await byo_config_observer.wait_first_attempt()
     reaper: job_lease.PeriodicReaper | None = None
     if DATABASE_URL:
         reaper = job_lease.PeriodicReaper(_reap_stale_jobs, job_lease.JOB_REAP_INTERVAL_SECONDS)
@@ -318,6 +325,10 @@ async def _lifespan(_app: FastAPI):
             logger.exception("shutting down the discovery executor failed")
         if reaper is not None:
             reaper.stop()
+        # Waits (bounded, never cancelling it) for an observation attempt still
+        # in its worker thread, so the pool below is closed after it commits or
+        # rolls back rather than under it.
+        await byo_config_observer.stop()
         # The final sweep runs off the event loop, bounded like the signal path:
         # db.py bounds only pool acquisition, not statement execution.
         if _run_bounded(_release_owned_jobs_on_exit, "job-release-on-exit"):

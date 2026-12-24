@@ -28,15 +28,24 @@ export async function register() {
   if (process.env.NEXT_RUNTIME === "nodejs") {
     const { logCredentialKeyringCheck } = await import("./lib/credential-keyring-check");
     logCredentialKeyringCheck();
-    // CORE #179 (PR #305 review): a provider-set change withdraws the BYO
-    // data-egress acknowledgement even if nothing reads it before a revert.
-    // Bounded by BYO_ACK_STARTUP_TIMEOUT_MS and never throws; audited when it
-    // withdraws. Logs the error class only.
+    // CORE #318 item 1: record the BYO configuration (configuration epoch) so
+    // a provider or deploy-epoch change withdraws the data-egress
+    // acknowledgement even if nothing reads it before a revert. In every mode,
+    // including saas. Startup waits at most BYO_ACK_STARTUP_TIMEOUT_MS; the
+    // observation then repeats in the background for the life of the process
+    // (every 60 s after a commit, 5 s doubling to 300 s after a failure; one
+    // attempt in flight), so this replica re-fences an ack recorded under
+    // another replica's configuration. An invalid configuration still
+    // withdraws the ack (re-tokening a valid stored row) but is never
+    // recorded. Its timers are unref'd, so they
+    // never hold the process open: the loop ends with the process, and no
+    // shutdown listener is installed (one would suppress Node's default
+    // signal exit). Never throws; logs the error class only.
     try {
-      const { withdrawByoAckOnStartup } = await import("./lib/ai-byo-credentials");
-      await withdrawByoAckOnStartup();
+      const { startByoConfigObservation } = await import("./lib/ai-byo-credentials");
+      await startByoConfigObservation();
     } catch (error) {
-      console.warn("[byo-ack] startup provider check skipped:", (error as Error)?.constructor?.name ?? "Error");
+      console.warn("[byo-ack] startup configuration observation skipped:", (error as Error)?.constructor?.name ?? "Error");
     }
   }
 }

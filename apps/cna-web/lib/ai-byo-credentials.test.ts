@@ -68,6 +68,11 @@ const db = vi.hoisted(() => {
 
   async function executeRaw(strings: TemplateStringsArray, ...values: unknown[]): Promise<number> {
     const sql = sqlOf(strings);
+    if (sql === "SELECT pg_advisory_xact_lock(hashtext(?), hashtext(?))") {
+      expect(values).toEqual(["cna.app-setting", "ai.byo.configEpoch"]);
+      state.log.push("lock:epoch-advisory");
+      return 0;
+    }
     if (sql === 'INSERT INTO "AppSetting" (key, value, "updatedAt") VALUES (?, ?, NOW()) ON CONFLICT (key) DO NOTHING') {
       const [key, value] = values as [string, string];
       state.log.push(`insert:${key}`);
@@ -504,9 +509,10 @@ describe("configuration epoch: observation (CORE #318 item 1)", () => {
     await observeByoConfig();
     expect(db.state.setConfigArgs).toEqual([[`${BYO_ACK_LOCK_TIMEOUT_MS}ms`, `${BYO_ACK_STATEMENT_TIMEOUT_MS}ms`]]);
     expect(db.state.transactionOptions).toEqual([{ timeout: BYO_ACK_TRANSACTION_TIMEOUT_MS }]);
-    expect(db.state.log.slice(0, 4)).toEqual([
+    expect(db.state.log.slice(0, 5)).toEqual([
       "begin",
       "set_config",
+      "lock:epoch-advisory",
       `insert:${BYO_CONFIG_EPOCH_KEY}`,
       `lock:${BYO_CONFIG_EPOCH_KEY}`,
     ]);
@@ -597,8 +603,10 @@ describe("configuration epoch: observation (CORE #318 item 1)", () => {
     }
     // Withdraw-only: the epoch row is only locked, never inserted or written.
     expect(db.state.log.filter((entry) => !["begin", "commit", "set_config"].includes(entry))).toEqual([
+      "lock:epoch-advisory",
       `lock:${BYO_CONFIG_EPOCH_KEY}`,
       `lock:${BYO_DATA_EGRESS_ACK_KEY}`,
+      "lock:epoch-advisory",
       `lock:${BYO_CONFIG_EPOCH_KEY}`,
       `lock:${BYO_DATA_EGRESS_ACK_KEY}`,
     ]);
@@ -657,6 +665,7 @@ describe("configuration epoch: observation (CORE #318 item 1)", () => {
     expect(db.state.log).toEqual([
       "begin",
       "set_config",
+      "lock:epoch-advisory",
       `lock:${BYO_CONFIG_EPOCH_KEY}`,
       `lock:${BYO_DATA_EGRESS_ACK_KEY}`,
       `delete:${BYO_DATA_EGRESS_ACK_KEY}`,
@@ -1245,6 +1254,7 @@ describe("recording consent (CORE #318, R1)", () => {
     expect(confirmTx).toEqual([
       "begin",
       "set_config",
+      "lock:epoch-advisory",
       `lock:${BYO_CONFIG_EPOCH_KEY}`,
       `share:${ANTHROPIC_KEY}`,
       `lock:${BYO_DATA_EGRESS_ACK_KEY}`,
@@ -1380,6 +1390,7 @@ describe("key changes withdraw the ack and mint an epoch (CORE #179 M-2, CORE #3
     expect(db.state.log).toEqual([
       "begin",
       "set_config",
+      "lock:epoch-advisory",
       `insert:${BYO_CONFIG_EPOCH_KEY}`,
       `lock:${BYO_CONFIG_EPOCH_KEY}`,
       `update:${BYO_CONFIG_EPOCH_KEY}`,

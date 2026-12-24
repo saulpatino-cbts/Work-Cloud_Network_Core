@@ -537,6 +537,9 @@ class _AppSettingStore:
             return "READ"
         if query.startswith("SELECT set_config('lock_timeout'"):
             return "TIMEOUTS"
+        if query == "SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))":
+            assert params == ("cna.app-setting", EPOCH_KEY)
+            return "LOCK_EPOCH_ADVISORY"
         if query.startswith("SELECT set_config('statement_timeout'"):
             return "AUDIT_TIMEOUT"
         if query.startswith('INSERT INTO "AuditEvent"'):
@@ -764,6 +767,10 @@ def test_config_epoch_names_match_the_web_tier():
     source = WEB_BYO_CREDENTIALS_TS.read_text(encoding="utf-8")
     assert _ts_string_const(source, "BYO_CONFIG_EPOCH_KEY") == chat_router.BYO_CONFIG_EPOCH_KEY
     assert (
+        _ts_string_const(source, "BYO_CONFIG_LOCK_NAMESPACE")
+        == chat_router.BYO_CONFIG_LOCK_NAMESPACE
+    )
+    assert (
         _ts_string_const(source, "ACK_WITHDRAWN_BY_CONFIG_EPOCH")
         == chat_router.BYO_ACK_WITHDRAWN_BY_CONFIG_EPOCH
     )
@@ -794,7 +801,14 @@ def test_unchanged_configuration_writes_nothing_and_keeps_the_bound_ack(monkeypa
     )
     assert store.rows[ACK_KEY] == ACK_VALUE
     assert store.rows[EPOCH_KEY] == EPOCH_ROW_ANTHROPIC
-    assert store.labels(1) == ["TIMEOUTS", "EPOCH_INSERT", "LOCK_EPOCH", "LOCK_ACK", "COMMIT"]
+    assert store.labels(1) == [
+        "TIMEOUTS",
+        "LOCK_EPOCH_ADVISORY",
+        "EPOCH_INSERT",
+        "LOCK_EPOCH",
+        "LOCK_ACK",
+        "COMMIT",
+    ]
     assert store.audits == []
 
 
@@ -819,6 +833,7 @@ def test_changed_configuration_is_one_transaction_in_lock_order_then_audited(mon
     # SET LOCAL timeouts; the audit follows on its own connection.
     assert store.labels(1) == [
         "TIMEOUTS",
+        "LOCK_EPOCH_ADVISORY",
         "EPOCH_INSERT",
         "LOCK_EPOCH",
         "EPOCH_UPDATE",
@@ -1009,7 +1024,14 @@ def test_invalid_deploy_epoch_withdraws_the_ack_and_records_nothing(
     token = _assert_re_minted_for_the_stored_config(store, epoch_row)
     assert observation.epoch == token
     assert ACK_KEY not in store.rows
-    assert store.labels(1) == ["TIMEOUTS", "LOCK_EPOCH", "ACK_DELETE", "EPOCH_UPDATE", "COMMIT"]
+    assert store.labels(1) == [
+        "TIMEOUTS",
+        "LOCK_EPOCH_ADVISORY",
+        "LOCK_EPOCH",
+        "ACK_DELETE",
+        "EPOCH_UPDATE",
+        "COMMIT",
+    ]
     assert _audit_metadata(store) == [
         {"reason": "config-invalid", "previousProviders": "anthropic", "currentProviders": ""}
     ]

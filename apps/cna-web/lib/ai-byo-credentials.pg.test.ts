@@ -381,6 +381,64 @@ describe.skipIf(!PG_ENABLED)("BYO configuration epoch against PostgreSQL (CORE #
     expect((await byo.getByoAdminState()).ack).toBeNull();
   });
 
+  it.each(["observe", "clear-key"] as const)(
+    "serializes a concurrent first epoch insert with invalid-config %s",
+    async (withdrawal) => {
+      await storeKey("anthropic");
+      const binding = await confirmAsShown();
+      const ack = await ackRow();
+      expect(ack).not.toBeNull();
+      const stored = await epochRow();
+      const firstEpoch = randomUUID();
+      // A legacy ack exists, but the epoch row does not yet exist.
+      await prisma.appSetting.delete({ where: { key: EPOCH_KEY } });
+      setConfig({ deployEpoch: "has space" });
+      const replicaReady = Promise.withResolvers<void>();
+      await Promise.all([
+        prisma.$transaction(async (tx) => {
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${byo.BYO_CONFIG_LOCK_NAMESPACE}), hashtext(${EPOCH_KEY}))`;
+          // Without the advisory lock the withdrawal skips the absent epoch
+          // row and blocks here instead, after it has already missed the epoch.
+          await tx.$executeRaw`SELECT value FROM "AppSetting" WHERE key = ${ACK_KEY} FOR UPDATE`;
+          const [{ pid }] = await tx.$queryRaw<Array<{ pid: number }>>`SELECT pg_backend_pid() AS pid`;
+          replicaReady.resolve();
+          await expect.poll(async () => {
+            const [{ waiting }] = await tx.$queryRaw<Array<{ waiting: boolean }>>`
+              SELECT EXISTS (
+                SELECT 1 FROM pg_locks
+                WHERE NOT granted AND ${pid}::int = ANY(pg_blocking_pids(pid))
+              ) AS waiting`;
+            return waiting;
+          }, { timeout: 2_000 }).toBe(true);
+          await tx.appSetting.create({
+            data: { key: EPOCH_KEY, value: JSON.stringify({ ...stored, epoch: firstEpoch }) },
+          });
+          await tx.appSetting.update({
+            where: { key: ACK_KEY },
+            data: { value: JSON.stringify({ ...ack, configEpoch: firstEpoch }) },
+          });
+        }, { timeout: LONG }).catch((error: unknown) => {
+          replicaReady.reject(error);
+          throw error;
+        }),
+        replicaReady.promise.then(async () => {
+          if (withdrawal === "observe") await byo.observeByoConfig();
+          else await byo.clearByoApiKey("anthropic");
+        }),
+      ]);
+
+      expect(await ackRow()).toBeNull();
+      const after = await epochRow();
+      expect(after.epoch).not.toBe(firstEpoch);
+      expect(after).toEqual({ ...stored, epoch: after.epoch });
+      if (withdrawal === "observe") {
+        setConfig({});
+        await expectStale({ ...binding, configEpoch: firstEpoch });
+      }
+    },
+    LONG,
+  );
+
   it("F3: a saas replica's re-observation withdraws an ack recorded by an overlapping byo-api replica", async () => {
     // The saas replica observes [] first.
     setConfig({ mode: "saas" });

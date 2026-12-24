@@ -221,7 +221,7 @@ export async function clearByoApiKey(provider: ByoProvider): Promise<ByoKeyChang
  * valid, gives the stored configuration a fresh token so older forms are
  * stale (R2); requests and confirmations keep refusing with the configuration
  * error.
- * Lock order everywhere: epoch row -> key rows -> ack row. Keep in sync with
+ * Lock order: epoch advisory lock -> epoch row -> key rows -> ack row. Keep in sync with
  * apps/cna-api/routers/chat.py; both test suites load
  * tests/fixtures/byo_config_epoch_vectors.json.
  *
@@ -240,6 +240,7 @@ export async function clearByoApiKey(provider: ByoProvider): Promise<ByoKeyChang
 export const BYO_DATA_EGRESS_ACK_KEY = "ai.byo.dataEgressAck";
 /** The configuration epoch row (CORE #318). Same key as chat.py BYO_CONFIG_EPOCH_KEY. */
 export const BYO_CONFIG_EPOCH_KEY = "ai.byo.configEpoch";
+export const BYO_CONFIG_LOCK_NAMESPACE = "cna.app-setting";
 /** Optional deploy-supplied epoch; must be identical on web and api. */
 export const AI_CONFIG_EPOCH_ENV = "CNA_AI_CONFIG_EPOCH";
 const DEPLOY_EPOCH_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -464,6 +465,8 @@ function runByoTransaction<T>(fn: (tx: Tx) => Promise<T>): Promise<T> {
     async (tx) => {
       // set_config(..., true) is SET LOCAL: it ends with this transaction.
       await tx.$queryRaw`SELECT set_config('lock_timeout', ${`${BYO_ACK_LOCK_TIMEOUT_MS}ms`}, true), set_config('statement_timeout', ${`${BYO_ACK_STATEMENT_TIMEOUT_MS}ms`}, true)`;
+      // A row lock cannot serialize first insertion with a withdrawal that sees no row.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${BYO_CONFIG_LOCK_NAMESPACE}), hashtext(${BYO_CONFIG_EPOCH_KEY}))`;
       return fn(tx);
     },
     { timeout: BYO_ACK_TRANSACTION_TIMEOUT_MS },

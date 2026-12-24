@@ -32,6 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the reason `config-invalid`; when it deletes one, the stored configuration
   gets a fresh epoch, so a form loaded earlier cannot confirm. The destructive PostgreSQL integration test refuses any
   `DATABASE_URL` that is not a loopback, test-named database.
+  Both tiers take the same transaction lock before reading or creating the
+  epoch row, so a first insert cannot race with a withdrawal that sees no row.
   - **Breaking for operators:** existing acknowledgements carry no epoch, so
     they are retired on the first start of this release, with a best-effort audit row. An
     admin must acknowledge once more.

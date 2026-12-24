@@ -605,6 +605,8 @@ BYO_CONFIG_EPOCH_INSERT_SQL = (
     'INSERT INTO "AppSetting" (key, value, "createdAt", "updatedAt")'
     " VALUES (%s, %s, NOW(), NOW()) ON CONFLICT (key) DO NOTHING"
 )
+BYO_CONFIG_LOCK_NAMESPACE = "cna.app-setting"
+BYO_CONFIG_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))"
 BYO_SETTING_SELECT_FOR_UPDATE_SQL = 'SELECT value FROM "AppSetting" WHERE key = %s FOR UPDATE'
 BYO_CONFIG_EPOCH_UPDATE_SQL = (
     'UPDATE "AppSetting" SET value = %s, "updatedAt" = NOW() WHERE key = %s'
@@ -618,7 +620,8 @@ def observe_byo_config() -> ByoConfigObservation | None:
     observeByoConfig(); the api never confirms or clears an ack (R1/R2 are
     web-only). One transaction under SET LOCAL lock and statement timeouts:
 
-    1. INSERT the epoch row for the current configuration with a fresh token,
+    1. Take the shared epoch advisory lock, then INSERT the epoch row for the
+       current configuration with a fresh token,
        ON CONFLICT (key) DO NOTHING. A row inserted here (first run after the
        upgrade, or a concurrent first run that lost the insert) is not a
        configuration change.
@@ -674,7 +677,7 @@ def observe_byo_config() -> ByoConfigObservation | None:
     deleted_ack: str | None = None
     with _get_db() as conn:
         with conn.cursor() as cur:
-            _set_byo_observation_timeouts(cur)
+            _begin_byo_observation(cur)
             cur.execute(
                 BYO_CONFIG_EPOCH_INSERT_SQL,
                 (BYO_CONFIG_EPOCH_KEY, _byo_config_epoch_value(str(uuid.uuid4()), current)),
@@ -706,12 +709,14 @@ def observe_byo_config() -> ByoConfigObservation | None:
     return ByoConfigObservation(epoch=stored_epoch, changed=changed, deleted_ack=deleted_ack)
 
 
-def _set_byo_observation_timeouts(cur: Any) -> None:
+def _begin_byo_observation(cur: Any) -> None:
     # set_config(..., true) is SET LOCAL: it ends with this transaction.
     cur.execute(
         "SELECT set_config('lock_timeout', %s, true), set_config('statement_timeout', %s, true)",
         (f"{BYO_ACK_LOCK_TIMEOUT_MS}ms", f"{BYO_ACK_STATEMENT_TIMEOUT_MS}ms"),
     )
+    # Match the web tier, including when the epoch row does not exist yet.
+    cur.execute(BYO_CONFIG_LOCK_SQL, (BYO_CONFIG_LOCK_NAMESPACE, BYO_CONFIG_EPOCH_KEY))
 
 
 def _delete_byo_ack(cur: Any) -> str | None:
@@ -746,7 +751,7 @@ def _observe_invalid_byo_config() -> ByoConfigObservation:
     deleted_ack: str | None = None
     with _get_db() as conn:
         with conn.cursor() as cur:
-            _set_byo_observation_timeouts(cur)
+            _begin_byo_observation(cur)
             cur.execute(BYO_SETTING_SELECT_FOR_UPDATE_SQL, (BYO_CONFIG_EPOCH_KEY,))
             row = cur.fetchone()
             stored = _parse_byo_config_epoch(row["value"]) if row is not None else None

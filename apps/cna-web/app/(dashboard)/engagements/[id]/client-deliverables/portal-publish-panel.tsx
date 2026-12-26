@@ -63,6 +63,10 @@ export function PortalPublishPanel({
   const [isRevoking, startRevoke] = useTransition();
   const [revoked, setRevoked] = useState<{ error?: string; revokedCount?: number } | null>(null);
 
+  // A retired-key state outranks a URL cached from an earlier publish: that
+  // link no longer opens, so it must not stay on screen to copy (CORE #308).
+  const portalUrl = republishNeeded ? undefined : result?.portalUrl;
+
   const isLive =
     latestPublication !== null && new Date(latestPublication.expiresAt) > new Date();
 
@@ -91,9 +95,9 @@ export function PortalPublishPanel({
   }
 
   async function handleCopy() {
-    if (!result?.portalUrl) return;
+    if (!portalUrl) return;
     try {
-      await navigator.clipboard.writeText(result.portalUrl);
+      await navigator.clipboard.writeText(portalUrl);
       setCopied(true);
     } catch {
       // Selection fallback: the URL is visible in the input below.
@@ -114,7 +118,7 @@ export function PortalPublishPanel({
             so it can be withdrawn at any time. It expires automatically and is shown only
             once — copy it now. Publishing again withdraws the previous link.
           </p>
-          {latestPublication && !result?.portalUrl && (
+          {latestPublication && !portalUrl && (
             <PublicationStatus
               publication={latestPublication}
               isLive={isLive}
@@ -151,7 +155,7 @@ export function PortalPublishPanel({
         )}
       </div>
 
-      {storageAvailable && (isLive || result?.portalUrl) && (
+      {storageAvailable && (isLive || portalUrl) && (
         <div className="mt-4 flex flex-wrap items-center gap-3">
           <button
             type="button"
@@ -188,33 +192,58 @@ export function PortalPublishPanel({
         </div>
       )}
 
-      {result?.portalUrl && (
-        <div className="mt-4 rounded-lg border border-teal-800/40 bg-teal-50 px-3 py-3 text-sm text-teal-700 dark:bg-teal-900/20 dark:text-teal-300">
-          <p className="font-medium">
-            Portal published — {result.deliverableCount} deliverable(s). Expires{" "}
-            {result.expiresAt ? new Date(result.expiresAt).toLocaleString() : "in 7 days"}.
-          </p>
-          <div className="mt-2 flex items-center gap-2">
-            <input
-              type="text"
-              readOnly
-              value={result.portalUrl}
-              onFocus={(e) => e.target.select()}
-              className="w-full rounded-lg border border-teal-800/30 bg-white/70 px-3 py-1.5 text-xs text-navy-800 dark:bg-navy-800/60 dark:text-navy-100"
-            />
-            <button
-              type="button"
-              onClick={handleCopy}
-              className="shrink-0 rounded-lg border border-teal-800/40 px-3 py-1.5 text-xs font-medium hover:bg-teal-100/60 dark:hover:bg-teal-900/40"
-            >
-              {copied ? "Copied" : "Copy link"}
-            </button>
-          </div>
-          <p className="mt-2 text-xs opacity-80">
-            This link is not stored anywhere — if it is lost, re-publish to issue a new one.
-          </p>
-        </div>
+      {portalUrl && (
+        <PublishedLink
+          portalUrl={portalUrl}
+          deliverableCount={result?.deliverableCount}
+          expiresAt={result?.expiresAt}
+          copied={copied}
+          onCopy={handleCopy}
+        />
       )}
     </section>
+  );
+}
+
+/** The one-time display of a freshly issued portal link. */
+function PublishedLink({
+  portalUrl,
+  deliverableCount,
+  expiresAt,
+  copied,
+  onCopy,
+}: {
+  portalUrl: string;
+  deliverableCount?: number;
+  expiresAt?: string;
+  copied: boolean;
+  onCopy: () => void;
+}) {
+  return (
+    <div className="mt-4 rounded-lg border border-teal-800/40 bg-teal-50 px-3 py-3 text-sm text-teal-700 dark:bg-teal-900/20 dark:text-teal-300">
+      <p className="font-medium">
+        Portal published — {deliverableCount} deliverable(s). Expires{" "}
+        {expiresAt ? new Date(expiresAt).toLocaleString() : "in 7 days"}.
+      </p>
+      <div className="mt-2 flex items-center gap-2">
+        <input
+          type="text"
+          readOnly
+          value={portalUrl}
+          onFocus={(e) => e.target.select()}
+          className="w-full rounded-lg border border-teal-800/30 bg-white/70 px-3 py-1.5 text-xs text-navy-800 dark:bg-navy-800/60 dark:text-navy-100"
+        />
+        <button
+          type="button"
+          onClick={onCopy}
+          className="shrink-0 rounded-lg border border-teal-800/40 px-3 py-1.5 text-xs font-medium hover:bg-teal-100/60 dark:hover:bg-teal-900/40"
+        >
+          {copied ? "Copied" : "Copy link"}
+        </button>
+      </div>
+      <p className="mt-2 text-xs opacity-80">
+        This link is not stored anywhere — if it is lost, re-publish to issue a new one.
+      </p>
+    </div>
   );
 }

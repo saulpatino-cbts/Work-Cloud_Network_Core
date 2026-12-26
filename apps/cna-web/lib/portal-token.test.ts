@@ -9,6 +9,7 @@ import {
   portalLinkBase,
   portalTokenKey,
   portalSigningKeyId,
+  portalLinkStatus,
   portalTokenNeedsRepublish,
   PORTAL_BASE_URL_UNAVAILABLE,
   PORTAL_TOKEN_DEFAULT_TTL_HOURS,
@@ -104,6 +105,26 @@ describe("signing key id (CORE #308)", () => {
     // No usable key: the panel does not guess either way.
     vi.stubEnv("CREDENTIAL_ENCRYPTION_KEY", "");
     expect(portalTokenNeedsRepublish(oldId)).toBe(false);
+  });
+
+  it("judges only the publication the newest token backs, at the token's expiry", () => {
+    const now = new Date();
+    const oldId = portalSigningKeyId();
+    vi.stubEnv("CREDENTIAL_ENCRYPTION_KEY", OTHER_KEY);
+    const publication = { createdAt: inHours(-2), expiresAt: inHours(48) };
+    const token = { issuedAt: inHours(-1), expiresAt: inHours(24), revokedAt: null, signingKeyId: oldId };
+
+    // The token backs the publication: its retired signer flags it, its expiry rules.
+    expect(portalLinkStatus(publication, token, now)).toEqual({ expiresAt: token.expiresAt, republishNeeded: true });
+    // Token expired before the publication row: shown expired, never "live" again.
+    const expired = { ...token, expiresAt: inHours(-0.5) };
+    expect(portalLinkStatus(publication, expired, now)).toEqual({ expiresAt: expired.expiresAt, republishNeeded: false });
+    // Withdrawn: nothing to republish.
+    expect(portalLinkStatus(publication, { ...token, revokedAt: now }, now).republishNeeded).toBe(false);
+    // A later direct (storage-signed) publication has no token; the older one does not judge it.
+    const direct = { createdAt: inHours(-0.25), expiresAt: inHours(12) };
+    expect(portalLinkStatus(direct, token, now)).toEqual({ expiresAt: direct.expiresAt, republishNeeded: false });
+    expect(portalLinkStatus(null, token, now)).toEqual({ expiresAt: null, republishNeeded: false });
   });
 });
 

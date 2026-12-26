@@ -6,7 +6,7 @@ import { deleteDeliverableFromPortal, deleteDocument } from "./actions";
 import { ConfirmSubmitButton } from "@/components/ui/confirm-submit-button";
 import { PortalPublishPanel } from "./portal-publish-panel";
 import { isBlobStorageAvailable, isPortalPublishingAvailable } from "@/lib/storage";
-import { portalTokenNeedsRepublish } from "@/lib/portal-token";
+import { portalLinkStatus } from "@/lib/portal-token";
 
 interface PageProps {
   params: Promise<{ id: string }>;
@@ -80,28 +80,37 @@ export default async function ClientDeliverablesPage({ params }: PageProps) {
   const draftAssessments = assessments.filter((d) => d.publishedAt === null);
 
   // Latest portal publication — tolerant of a pending migration.
-  let latestPublication: { issuedAt: Date; expiresAt: Date; deliverableCount: number } | null =
-    null;
+  let latestPublication: {
+    issuedAt: Date;
+    expiresAt: Date;
+    createdAt: Date;
+    deliverableCount: number;
+  } | null = null;
   try {
     latestPublication = await prisma.portalPublication.findFirst({
       where: { engagementId: id },
       orderBy: { issuedAt: "desc" },
-      select: { issuedAt: true, expiresAt: true, deliverableCount: true },
+      select: { issuedAt: true, expiresAt: true, createdAt: true, deliverableCount: true },
     });
   } catch {
     /* migration pending */
   }
   // Board CORE #308. A key switch invalidates every outstanding portal link,
-  // but the publication row still looks live. Compare the live token's signer
-  // with the current key so the panel can say "republish needed" instead.
+  // but the publication row still looks live. When the newest token backs the
+  // latest publication, its signer and expiry decide what the panel shows.
   let republishNeeded = false;
+  let linkExpiresAt = latestPublication?.expiresAt ?? null;
   try {
-    const liveToken = await prisma.portalAccessToken.findFirst({
-      where: { engagementId: id, revokedAt: null, expiresAt: { gt: new Date() } },
+    const newestToken = await prisma.portalAccessToken.findFirst({
+      where: { engagementId: id },
       orderBy: { issuedAt: "desc" },
-      select: { signingKeyId: true },
+      select: { issuedAt: true, expiresAt: true, revokedAt: true, signingKeyId: true },
     });
-    republishNeeded = liveToken ? portalTokenNeedsRepublish(liveToken.signingKeyId) : false;
+    ({ expiresAt: linkExpiresAt, republishNeeded } = portalLinkStatus(
+      latestPublication,
+      newestToken,
+      new Date(),
+    ));
   } catch {
     /* migration pending */
   }
@@ -132,7 +141,7 @@ export default async function ClientDeliverablesPage({ params }: PageProps) {
           latestPublication
             ? {
                 issuedAt: latestPublication.issuedAt.toISOString(),
-                expiresAt: latestPublication.expiresAt.toISOString(),
+                expiresAt: (linkExpiresAt ?? latestPublication.expiresAt).toISOString(),
                 deliverableCount: latestPublication.deliverableCount,
               }
             : null

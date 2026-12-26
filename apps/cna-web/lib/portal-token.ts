@@ -254,6 +254,44 @@ export function portalTokenNeedsRepublish(signingKeyId: string | null): boolean 
   }
 }
 
+/** The latest portal publication, as the panel reads it. */
+export interface PortalPublicationRow {
+  createdAt: Date;
+  expiresAt: Date;
+}
+
+/** The newest PortalAccessToken row for the engagement, if any. */
+export interface PortalTokenRow {
+  issuedAt: Date;
+  expiresAt: Date;
+  revokedAt: Date | null;
+  signingKeyId: string | null;
+}
+
+/**
+ * What the panel shows for the latest publication (CORE #308).
+ *
+ * A web publish writes its token only after the API has recorded the
+ * publication, so the newest token backs that publication's link exactly when
+ * it was issued at or after the row. A later direct (storage-signed)
+ * publication has no token: an older token must not mark it as needing a
+ * republish. When the token backs the link, the link dies at the token's
+ * expiry, which is set before the upload and so can precede the publication's.
+ */
+export function portalLinkStatus(
+  publication: PortalPublicationRow | null,
+  token: PortalTokenRow | null,
+  now: Date,
+): { expiresAt: Date | null; republishNeeded: boolean } {
+  if (!publication) return { expiresAt: null, republishNeeded: false };
+  if (!token || token.issuedAt < publication.createdAt) {
+    return { expiresAt: publication.expiresAt, republishNeeded: false };
+  }
+  const expiresAt = token.expiresAt < publication.expiresAt ? token.expiresAt : publication.expiresAt;
+  const live = token.revokedAt === null && expiresAt > now;
+  return { expiresAt, republishNeeded: live && portalTokenNeedsRepublish(token.signingKeyId) };
+}
+
 function sign(signingInput: string): Buffer {
   return createHmac("sha256", portalTokenKey()).update(signingInput, "utf8").digest();
 }

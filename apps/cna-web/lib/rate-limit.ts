@@ -1,425 +1,369 @@
-// Appliance-wide rate limiter for Server Actions and route handlers.
+// Shared, fail-closed rate limiter for Server Actions and API routes (OWA-02).
 //
-// Shared, atomic, fail closed (CORE #314)
-// ----------------------------------------
-// Counters used to live in a Map inside each Node process, so every declared
-// limit was granted once per web replica: with N replicas a caller had N
-// budgets. They now live in PostgreSQL, which every replica already shares,
-// in `RateLimitCounter` — one row per (action, hashed key, window length).
-// Transactions serialize requests for the same key/window, so two replicas
-// cannot both spend the last attempt.
+// Shared counter (board CORE #314)
+// --------------------------------
+// The counter used to live in a per-process Map, so every budget here — BYO
+// key probes, copilot chat, analysis, compliance, interactive reports,
+// discovery, the break-glass login keyed by client address, the audit refusal
+// budget — applied per web replica: with N replicas an attacker got N times
+// the budget. The counter now lives in the appliance's PostgreSQL, table
+//    "RateLimitBucket", one row per (action, key, window), and every replica decides
+// against the same row:
 //
-//  - Rolling windows based on database-clock timestamps. Only allowed attempts
-//    are recorded, and replica clock skew cannot split one budget or move its
-//    expiry.
-//  - Fail closed. Any store error, timeout or unexpected result denies the
-//    request. Only the error NAME is logged: a Prisma error renders the query
-//    and its parameters.
-//  - The key is stored as a SHA-256, so client addresses (break-glass login)
-//    and portal token ids are never written in clear.
+//  - An INSERT ... ON CONFLICT DO UPDATE ... WHERE ... RETURNING both
+//    decides and records the hit. Concurrent callers for
+//    the same key serialize on the row lock, and under READ COMMITTED the
+//    conflict WHERE is re-evaluated against the latest row version, so the
+//    decision is atomic across replicas. The transaction bounds database wait
+//    times and can reclaim an expired batch before retrying capped admission.
+//  - ONE clock. Every timestamp is the database's `now()`; application clocks
+//    are ignored, so replicas whose clocks disagree still share one window.
+//  - Sliding log, exactly as before: the row holds the hit times inside the
+//    window, so there is no fixed-window boundary where 2x the budget fits.
+//  - FAIL CLOSED. If the store cannot be reached or errors, the check returns
+//    false (refused), the notice returns false and a reset is swallowed. A
+//    limiter that allowed on error would be removed by anyone able to make the
+//    database slow. The failure is logged at most once per
+//    RATE_LIMIT_STORE_ERROR_LOG_INTERVAL_MS per process, with the action name
+//    and the error's class/code only — never the key (a client address or
+//    user id) and never the error message (it can carry the connection URL).
+//  - Key privacy. The row stores sha256(key), never the key: keys include
+//    client addresses. The action name is a code constant and stored plain.
 //
-// Bounding and partitioning (CORE T-712), kept from the in-memory version
-// ----------------------------------------------------------------------
-// Some keys are influenced by an unauthenticated caller (the break-glass
-// login keys on client address). So:
+// Bounding and partitioning (CORE T-712), carried into the shared store
+// ---------------------------------------------------------------------
+// This was written for keys that are authenticated user ids — a small,
+// trusted set. It is now also keyed by client address on the break-glass
+// login, where an unauthenticated remote caller influences the key. Three
+// consequences, all still handled:
 //
-//  1. Each action holds at most `MAX_RATE_LIMIT_KEYS` ordinary key/window
-//     rows, plus two slots for the fixed break-glass fallback keys. New keys
-//     and expired-key renewals are serialized by action so concurrent
-//     admissions cannot race past the cap. A new key is refused rather than an
-//     old one evicted, which would let a caller churn keys to clear its own
-//     exhausted bucket. The cap is per action, so churn on one feature cannot
-//     deny another.
-//  2. Expired rows are deleted against their OWN window, in bounded batches.
-//     Admission prunes one bounded batch for its action before checking the
-//     cap; a periodic cleanup removes expired rows elsewhere in the table.
-//     Cleanup never decides a request and its failure never fails one.
+//  1. Unbounded growth. Every address that ever reached the endpoint would
+//     occupy a row forever. Each row carries its OWN expiresAt (its last
+//     allowed hit plus its own window), rows past it are deleted in bounded
+//    batches by a throttled background sweep, and each namespace is capped at
+//    MAX_RATE_LIMIT_KEYS stored keys. The cap is a soft bound: it is checked
+//     in the same statement as the insert, but two replicas inserting
+//     distinct new keys at the same instant can each see room, so a namespace
+//     can overshoot by the number of concurrent new-key inserts. It still
+//     bounds growth, which is its job.
+//  2. Cross-feature denial of service. The cap counts stored keys per action
+//     name, so address churn on the login cannot fill the cap and refuse
+//     every *authenticated* server action, or refuse the fail-closed bucket
+//     that keeps break-glass reachable. A caller may mark a key `reserved` —
+//     a key the code itself supplies, not one derived from a request — which
+//     is exempt from the cap.
+//  3. Eviction as a bypass. At the cap a new key is refused rather than a
+//     live one evicted, because a caller able to churn keys could otherwise
+//     evict their own exhausted bucket on demand. For the same reason expiry
+//     is driven by each row's OWN window (its expiresAt), never the window of
+//     whoever happened to trigger the sweep: a 60-second caller must not be
+//     able to clear a 15-minute or 1-hour bucket.
+//
+// A statement waiting for a row lock can see hits newer than its own timestamp.
+// Count them conservatively; never discard a hit simply because it looks newer.
+//
+// Tests install `createMemoryRateLimitStore()` from `./rate-limit-memory` with
+// `setRateLimitStoreForTesting`; production always uses the PostgreSQL store.
+
 import { createHash } from "node:crypto";
 
-/** Most key/window counter rows one action may hold, excluding reserved slots. */
+import { Prisma, PrismaClient } from "@prisma/client";
+
+/** Most distinct stored keys one action may hold at once (a soft bound; see the header). */
 export const MAX_RATE_LIMIT_KEYS = 10_000;
 
-/** Fixed edge-fallback keys that must remain reachable at the ordinary cap. */
-export const MAX_RATE_LIMIT_RESERVED_KEYS = 2;
-
-/** Bound on the transaction that admits a new key. */
-export const RATE_LIMIT_COUNTER_TRANSACTION_TIMEOUT_MS = 30_000;
-
-/** Default budget for callers that pass no limit. */
-export const DEFAULT_RATE_LIMIT = 5;
-/** Default window for callers that pass no window. */
-export const DEFAULT_RATE_LIMIT_WINDOW_MS = 60_000;
-
-/** Least time between two expired-row cleanups started by one process. */
+/** Minimum gap between background sweeps of expired rows, per store instance. */
 export const RATE_LIMIT_CLEANUP_INTERVAL_MS = 60_000;
-/** Rows one cleanup statement deletes at most. */
-export const RATE_LIMIT_CLEANUP_BATCH_SIZE = 5_000;
-/** Statements one cleanup runs at most, so it can never run unbounded. */
-export const RATE_LIMIT_CLEANUP_MAX_BATCHES = 10;
+
+/** Most expired rows one sweep deletes, so a sweep is never an unbounded statement. */
+export const RATE_LIMIT_CLEANUP_BATCH = 5_000;
+
+/** Minimum gap between "shared store unavailable" log lines, per process. */
+export const RATE_LIMIT_STORE_ERROR_LOG_INTERVAL_MS = 60_000;
+
+/** The action name logged when the background sweep itself fails. */
+const SWEEP_LOG_ACTION = "rate-limit.sweep";
+
+/** Shape a logged error code must have; anything else is not logged. */
+const SAFE_ERROR_CODE = /^[A-Z0-9_]{1,16}$/;
+
+const LOCK_TIMEOUT = "500ms";
+const STATEMENT_TIMEOUT = "1500ms";
+const TRANSACTION_MAX_WAIT_MS = 500;
+const TRANSACTION_TIMEOUT_MS = 3_000;
+
+/** Default limit and window for `checkRateLimit`: 5 requests per 60 seconds. */
+const DEFAULT_LIMIT = 5;
+const DEFAULT_WINDOW_MS = 60_000;
 
 /** Options for callers that need more than the default behaviour. */
 export interface RateLimitOptions {
   /**
-   * Marks one of the fixed edge-fallback keys the code supplies, never a value
-   * derived from a request. Reserved keys can use the two slots above the
-   * ordinary cap; never set this for attacker-influenced keys.
+   * Marks a key the code itself supplies — a fixed constant, not a value
+   * derived from a request — so it is exempt from the key cap. Only safe for
+   * a bounded set of literal keys; never for anything an attacker influences.
    */
   reserved?: boolean;
 }
 
-/** One increment request against the shared store. */
-export interface RateLimitIncrement {
-  action: string;
-  keyHash: string;
-  /** Rolling window length, in milliseconds. */
-  windowMs: number;
-  /** Maximum allowed attempts in the rolling window. */
-  limit: number;
-  reserved: boolean;
-  maxKeys: number;
-}
-
 /**
- * The shared counter. Every method is one atomic store operation; the
- * production implementation is `createPostgresRateLimitStore`.
+ * Where the counters live. Implementations may reject; the public functions
+ * below turn any rejection into a refusal.
  */
 export interface RateLimitStore {
-  /**
-   * Records an allowed attempt and returns its ordinal in the rolling window.
-   * Returns limit + 1 when the rolling budget is spent, or null when a new
-   * key/window row is refused because the action has reached its cap.
-   */
-  increment(request: RateLimitIncrement): Promise<number | null>;
-  /** Marks every live window of the key noticed; true when one was not already. */
-  consumeNotice(action: string, keyHash: string): Promise<boolean>;
-  /** Drops every window of the key for the action. */
-  reset(action: string, keyHash: string): Promise<void>;
-  /** Deletes at most `batchSize` expired rows; returns how many it deleted. */
-  deleteExpired(batchSize: number): Promise<number>;
-}
-
-/** The limiter's public surface; `createRateLimiter` binds it to a store. */
-export interface RateLimiter {
+  /** Records a hit and returns true, or returns false (and records nothing) when limited. */
   check(
+    namespace: string,
     key: string,
-    actionName: string,
-    limit?: number,
-    windowMs?: number,
-    options?: RateLimitOptions,
+    limit: number,
+    windowMs: number,
+    reserved: boolean
   ): Promise<boolean>;
-  consumeNotice(key: string, actionName: string): Promise<boolean>;
-  reset(key: string, actionName: string): Promise<void>;
-  /** Runs one bounded cleanup now; resolves with the rows deleted. */
-  cleanupExpired(): Promise<number>;
+  /** True exactly once per limited key per window. */
+  consumeNotice(namespace: string, key: string, windowMs: number): Promise<boolean>;
+  /** Forgets the key's budget in this namespace. */
+  reset(namespace: string, key: string): Promise<void>;
 }
 
-/** SHA-256 of the limiter key: the only form of a key the store ever sees. */
-export function hashRateLimitKey(key: string): string {
+/** The PostgreSQL store, which can also sweep expired rows on demand. */
+export interface PostgresRateLimitStore extends RateLimitStore {
+  /** Deletes up to one batch of expired rows; resolves to the number deleted. */
+  sweepExpired(): Promise<number>;
+}
+
+/** Tunables for `createPostgresRateLimitStore`; every field defaults to the module constant. */
+export interface PostgresRateLimitStoreOptions {
+  maxKeysPerNamespace?: number;
+  cleanupIntervalMs?: number;
+  cleanupBatch?: number;
+}
+
+type RateLimitSqlClient = Pick<PrismaClient, "$transaction">;
+
+let lastStoreErrorLogAt = Number.NEGATIVE_INFINITY;
+
+/**
+ * Logs a store failure without the key or the error message. Throttled so a
+ * database outage does not turn every request into a log line.
+ */
+function logStoreError(action: string, error: unknown): void {
+  const now = Date.now();
+  if (now - lastStoreErrorLogAt < RATE_LIMIT_STORE_ERROR_LOG_INTERVAL_MS) return;
+  lastStoreErrorLogAt = now;
+  const code = (error as { code?: unknown } | null)?.code;
+  console.error("[rate-limit] shared store unavailable; refusing", {
+    action,
+    error: error instanceof Error ? error.name : "unknown",
+    ...(typeof code === "string" && SAFE_ERROR_CODE.test(code) ? { code } : {}),
+  });
+}
+
+/** sha256 of the key, hex. The raw key — possibly a client address — is never stored. */
+function hashKey(key: string): string {
   return createHash("sha256").update(key, "utf8").digest("hex");
 }
 
-function errorName(error: unknown): string {
-  return error instanceof Error ? error.name : "unknown error";
-}
-
-function isWholePositive(value: number): boolean {
-  return Number.isSafeInteger(value) && value > 0;
-}
-
-/** Construction options; production uses the defaults. */
-export interface RateLimiterOptions {
-  /** Clock that paces cleanup only; windows always come from the store's clock. */
-  clock?: () => number;
-  /** Per-action key cap; defaults to `MAX_RATE_LIMIT_KEYS`. */
-  maxKeys?: number;
-}
-
-export function createRateLimiter(
-  store: RateLimitStore,
-  { clock = Date.now, maxKeys = MAX_RATE_LIMIT_KEYS }: RateLimiterOptions = {},
-): RateLimiter {
-  let lastCleanupAt = Number.NEGATIVE_INFINITY;
-  let cleanupRunning = false;
-
-  async function cleanupExpired(): Promise<number> {
-    let deleted = 0;
-    for (let batch = 0; batch < RATE_LIMIT_CLEANUP_MAX_BATCHES; batch++) {
-      const removed = await store.deleteExpired(RATE_LIMIT_CLEANUP_BATCH_SIZE);
-      deleted += removed;
-      if (removed < RATE_LIMIT_CLEANUP_BATCH_SIZE) break;
-    }
-    return deleted;
-  }
-
-  /** Starts a cleanup in the background when one is due. Never throws. */
-  function maybeCleanup(): void {
-    const now = clock();
-    if (cleanupRunning || now - lastCleanupAt < RATE_LIMIT_CLEANUP_INTERVAL_MS) return;
-    lastCleanupAt = now;
-    cleanupRunning = true;
-    cleanupExpired()
-      .catch((error: unknown) => {
-        console.error(`[rate-limit] cleanup failed: ${errorName(error)}`);
-      })
-      .finally(() => {
-        cleanupRunning = false;
-      });
-  }
-
-  return {
-    async check(key, actionName, limit = DEFAULT_RATE_LIMIT, windowMs = DEFAULT_RATE_LIMIT_WINDOW_MS, options = {}) {
-      // A malformed budget is a programming error; refuse rather than guess.
-      if (!isWholePositive(limit) || !isWholePositive(windowMs) || !isWholePositive(maxKeys)) return false;
-      let count: number | null;
-      try {
-        count = await store.increment({
-          action: actionName,
-          keyHash: hashRateLimitKey(key),
-          windowMs,
-          limit,
-          reserved: options.reserved === true,
-          maxKeys,
-        });
-      } catch (error) {
-        // Fail closed: an unreachable store must not mean "unlimited".
-        console.error(`[rate-limit] store unavailable, request denied: ${errorName(error)}`);
-        return false;
-      }
-      maybeCleanup();
-      return typeof count === "number" && Number.isFinite(count) && count >= 1 && count <= limit;
-    },
-
-    async consumeNotice(key, actionName) {
-      try {
-        return await store.consumeNotice(actionName, hashRateLimitKey(key));
-      } catch (error) {
-        console.error(`[rate-limit] notice lookup failed: ${errorName(error)}`);
-        return false;
-      }
-    },
-
-    async reset(key, actionName) {
-      // A failed reset leaves the budget spent, which is the safe direction.
-      try {
-        await store.reset(actionName, hashRateLimitKey(key));
-      } catch (error) {
-        console.error(`[rate-limit] reset failed: ${errorName(error)}`);
-      }
-    },
-
-    cleanupExpired,
-  };
-}
-
-/** Operations available on both Prisma's client and interactive transaction client. */
-export interface RateLimitSqlOperations {
-  $queryRaw<T = unknown>(query: TemplateStringsArray, ...values: unknown[]): Promise<T>;
-  $executeRaw(query: TemplateStringsArray, ...values: unknown[]): Promise<number>;
-}
-
-/** Structural subset of PrismaClient the store needs; keeps tests free of a real client. */
-export interface RateLimitSql extends RateLimitSqlOperations {
-  $transaction<T>(
-    work: (transaction: RateLimitSqlOperations) => Promise<T>,
-    options: { timeout: number },
-  ): Promise<T>;
-}
-
 /**
- * The production store. Every statement is a tagged template, so each value
- * is a bound parameter, and every timestamp comes from the database clock.
+ * The shared PostgreSQL store. Works with any PrismaClient whose database
+ * has the "RateLimitBucket" table, so an integration
+ * test can run two instances against one database. Every statement is a
+ * `Prisma.sql` template with bound parameters — never an unsafe raw query.
  */
-export function createPostgresRateLimitStore(getSql: () => Promise<RateLimitSql>): RateLimitStore {
+export function createPostgresRateLimitStore(
+  client: RateLimitSqlClient,
+  opts: PostgresRateLimitStoreOptions = {}
+): PostgresRateLimitStore {
+  const maxKeys = opts.maxKeysPerNamespace ?? MAX_RATE_LIMIT_KEYS;
+  const cleanupIntervalMs = opts.cleanupIntervalMs ?? RATE_LIMIT_CLEANUP_INTERVAL_MS;
+  const cleanupBatch = opts.cleanupBatch ?? RATE_LIMIT_CLEANUP_BATCH;
+  let lastCleanupAt = Number.NEGATIVE_INFINITY;
+
+  function bounded<T>(operation: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
+    return client.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT set_config('lock_timeout', ${LOCK_TIMEOUT}, true),
+          set_config('statement_timeout', ${STATEMENT_TIMEOUT}, true)`;
+        return operation(tx);
+      },
+      {
+        isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+        maxWait: TRANSACTION_MAX_WAIT_MS,
+        timeout: TRANSACTION_TIMEOUT_MS,
+      },
+    );
+  }
+
+  function deleteExpired(tx: Prisma.TransactionClient, namespace?: string): Promise<number> {
+    const scope = namespace === undefined ? Prisma.empty : Prisma.sql`AND "namespace" = ${namespace}`;
+    return tx.$executeRaw(Prisma.sql`
+      DELETE FROM "RateLimitBucket"
+      WHERE "expiresAt" < now()
+        AND ctid IN (
+          SELECT ctid FROM "RateLimitBucket"
+          WHERE "expiresAt" < now() ${scope}
+          LIMIT ${cleanupBatch}::int
+          FOR UPDATE SKIP LOCKED
+        )`);
+  }
+
+  function sweepExpired(): Promise<number> {
+    return bounded((tx) => deleteExpired(tx));
+  }
+
+  /** Fire-and-forget, at most once per cleanupIntervalMs; never awaited by a caller. */
+  function maybeSweep(): void {
+    const now = Date.now();
+    if (now - lastCleanupAt < cleanupIntervalMs) return;
+    lastCleanupAt = now;
+    sweepExpired().catch((error: unknown) => logStoreError(SWEEP_LOG_ACTION, error));
+  }
+
   return {
-    async increment({ action, keyHash, windowMs, limit, reserved, maxKeys }) {
-      const sql = await getSql();
-      return sql.$transaction(
-        async (transaction) => {
-          type CounterState = { nowMs: number; stored: boolean; activeAttempts: number[] };
-
-          const readState = async (): Promise<CounterState> => {
-            const state = await transaction.$queryRaw<
-              Array<{ nowMs: bigint | number | string; attempts: bigint[] | string[] | null }>
-            >`
-              WITH clock AS (
-                SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint AS "nowMs"
-              )
-              SELECT clock."nowMs", counter."attempts"
-                FROM clock
-                LEFT JOIN "RateLimitCounter" AS counter
-                  ON counter."action" = ${action}
-                 AND counter."keyHash" = ${keyHash}
-                 AND counter."windowMs" = ${windowMs}::int`;
-            if (state.length !== 1) throw new Error("Invalid rate-limit counter state");
-            const nowMs = Number(state[0].nowMs);
-            if (!Number.isSafeInteger(nowMs)) throw new Error("Invalid rate-limit database clock");
-            const storedAttempts = state[0].attempts;
-            if (storedAttempts !== null && !Array.isArray(storedAttempts)) {
-              throw new Error("Invalid rate-limit attempt history");
-            }
-            const timestamps = (storedAttempts ?? []).map(Number);
-            if (timestamps.some((timestamp) => !Number.isSafeInteger(timestamp))) {
-              throw new Error("Invalid rate-limit attempt history");
-            }
-            return {
-              nowMs,
-              stored: storedAttempts !== null,
-              activeAttempts: timestamps.filter(
-                (timestamp) => timestamp <= nowMs && nowMs - timestamp < windowMs,
-              ),
-            };
-          };
-
-          const encode = (attempts: number[]) => JSON.stringify(attempts.map(String));
-
-          const lockKey = JSON.stringify([action, keyHash, windowMs]);
-          await transaction.$queryRaw`
-            SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`;
-
-          let state = await readState();
-          if (state.activeAttempts.length >= limit) return state.activeAttempts.length + 1;
-
-          if (state.stored && state.activeAttempts.length > 0) {
-            // Renewing a live row never adds one, so it skips the action lock.
-            // UPDATE only: if cleanup removed the row in flight, nothing is
-            // re-created here; the locked admission path below decides it.
-            const nextAttempts = [...state.activeAttempts, state.nowMs];
-            const updated = await transaction.$queryRaw<Array<{ count: number }>>`
-              UPDATE "RateLimitCounter"
-                 SET "attempts" = ARRAY(
-                       SELECT item.value::bigint
-                         FROM jsonb_array_elements_text(${encode(nextAttempts)}::jsonb) AS item(value)
-                     ),
-                     "expiresAt" = ${state.nowMs + windowMs}::bigint
-               WHERE "action" = ${action}
-                 AND "keyHash" = ${keyHash}
-                 AND "windowMs" = ${windowMs}::int
-              RETURNING cardinality("attempts") AS "count"`;
-            if (updated.length === 1) return Number(updated[0].count);
-          }
-
-          // New keys, expired renewals and rows pruned in flight are admitted
-          // one at a time per action, so concurrent admissions cannot race
-          // past the cap. Only this path inserts.
-          await transaction.$queryRaw`
-            SELECT pg_advisory_xact_lock(hashtextextended(${action}, 0))`;
-          await transaction.$executeRaw`
-            DELETE FROM "RateLimitCounter"
-             WHERE ctid = ANY(ARRAY(
-               SELECT ctid FROM "RateLimitCounter"
-                WHERE "action" = ${action}
-                  AND "expiresAt" <= floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint
-                LIMIT ${RATE_LIMIT_CLEANUP_BATCH_SIZE}::int
-             ))`;
-
-          // Reread after waiting for the lock: the row may be gone, and the
-          // attempt is timestamped when it is admitted, not when it queued.
-          state = await readState();
-          if (state.activeAttempts.length >= limit) return state.activeAttempts.length + 1;
-
-          if (!state.stored) {
-            const maxRows = maxKeys + (reserved ? MAX_RATE_LIMIT_RESERVED_KEYS : 0);
-            const rows = await transaction.$queryRaw<Array<{ count: bigint | number | string }>>`
-              SELECT count(*) AS "count" FROM (
-                SELECT 1 FROM "RateLimitCounter"
-                 WHERE "action" = ${action}
-                 LIMIT ${maxRows}::int
-              ) AS capped`;
-            if (rows.length !== 1 || !Number.isSafeInteger(Number(rows[0]?.count))) {
-              throw new Error("Invalid rate-limit key count");
-            }
-            if (Number(rows[0]?.count) >= maxRows) return null;
-          }
-
-          const nextAttempts = [...state.activeAttempts, state.nowMs];
-          const inserted = await transaction.$queryRaw<Array<{ count: number }>>`
-            INSERT INTO "RateLimitCounter" ("action", "keyHash", "windowMs", "attempts", "expiresAt")
-            VALUES (
-              ${action},
-              ${keyHash},
-              ${windowMs}::int,
-              ARRAY(
-                SELECT item.value::bigint
-                  FROM jsonb_array_elements_text(${encode(nextAttempts)}::jsonb) AS item(value)
-              ),
-              ${state.nowMs + windowMs}::bigint
+    async check(namespace, key, limit, windowMs, reserved) {
+      const keyHash = hashKey(key);
+      // Millisecond precision to match the column, used for both the stamp and
+      // the comparisons so a just-written hit is never "in the future".
+      const nowMs = Prisma.sql`now()::timestamptz(3)`;
+      const window = Prisma.sql`(${windowMs}::double precision * interval '1 millisecond')`;
+      const allowed = await bounded(async (tx) => {
+        const attempt = async () => {
+          const [result] = await tx.$queryRaw<{ allowed: boolean; capped: boolean }[]>(Prisma.sql`
+        WITH admission AS (
+          SELECT ${reserved}::boolean
+            OR EXISTS (
+              SELECT 1 FROM "RateLimitBucket"
+              WHERE "namespace" = ${namespace}::text AND "keyHash" = ${keyHash}::text
+                AND "windowMs" = ${windowMs}::int
             )
-            ON CONFLICT ("action", "keyHash", "windowMs")
-            DO UPDATE SET
-              "attempts" = EXCLUDED."attempts",
-              "expiresAt" = EXCLUDED."expiresAt",
-              "noticed" = CASE
-                WHEN cardinality(EXCLUDED."attempts") = 1 THEN false
-                ELSE "RateLimitCounter"."noticed"
-              END
-            RETURNING cardinality("attempts") AS "count"`;
-          if (inserted.length !== 1) throw new Error("Rate-limit counter was not recorded");
-          return Number(inserted[0].count);
-        },
-        { timeout: RATE_LIMIT_COUNTER_TRANSACTION_TIMEOUT_MS },
-      );
+            OR (
+              SELECT count(*) FROM (
+                SELECT 1 FROM "RateLimitBucket"
+                WHERE "namespace" = ${namespace}::text
+                LIMIT ${maxKeys}::int
+              ) AS buckets
+            ) < ${maxKeys}::int AS admitted
+        ), recorded AS (
+        INSERT INTO "RateLimitBucket" ("namespace", "keyHash", "windowMs", "hits", "noticed", "expiresAt")
+        SELECT ${namespace}::text, ${keyHash}::text, ${windowMs}::int, ARRAY[${nowMs}]::timestamptz(3)[], false, ${nowMs} + ${window}
+        FROM admission WHERE admitted
+        ON CONFLICT ("namespace", "keyHash", "windowMs") DO UPDATE SET
+          "hits" = array_append(ARRAY(
+            SELECT h FROM unnest("RateLimitBucket"."hits") AS h
+            WHERE h > ${nowMs} - ${window}
+          ), ${nowMs}),
+          "noticed" = CASE WHEN "RateLimitBucket"."expiresAt" <= now() THEN false
+                           ELSE "RateLimitBucket"."noticed" END,
+          "expiresAt" = GREATEST("RateLimitBucket"."expiresAt", ${nowMs} + ${window})
+        WHERE (
+          SELECT count(*) FROM unnest("RateLimitBucket"."hits") AS h
+          WHERE h > ${nowMs} - ${window}
+        ) < ${limit}::double precision
+        RETURNING 1
+        )
+        SELECT EXISTS (SELECT 1 FROM recorded) AS allowed, NOT admitted AS capped FROM admission`);
+          return result;
+        };
+        const result = await attempt();
+        if (result?.capped && (await deleteExpired(tx, namespace)) > 0) {
+          return (await attempt())?.allowed === true;
+        }
+        return result?.allowed === true;
+      });
+      maybeSweep();
+      return allowed;
     },
 
-    async consumeNotice(action, keyHash) {
-      const sql = await getSql();
-      const updated = await sql.$executeRaw`
-        UPDATE "RateLimitCounter"
-           SET "noticed" = true
-         WHERE "action" = ${action}
-           AND "keyHash" = ${keyHash}
-           AND "noticed" = false
-           AND "expiresAt" > floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint`;
-      return updated > 0;
+    async consumeNotice(namespace, key, windowMs) {
+      const keyHash = hashKey(key);
+      const rows = await bounded((tx) => tx.$queryRaw<{ noticed: number }[]>(Prisma.sql`
+        UPDATE "RateLimitBucket" SET "noticed" = true
+        WHERE "namespace" = ${namespace}::text AND "keyHash" = ${keyHash}::text
+          AND "windowMs" = ${windowMs}::int
+          AND "noticed" = false AND "expiresAt" > now()
+        RETURNING 1 AS noticed`));
+      return rows.length > 0;
     },
 
-    async reset(action, keyHash) {
-      const sql = await getSql();
-      await sql.$executeRaw`
-        DELETE FROM "RateLimitCounter" WHERE "action" = ${action} AND "keyHash" = ${keyHash}`;
+    async reset(namespace, key) {
+      const keyHash = hashKey(key);
+      await bounded((tx) => tx.$executeRaw(Prisma.sql`
+        DELETE FROM "RateLimitBucket"
+        WHERE "namespace" = ${namespace}::text AND "keyHash" = ${keyHash}::text`));
     },
 
-    async deleteExpired(batchSize) {
-      const sql = await getSql();
-      return sql.$executeRaw`
-        DELETE FROM "RateLimitCounter"
-         WHERE ctid = ANY(ARRAY(
-           SELECT ctid FROM "RateLimitCounter"
-            WHERE "expiresAt" <= floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint
-            LIMIT ${batchSize}::int
-         ))`;
-    },
+    sweepExpired,
   };
 }
 
-// Imported lazily so that importing this module never constructs a Prisma
-// client — test suites and edge bundles that only need the types stay light.
-const defaultLimiter = createRateLimiter(
-  createPostgresRateLimitStore(async () => (await import("@/lib/prisma")).prisma),
-);
+let defaultStore: RateLimitStore | null = null;
+let activeStore: RateLimitStore | null = null;
+
+/** The installed store, or the PostgreSQL store on first use. */
+function store(): RateLimitStore {
+  if (activeStore) return activeStore;
+  // Keep the limiter off the application pool and let only logStoreError
+  // report its failures. The shared Prisma client logs errors automatically.
+  defaultStore ??= createPostgresRateLimitStore(new PrismaClient({ log: [] }));
+  return defaultStore;
+}
 
 /**
- * Consumes one unit of the caller's budget for an action and returns whether
- * the request may proceed. Default: 5 requests per 60-second window. Denies
- * when the shared store is unavailable.
+ * Installs a store for tests; `null` restores the default PostgreSQL store.
+ * Also resets the error-log throttle so each test sees its own first failure.
+ */
+export function setRateLimitStoreForTesting(next: RateLimitStore | null): void {
+  activeStore = next;
+  lastStoreErrorLogAt = Number.NEGATIVE_INFINITY;
+}
+
+/**
+ * Checks if a caller has exceeded their rate limit for a specific action, and
+ * records the attempt when it has not. Default: 5 requests per 60 seconds.
+ * Never rejects: a store failure is a refusal (fail closed).
  */
 export async function checkRateLimit(
   userId: string,
   actionName: string,
-  limit: number = DEFAULT_RATE_LIMIT,
-  windowMs: number = DEFAULT_RATE_LIMIT_WINDOW_MS,
-  options: RateLimitOptions = {},
+  limit: number = DEFAULT_LIMIT,
+  windowMs: number = DEFAULT_WINDOW_MS,
+  options: RateLimitOptions = {}
 ): Promise<boolean> {
-  return defaultLimiter.check(userId, actionName, limit, windowMs, options);
+  // Invalid budgets admit nothing; no need to ask the store.
+  if (
+    !Number.isFinite(limit) ||
+    limit <= 0 ||
+    !Number.isSafeInteger(windowMs) ||
+    windowMs <= 0
+  ) {
+    return false;
+  }
+  try {
+    return await store().check(actionName, userId, limit, windowMs, options.reserved === true);
+  } catch (error) {
+    logStoreError(actionName, error);
+    return false;
+  }
 }
 
 /**
- * Returns true the first time it is called for a key that has a live window,
- * and false on every later call until a new window starts. Lets a caller log
- * "this key is now rate limited" once per key per window, appliance-wide,
- * instead of once per blocked request, which an attacker controls.
+ * Returns true the first time it is called for a key that is currently
+ * limited, and false on every later call until that key's window lapses.
+ * Lets a caller log "this key is now rate limited" exactly once per key per
+ * window instead of once per blocked request, which an attacker controls.
+ * Never rejects: a store failure returns false (no notice).
  */
-export async function consumeRateLimitNotice(userId: string, actionName: string): Promise<boolean> {
-  return defaultLimiter.consumeNotice(userId, actionName);
+export async function consumeRateLimitNotice(
+  userId: string,
+  actionName: string,
+  windowMs: number = DEFAULT_WINDOW_MS
+): Promise<boolean> {
+  if (!Number.isSafeInteger(windowMs) || windowMs <= 0) return false;
+  try {
+    return await store().consumeNotice(actionName, userId, windowMs);
+  } catch (error) {
+    logStoreError(actionName, error);
+    return false;
+  }
 }
 
 /**
@@ -427,8 +371,13 @@ export async function consumeRateLimitNotice(userId: string, actionName: string)
  * break-glass login so that attempts a legitimate operator actually spent —
  * including a mistyped password — do not keep eating the emergency budget
  * (CORE T-712). An attacker who reaches this has already authenticated, so
- * the reset costs nothing.
+ * the reset costs nothing. Never rejects: a store failure is logged and
+ * swallowed, leaving the budget as it was (the safe direction).
  */
 export async function resetRateLimit(userId: string, actionName: string): Promise<void> {
-  return defaultLimiter.reset(userId, actionName);
+  try {
+    await store().reset(actionName, userId);
+  } catch (error) {
+    logStoreError(actionName, error);
+  }
 }

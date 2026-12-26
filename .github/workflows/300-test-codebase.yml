@@ -573,7 +573,6 @@ jobs:
     env:
       # No credential: the service trusts local connections (see above).
       DATABASE_URL: postgresql://postgres@127.0.0.1:5432/cna_migrations?sslmode=disable
-      CNA_RATE_LIMIT_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/cna_migrations?sslmode=disable
     defaults:
       run:
         working-directory: apps/cna-web
@@ -602,8 +601,23 @@ jobs:
         # `migrate deploy` level shows up here, not in production.
         run: sh prisma/migrate.sh
 
-      - name: Exercise shared rate-limit concurrency against PostgreSQL
-        run: npm test -- lib/rate-limit.test.ts
+      - name: BYO configuration epoch against real PostgreSQL (CORE #318)
+        # The unit suite drives lib/ai-byo-credentials.ts against an in-memory
+        # fake; only a real Postgres shows the row locks, ON CONFLICT and
+        # concurrent sessions the configuration epoch relies on. This is the one
+        # job with a disposable, migrated database, so the opt-in test runs here
+        # (the `web` job leaves CNA_PG_INTEGRATION unset and skips it). It wipes
+        # the ai.byo.* AppSetting rows, so it must never get a real database.
+        # No secret: DATABASE_URL is the job's password-less service and the
+        # test generates its own throwaway CREDENTIAL_ENCRYPTION_KEY.
+        env:
+          CNA_PG_INTEGRATION: "1"
+        run: npx vitest run lib/ai-byo-credentials.pg.test.ts
+
+      - name: PostgreSQL rate-limit integration test
+        env:
+          CNA_RATE_LIMIT_POSTGRES_INTEGRATION: "1"
+        run: npm test -- lib/rate-limit.postgres.integration.test.ts
 
       - name: Report drift between the migrations and schema.prisma
         # `migrate deploy` applies the migration SQL and never looks at the

@@ -11,13 +11,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- **Rate limits are shared across web replicas (CORE #314).** The limiter now
-  uses an atomic PostgreSQL counter, preserving each configured budget and
-  failing closed when the shared store is unavailable. Bounded key admission
-  and expiry cleanup prevent untrusted key churn from growing the counter
-  table without bound. Deploy the migrator before the web tier: the new web
-  image needs the additive `RateLimitCounter` table and denies rate-limited
-  actions until it exists.
+- **The BYO data-egress acknowledgement is bound to a recorded configuration
+  epoch (CORE #318 item 1).** Both tiers record the BYO configuration (the
+  enabled providers, `[]` outside `byo-api`, and the optional new
+  `CNA_AI_CONFIG_EPOCH`) in the `ai.byo.configEpoch` setting. Every change mints
+  a new random epoch and deletes the acknowledgement in the same transaction.
+  An acknowledgement is valid only under the epoch it was confirmed in, so a
+  provider list whose change was recorded and is then reverted does not restore it. The first
+  observation is retried in the background (5 s backoff, doubling to 300 s)
+  until the database answers, in every mode including `saas`, so a BYO → SaaS
+  change made while the database was down still withdraws consent once it
+  recovers. A confirmation re-checks the epoch under a row lock, and a clear or
+  a key save mints a new epoch, so a form loaded before a withdrawal can no
+  longer recreate consent. Each deletion keeps the `ai.byo-egress-ack.clear`
+  audit, with the new reason `config-epoch-change`. Observation then repeats
+  every 60 s for the life of each process, so a replica still running an
+  older configuration re-withdraws an acknowledgement another one recorded. An
+  invalid configuration (malformed `CNA_AI_CONFIG_EPOCH` or provider list)
+  records none of its own values but still deletes the acknowledgement, with
+  the reason `config-invalid`; when it deletes one, the stored configuration
+  gets a fresh epoch, so a form loaded earlier cannot confirm. The destructive PostgreSQL integration test refuses any
+  `DATABASE_URL` that is not a loopback, test-named database.
+  Both tiers take the same transaction lock before reading or creating the
+  epoch row, so a first insert cannot race with a withdrawal that sees no row.
+  - **Breaking for operators:** existing acknowledgements carry no epoch, so
+    they are retired on the first start of this release, with a best-effort audit row. An
+    admin must acknowledge once more.
+  - **Limit:** without `CNA_AI_CONFIG_EPOCH`, a configuration that ran only
+    while the database was unreachable, in processes that all exited before it
+    recovered, leaves no record. A later revert can then make the earlier
+    acknowledgement valid again. Closing that gap needs the deployment to
+    inject a value that changes on every AI-configuration change, including
+    reverts and rollbacks (see `.env.example`).
+  - **Rolling deploys:** replicas, or web and api, running different
+    configurations keep re-recording their own and deleting the
+    acknowledgement. BYO is refused until they agree.
+
+- **Web replicas share rate-limit budgets (CORE #314).** PostgreSQL now
+  enforces the same sliding-window limits across all updated web replicas.
+  Rate-limited requests are refused if the store is unavailable. Apply the
+  additive migration before rolling out the web image; older images can
+  still run against the migrated database.
+
+- **Web npm audit clean again (CORE #335).** The lockfile moves the transitive
+  `es-toolkit` (via `recharts`) from 1.47.1 to 1.54.0, past the high advisory
+  GHSA-mc5p-3gj7-h877 (`>=1.26.0 <1.53.1`), and the `postcss-selector-parser`
+  override floor rises from `^7.1.6` to `^7.1.8` (locked 7.2.1), past the
+  moderate GHSA-67xj-gfww-g738. `npm audit --audit-level=high` is unchanged.
+
 - **Azure credential saves preserve AWS credentials (CORE #313).** Single and
   bulk saves return a fixed conflict if the label belongs to an AWS credential
   in the same engagement. A conflicting bulk save leaves the entire batch unchanged.
@@ -511,9 +552,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SIGTERM`/`SIGINT` the forwarder stops accepting at once while Next.js drains open
   requests and exits (143 on `SIGTERM`, as before).
 
-  **Health and smoke.** The `HEALTHCHECK` now runs `runtime/healthcheck.mjs`, which
-  probes `/api/health` over HTTP, or HTTPS in `self-signed` mode, with the same pass
-  rule as before (`status < 500`). `200-build-images` keeps its default-mode smoke
+  **Health and smoke.** CORE #251 switched `HEALTHCHECK` to `runtime/healthcheck.mjs`,
+  which probes `/api/health` over HTTP, or HTTPS in `self-signed` mode. The original
+  pass rule was `status < 500`; see CORE #338 under Fixed for the 503 exception.
+  `200-build-images` keeps its default-mode smoke
   test unchanged and adds a `self-signed` one (`curl -k` over HTTPS; plain HTTP on the
   TLS port must get no HTTP answer) before signing; `300-test-codebase`'s pull-request
   web image build now smokes both modes and the fail-closed exit. The new smoke steps
@@ -1169,6 +1211,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a service the repository never names cannot contribute its operations.
 
 ### Fixed
+
+- **The web image stays live when the database is down (CORE #338).** Its Docker
+  health check now accepts HTTP 503 from `/api/health`. The endpoint still returns
+  503 to readiness probes; other 5xx responses and transport failures still fail
+  the Docker check.
+
+- **AWS discovery keeps skipped accounts in offline engagements (CORE #311).**
+  `cna discover aws` prints each skipped account and its reason category. The
+  latest account scan's list is saved in `discovery/aws-skipped-accounts.json`
+  and restored when loading the local topology, even if all selected accounts
+  were skipped. Portable batch records still contain only source checkpoints.
 
 - **A batch record's schema versions are gated on semantic-version compatibility, not
   string identity (#246).** `_validate_manifest` in `cna/core/batch_record.py` compared

@@ -130,29 +130,13 @@ export function PortalPublishPanel({
             storage, which both clouds now provide (board CORE #70). When it is
             not configured at all, show a short disabled-state note instead of a
             button that would fail. */}
-        {storageAvailable ? (
-          <button
-            type="button"
-            onClick={handlePublish}
-            disabled={isPublishing || !hasPublishedDeliverables}
-            title={
-              hasPublishedDeliverables
-                ? undefined
-                : "Publish at least one deliverable first"
-            }
-            className="inline-flex items-center rounded-lg bg-teal-700 px-4 py-2 text-sm font-medium text-white hover:bg-teal-600 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            {isPublishing
-              ? "Publishing…"
-              : latestPublication
-                ? "Re-publish portal"
-                : "Publish portal"}
-          </button>
-        ) : (
-          <span className="inline-flex items-center rounded-lg border border-navy-700/40 bg-navy-50 px-4 py-2 text-sm font-medium text-navy-500 dark:bg-navy-800/20">
-            Not available on this appliance
-          </span>
-        )}
+        <PublishControl
+          storageAvailable={storageAvailable}
+          isPublishing={isPublishing}
+          hasPublishedDeliverables={hasPublishedDeliverables}
+          republish={latestPublication !== null}
+          onPublish={handlePublish}
+        />
       </div>
 
       {storageAvailable && (isLive || portalUrl) && (
@@ -172,25 +156,7 @@ export function PortalPublishPanel({
         </div>
       )}
 
-      {revoked?.error && (
-        <div className="mt-4 rounded-lg border border-red-800/40 bg-red-50 px-3 py-2 text-sm text-red-600 dark:bg-red-900/20 dark:text-red-400">
-          {revoked.error}
-        </div>
-      )}
-
-      {revoked?.revokedCount !== undefined && (
-        <div className="mt-4 rounded-lg border border-navy-700/40 bg-navy-50 px-3 py-2 text-sm text-navy-600 dark:bg-navy-800/30 dark:text-navy-300">
-          {revoked.revokedCount === 0
-            ? "No live portal link to withdraw."
-            : `Withdrawn — ${revoked.revokedCount} portal link(s) no longer open.`}
-        </div>
-      )}
-
-      {result?.error && (
-        <div className="mt-4 rounded-lg border border-red-800/40 bg-red-50 px-3 py-2 text-sm text-red-600 dark:bg-red-900/20 dark:text-red-400">
-          {result.error}
-        </div>
-      )}
+      <OutcomeNotices revoked={revoked} publishError={result?.error} />
 
       {portalUrl && (
         <PublishedLink
@@ -202,6 +168,69 @@ export function PortalPublishPanel({
         />
       )}
     </section>
+  );
+}
+
+/** The publish button, or a note when this appliance has no object storage. */
+function PublishControl({
+  storageAvailable,
+  isPublishing,
+  hasPublishedDeliverables,
+  republish,
+  onPublish,
+}: {
+  storageAvailable: boolean;
+  isPublishing: boolean;
+  hasPublishedDeliverables: boolean;
+  republish: boolean;
+  onPublish: () => void;
+}) {
+  if (!storageAvailable) {
+    return (
+      <span className="inline-flex items-center rounded-lg border border-navy-700/40 bg-navy-50 px-4 py-2 text-sm font-medium text-navy-500 dark:bg-navy-800/20">
+        Not available on this appliance
+      </span>
+    );
+  }
+  let label = republish ? "Re-publish portal" : "Publish portal";
+  if (isPublishing) label = "Publishing…";
+  return (
+    <button
+      type="button"
+      onClick={onPublish}
+      disabled={isPublishing || !hasPublishedDeliverables}
+      title={hasPublishedDeliverables ? undefined : "Publish at least one deliverable first"}
+      className="inline-flex items-center rounded-lg bg-teal-700 px-4 py-2 text-sm font-medium text-white hover:bg-teal-600 disabled:cursor-not-allowed disabled:opacity-50"
+    >
+      {label}
+    </button>
+  );
+}
+
+const ERROR_NOTICE =
+  "mt-4 rounded-lg border border-red-800/40 bg-red-50 px-3 py-2 text-sm text-red-600 dark:bg-red-900/20 dark:text-red-400";
+
+/** Results of the last withdraw and publish attempts. */
+function OutcomeNotices({
+  revoked,
+  publishError,
+}: {
+  revoked: { error?: string; revokedCount?: number } | null;
+  publishError?: string;
+}) {
+  const count = revoked?.revokedCount;
+  return (
+    <>
+      {revoked?.error && <div className={ERROR_NOTICE}>{revoked.error}</div>}
+      {count !== undefined && (
+        <div className="mt-4 rounded-lg border border-navy-700/40 bg-navy-50 px-3 py-2 text-sm text-navy-600 dark:bg-navy-800/30 dark:text-navy-300">
+          {count === 0
+            ? "No live portal link to withdraw."
+            : `Withdrawn — ${count} portal link(s) no longer open.`}
+        </div>
+      )}
+      {publishError && <div className={ERROR_NOTICE}>{publishError}</div>}
+    </>
   );
 }
 

@@ -1,8 +1,9 @@
 """CLI: cna publish — Phase F entry point.
 
 Commands:
-  cna publish          — upload deliverables, generate portal, issue access links
-  cna publish status   — check if portal is live and access link is still valid
+  cna publish run                      — upload deliverables, generate portal, issue access links
+  cna publish backfill-first-delivery  — propose/record a legacy DD-019 first-delivery date
+  cna publish status                   — check if portal is live and access link is still valid
 """
 
 from __future__ import annotations
@@ -10,7 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import sys
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 import click
@@ -100,8 +101,13 @@ def run(  # noqa: PLR0913, PLR0915
         InvalidExpiryError,
         SigningWindowError,
     )
+    from cna.delivery_portal.first_delivery import (
+        EXIT_REFUSED,
+        AnchorStorage,
+        FirstDeliveryError,
+        resolve_first_delivery,
+    )
     from cna.delivery_portal.portal_generator import PortalGenerator
-    from cna.delivery_portal.retention_engine import RetentionEngine, RetentionExpiredError
     from cna.report_engine.deliverable_manifest import DeliverableManifest
 
     # CORE #317: one deadline, resolved before any storage call.
@@ -114,15 +120,10 @@ def run(  # noqa: PLR0913, PLR0915
         engagement_id=engagement_id,
         data_dir=Path(data_dir),
     )
-
-    # DD-019: Retention check FIRST — before any upload
-    click.echo("▶ Checking retention window...")
-    try:
-        delivery_date = store.get_delivery_date(engagement_id)
-        RetentionEngine.check(engagement_id, delivery_date)
-    except RetentionExpiredError as e:
-        click.echo(f"\n✗ Retention expired:\n  {e}", err=True)
-        sys.exit(1)
+    # DD-019 (board CORE #350): the retention anchor is the write-once marker in
+    # the publish storage, checked and created below before any upload. A local
+    # access record only proves an earlier delivery happened.
+    local_delivery_evidence = store.get_delivery_date(engagement_id)
 
     # Load manifest
     click.echo("▶ Loading deliverable manifest...")
@@ -171,6 +172,7 @@ def run(  # noqa: PLR0913, PLR0915
             presigned_ttl_seconds=ttl_hours * 3600,
         )
         prepare_signing = s3_deployer.prepare_signing
+        anchor_storage: AnchorStorage = s3_deployer
         storage_location = f"s3://{bucket}/{prefix}"
 
         def upload_all() -> dict[str, str]:
@@ -190,6 +192,7 @@ def run(  # noqa: PLR0913, PLR0915
             sas_ttl_hours=ttl_hours,
         )
         prepare_signing = blob_deployer.prepare_signing
+        anchor_storage = blob_deployer
         storage_location = f"https://{storage_account}.blob.core.windows.net/{cont}"
 
         def upload_all() -> dict[str, str]:
@@ -206,6 +209,22 @@ def run(  # noqa: PLR0913, PLR0915
     except SigningWindowError as err:
         click.echo(f"✗ Cannot sign to the requested expiry: {err}", err=True)
         sys.exit(1)
+
+    # DD-019 FIRST, before any upload: read (or, on a true first delivery,
+    # create) the write-once anchor and refuse once its 90 days have passed.
+    click.echo("▶ Checking retention window (first delivery)...")
+    try:
+        first_delivery = resolve_first_delivery(
+            anchor_storage, engagement_id, local_delivery_evidence=local_delivery_evidence
+        )
+    except FirstDeliveryError as err:
+        click.echo(f"\n✗ Retention: {err}", err=True)
+        sys.exit(EXIT_REFUSED)
+    click.echo(
+        f"   First delivered: {first_delivery.iso()}"
+        + (" (recorded now)" if first_delivery.created else "")
+    )
+
     try:
         signed_urls = upload_all()
     except SigningWindowError as err:
@@ -241,7 +260,7 @@ def run(  # noqa: PLR0913, PLR0915
         expires_at=deadline,
         issued_at=issued_at,
     )
-
+    access_record.first_delivered_at = first_delivery.iso()
     import tempfile
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -284,6 +303,106 @@ def run(  # noqa: PLR0913, PLR0915
         except OSError as err:
             click.echo(f"✗ Could not write --record-file: {err.strerror}", err=True)
             sys.exit(1)
+
+
+@publish_group.command("backfill-first-delivery")
+@click.option("--engagement-id", required=True, help="Engagement ID")
+@click.option("--cloud", required=True, type=click.Choice(["aws", "azure"]), help="Storage target")
+@click.option("--bucket", default=None, help="S3 bucket name (aws)")
+@click.option("--s3-prefix", default=None, help="S3 key prefix (default: engagement-id)")
+@click.option("--storage-account", default=None, help="Azure storage account name (azure)")
+@click.option("--container", default=None, help="Azure Blob container name (azure)")
+@click.option(
+    "--evidence",
+    multiple=True,
+    help=(
+        "An RFC 3339 instant from trusted delivery evidence (an earlier access record's "
+        "issued_at in retained Actions logs or summaries). Repeatable."
+    ),
+)
+@click.option(
+    "--board-decision",
+    default=None,
+    help="The CNA Total Workboard issue recording the reviewed date. Required with --apply.",
+)
+@click.option(
+    "--apply", is_flag=True, help="Write the marker. Without it, only print the proposal."
+)
+@click.option("--data-dir", default="./engagements")
+def backfill_first_delivery(  # noqa: PLR0913
+    engagement_id,
+    cloud,
+    bucket,
+    s3_prefix,
+    storage_account,
+    container,
+    evidence,
+    board_decision,
+    apply,
+    data_dir,
+):
+    """Propose (and, reviewed, record) a legacy engagement's first-delivery date.
+
+    \b
+    The proposal is the EARLIEST trusted evidence: the local access record's
+    date, if any, plus every --evidence value. Unparsable or future evidence,
+    or none at all, is refused: the owner decides on the board. An existing
+    marker is never overwritten. Board CORE #350.
+    """
+    from cna.core.persistence import EngagementStore
+    from cna.delivery_portal.first_delivery import (
+        EXIT_REFUSED,
+        MARKER_NAME,
+        FirstDeliveryError,
+        format_instant,
+        marker_body,
+        parse_marker,
+        propose_backfill,
+    )
+
+    if apply and not board_decision:
+        raise click.UsageError("--apply needs --board-decision naming the reviewed board issue")
+
+    store = EngagementStore(engagement_id=engagement_id, data_dir=Path(data_dir))
+    items = list(evidence)
+    local = store.get_delivery_date(engagement_id)
+    if local is not None:
+        items.append(local)
+
+    if cloud == "aws":
+        from cna.delivery_portal.s3_deployer import S3Deployer
+
+        deployer = S3Deployer(bucket=bucket, prefix=s3_prefix or engagement_id)
+    else:
+        from cna.delivery_portal.azure_blob_deployer import AzureBlobDeployer
+
+        deployer = AzureBlobDeployer(
+            account_name=storage_account, container_name=container or engagement_id
+        )
+
+    existing = deployer.read_object(MARKER_NAME)
+    try:
+        if existing is not None:
+            anchor = parse_marker(engagement_id, existing, datetime.now(UTC))
+            click.echo(f"✓ First delivery already recorded: {format_instant(anchor)}. Unchanged.")
+            return
+        proposal = propose_backfill(items)
+    except FirstDeliveryError as err:
+        click.echo(f"✗ Backfill refused: {err}", err=True)
+        sys.exit(EXIT_REFUSED)
+
+    click.echo(f"▶ Proposed first_delivered_at: {format_instant(proposal.proposed)}")
+    click.echo(f"   Evidence items: {len(proposal.evidence)}; spread: {proposal.spread}")
+    if not apply:
+        click.echo(
+            "   Dry run. Review, record the decision on the board, then re-run with --apply."
+        )
+        return
+    if deployer.create_object_if_absent(MARKER_NAME, marker_body(engagement_id, proposal.proposed)):
+        click.echo(f"✅ Recorded (board decision: {board_decision}).")
+    else:
+        click.echo("✗ A first-delivery record appeared meanwhile; nothing written.", err=True)
+        sys.exit(EXIT_REFUSED)
 
 
 @publish_group.command("status")

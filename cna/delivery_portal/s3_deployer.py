@@ -12,12 +12,14 @@ Design contracts:
   - Credentials from environment / instance profile / STS — never hardcoded
 
 Required IAM permissions for CNA-Publish role:
-  s3:PutObject         — upload deliverables
+  s3:PutObject         — upload deliverables, and create the write-once DD-019
+                         first-delivery marker (conditional If-None-Match: *)
   s3:PutBucketCors     — CORS configuration; NOT needed when the caller passes
                          configure_cors_on_upload=False. The appliance API does,
                          because its task role deliberately holds no such grant
                          and a shared bucket's CORS is not one publish's to write
-  s3:GetObject         — pre-signed URL generation
+  s3:GetObject         — pre-signed URL generation; reading the first-delivery
+                         marker and checking for an earlier portal page
   s3:DeleteObject      — retention cleanup (called by RetentionEngine)
   s3:ListBucket        — status checks
 """
@@ -234,6 +236,57 @@ class S3Deployer:
                 logger.debug("Pre-signed URL generated for %s (TTL: %ds)", object_key, expires_in)
                 return url
         raise SigningWindowError("could not sign a pre-signed URL to the exact deadline")
+
+    # ── Write-once objects (DD-019 first-delivery anchor, board CORE #350) ──
+
+    def _named_key(self, name: str) -> str:
+        return f"{self._prefix}/{name}" if self._prefix else name
+
+    @staticmethod
+    def _error_code(err: Exception) -> str:
+        return str(getattr(err, "response", {}).get("Error", {}).get("Code", ""))
+
+    def read_object(self, name: str) -> bytes | None:
+        """The object's bytes, or None when it does not exist."""
+        from botocore.exceptions import ClientError
+
+        try:
+            response = self._client.get_object(Bucket=self._bucket, Key=self._named_key(name))
+        except ClientError as err:
+            if self._error_code(err) in {"NoSuchKey", "404", "NotFound"}:
+                return None
+            raise
+        return response["Body"].read()
+
+    def object_exists(self, name: str) -> bool:
+        from botocore.exceptions import ClientError
+
+        try:
+            self._client.head_object(Bucket=self._bucket, Key=self._named_key(name))
+        except ClientError as err:
+            if self._error_code(err) in {"NoSuchKey", "404", "NotFound"}:
+                return False
+            raise
+        return True
+
+    def create_object_if_absent(self, name: str, body: bytes) -> bool:
+        """Create the object only if absent (``If-None-Match: *``). False if it exists."""
+        from botocore.exceptions import ClientError
+
+        try:
+            self._client.put_object(
+                Bucket=self._bucket,
+                Key=self._named_key(name),
+                Body=body,
+                ContentType="application/json",
+                IfNoneMatch="*",
+            )
+        except ClientError as err:
+            # 412: it exists. 409: a concurrent conditional write is in flight.
+            if self._error_code(err) in {"PreconditionFailed", "412", "ConditionalRequestConflict"}:
+                return False
+            raise
+        return True
 
     def delete_prefix(self, prefix: str) -> int:
         """Delete all objects under prefix. Used by RetentionEngine. Returns count deleted."""

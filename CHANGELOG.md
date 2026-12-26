@@ -9,6 +9,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **DD-019 retention runs from a write-once first-delivery date (CORE #350).**
+  `cna publish run` used to anchor the 90-day window on the local access
+  record's `issued_at`, which every republish rewrote and which an appliance
+  `320` run (a fresh artifact) did not carry. The anchor is now
+  `.cna-first-delivery.json` in the publish storage, beside the deliverables
+  (`{"schema_version": 1, "engagement_id", "first_delivered_at"}`), created
+  once with create-if-absent (S3 `If-None-Match: *`; Azure
+  `upload_blob(overwrite=False)`) and never rewritten. Every publish checks it
+  after signing is prepared and before any upload, and exits **3** with a
+  URL-free message when the window has closed, when the marker is unparsable,
+  names another engagement or lies more than five minutes in the future, or
+  when it is missing although the engagement was delivered before (a remote
+  `index.html` or a local access record). The access record and
+  `--record-file` gain `first_delivered_at`. Legacy deliveries use the new
+  `cna publish backfill-first-delivery`: a dry run proposes the earliest
+  trusted `--evidence` instant, refuses missing, unparsable or future evidence,
+  and `--apply` needs `--board-decision` and never overwrites. The API's own
+  publish path already anchored on its earliest, append-only
+  `PortalPublication` row and is unchanged. Appliances: `320` passes the CLI's
+  exit status through (saulpatino-cbts/Work-Cloud_Network_Azure_Appliance#166,
+  saulpatino-cbts/Work-Cloud_Network_AWS_Appliance#225); the publish identity
+  needs read on the marker, which `s3:GetObject` / blob read already grant.
+
 ### Removed
 
 - **The unwired AWS security-findings collector (CORE #315).**

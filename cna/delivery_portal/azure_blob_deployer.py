@@ -216,6 +216,44 @@ class AzureBlobDeployer:
         logger.debug("SAS token generated for %s (expires %s)", blob_name, self._deadline)
         return url
 
+    # ── Write-once objects (DD-019 first-delivery anchor, board CORE #350) ──
+
+    def read_object(self, name: str) -> bytes | None:
+        """The blob's bytes, or None when it (or its container) does not exist."""
+        from azure.core.exceptions import ResourceNotFoundError
+
+        blob = self._client.get_container_client(self._container).get_blob_client(name)
+        try:
+            return blob.download_blob().readall()
+        except ResourceNotFoundError:
+            return None
+
+    def object_exists(self, name: str) -> bool:
+        from azure.core.exceptions import ResourceNotFoundError
+
+        blob = self._client.get_container_client(self._container).get_blob_client(name)
+        try:
+            return bool(blob.exists())
+        except ResourceNotFoundError:
+            return False
+
+    def create_object_if_absent(self, name: str, body: bytes) -> bool:
+        """Create the blob only if absent (``overwrite=False`` sends ``If-None-Match: *``)."""
+        from azure.core.exceptions import ResourceExistsError
+        from azure.storage.blob import ContentSettings
+
+        self.ensure_container()
+        blob = self._client.get_container_client(self._container).get_blob_client(name)
+        try:
+            blob.upload_blob(
+                body,
+                overwrite=False,
+                content_settings=ContentSettings(content_type="application/json"),
+            )
+        except ResourceExistsError:
+            return False
+        return True
+
     def delete_container(self) -> None:
         """Delete the entire container. Used by RetentionEngine for 90-day cleanup."""
         container_client = self._client.get_container_client(self._container)

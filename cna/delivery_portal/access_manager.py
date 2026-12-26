@@ -139,6 +139,8 @@ class AccessRecord:
     ttl_hours: int
     storage_location: str  # s3://bucket/prefix or https://account.blob.core.windows.net/container
     deliverable_count: int
+    #: DD-019 anchor from the write-once storage marker (board CORE #350).
+    first_delivered_at: str | None = None
 
     def is_expired(self) -> bool:
         """True if access link has passed its expiry time."""
@@ -152,7 +154,7 @@ class AccessRecord:
         return delta.total_seconds() / 3600
 
     def to_dict(self) -> dict:
-        return {
+        record = {
             "engagement_id": self.engagement_id,
             "cloud": self.cloud,
             "issued_at": self.issued_at,
@@ -161,6 +163,9 @@ class AccessRecord:
             "storage_location": self.storage_location,
             "deliverable_count": self.deliverable_count,
         }
+        if self.first_delivered_at is not None:
+            record["first_delivered_at"] = self.first_delivered_at
+        return record
 
 
 class AccessManager:

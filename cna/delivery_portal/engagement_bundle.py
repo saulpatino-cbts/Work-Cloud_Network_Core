@@ -56,6 +56,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
+from cna.delivery_portal.first_delivery import MARKER_NAME, PORTAL_PAGE_NAME
+
 BUNDLE_SCHEMA_VERSION = 1
 BUNDLE_KIND = "cna-engagement-bundle"
 BUNDLE_MANIFEST_NAME = "bundle-manifest.json"
@@ -142,6 +144,35 @@ def check_manifest_header(manifest: dict, scope: BundleScope) -> None:
         raise BundleError("bundle is for a different environment")
 
 
+#: Fields `publish run` needs to build each DeliverableRecord after uploading.
+_REQUIRED_RECORD_FIELDS = ("label", "path", "format", "lang")
+#: Storage names a deliverable must not take: the deployers upload by basename.
+_RESERVED_UPLOAD_NAMES = frozenset({MARKER_NAME, PORTAL_PAGE_NAME})
+
+
+def check_records(records: list) -> None:
+    """Refuse records `publish run` could not publish cleanly.
+
+    Every record needs the fields DeliverableRecord requires, and a basename
+    that is unique and not reserved: the deployers upload by basename, so a
+    duplicate would overwrite another deliverable and a reserved name would
+    replace the portal page or the write-once first-delivery marker.
+    """
+    seen: set[str] = set()
+    for record in records:
+        fields_ok = isinstance(record, dict) and all(
+            isinstance(record.get(key), str) and record[key] for key in _REQUIRED_RECORD_FIELDS
+        )
+        if not fields_ok:
+            raise BundleError("a deliverable record lacks label, path, format or lang")
+        name = PurePosixPath(record["path"].replace("\\", "/")).name
+        if name in _RESERVED_UPLOAD_NAMES:
+            raise BundleError("a deliverable uses a reserved storage name")
+        if name in seen:
+            raise BundleError("two deliverables share an upload name")
+        seen.add(name)
+
+
 def check_bundle_deliverables(deliverables: dict, members: set[str], scope: BundleScope) -> None:
     """Every record of a bundled deliverable manifest names a member the bundle holds."""
     records = deliverables.get("records")
@@ -149,10 +180,11 @@ def check_bundle_deliverables(deliverables: dict, members: set[str], scope: Bund
     ours = deliverables.get("engagement_id") == scope.engagement_id
     if not (marked and ours and isinstance(records, list) and records):
         raise BundleError("the deliverable manifest is not a bundle manifest for this engagement")
+    check_records(records)
     for record in records:
-        path = record.get("path") if isinstance(record, dict) else None
-        if not isinstance(path, str):
-            raise BundleError("a deliverable record has no path")
+        path = record["path"]
+        if path.startswith("/") or "\\" in path or _DRIVE_RE.match(path):
+            raise BundleError("a deliverable record path is not engagement-relative")
         if safe_member_name(f"{scope.engagement_id}/{path}", scope) not in members:
             raise BundleError("a deliverable record names a file the bundle does not hold")
 
@@ -239,6 +271,7 @@ def _collect_members(scope: BundleScope, eng_dir: Path) -> _Members:
     records = deliverables.get("records")
     if not isinstance(records, list) or not records:
         raise BundleError("the deliverable manifest lists no deliverables")
+    check_records(records)
 
     engagement_relative = deliverables.get(PATH_BASE_KEY) == PATH_BASE_ENGAGEMENT
     prefix = scope.engagement_id

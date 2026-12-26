@@ -31,6 +31,7 @@ SCOPE = BundleScope(EID, ENV)
 
 
 SOURCE_MTIME = 1_790_000_000
+HTML = {"format": "html", "lang": "en"}
 
 
 @pytest.fixture
@@ -46,9 +47,9 @@ def engagement(tmp_path, monkeypatch) -> Path:
     (deliverables / "executive.html").write_text("<html>synthetic</html>", "utf-8")
     (deliverables / "technical.md").write_text("# synthetic", "utf-8")
     records = [
-        {"label": "Executive", "path": str(deliverables / "executive.html"), "format": "html"},
+        {"label": "Executive", "path": str(deliverables / "executive.html"), **HTML},
         # RenderPipeline writes paths as given: relative to the working directory.
-        {"label": "Technical", "path": f"engagements/{EID}/deliverables/technical.md"},
+        {"label": "Technical", "path": f"engagements/{EID}/deliverables/technical.md", **HTML},
     ]
     (reports / "deliverable_manifest.json").write_text(
         json.dumps({"engagement_id": EID, "records": records}), "utf-8"
@@ -117,7 +118,9 @@ class TestCreate:
             os.link(eng / "access_record.json", target)
         manifest = eng / "reports" / "deliverable_manifest.json"
         manifest.write_text(
-            json.dumps({"engagement_id": EID, "records": [{"label": "x", "path": str(target)}]})
+            json.dumps(
+                {"engagement_id": EID, "records": [{"label": "x", "path": str(target), **HTML}]}
+            )
         )
         with pytest.raises(BundleError, match="access record"):
             _create(engagement, tmp_path / "out")
@@ -146,6 +149,17 @@ class TestCreate:
         with pytest.raises(BundleError):
             _create(engagement, tmp_path / "out")
 
+    @pytest.mark.parametrize("name", ["index.html", ".cna-first-delivery.json"])
+    def test_creation_refuses_reserved_upload_names(self, engagement, tmp_path, name):
+        eng = engagement / EID
+        (eng / "deliverables" / name).write_text("x")
+        manifest = eng / "reports" / "deliverable_manifest.json"
+        body = json.loads(manifest.read_text())
+        body["records"].append({"label": "x", "path": str(eng / "deliverables" / name), **HTML})
+        manifest.write_text(json.dumps(body))
+        with pytest.raises(BundleError, match="reserved"):
+            _create(engagement, tmp_path / "out")
+
     def test_creation_applies_the_extraction_limits(self, engagement, tmp_path, monkeypatch):
         monkeypatch.setattr(engagement_bundle, "MAX_MEMBERS", 3)
         with pytest.raises(BundleError, match="limits"):
@@ -156,7 +170,9 @@ class TestCreate:
         outside.write_text("x")
         manifest = engagement / EID / "reports" / "deliverable_manifest.json"
         manifest.write_text(
-            json.dumps({"engagement_id": EID, "records": [{"label": "x", "path": str(outside)}]})
+            json.dumps(
+                {"engagement_id": EID, "records": [{"label": "x", "path": str(outside), **HTML}]}
+            )
         )
         with pytest.raises(BundleError, match="outside"):
             _create(engagement, tmp_path / "out")
@@ -199,7 +215,7 @@ def _deliverables(*paths: str, **overrides) -> bytes:
     body = {
         "engagement_id": EID,
         "path_base": "engagement",
-        "records": [{"label": p, "path": p} for p in paths],
+        "records": [{"label": p, "path": p, **HTML} for p in paths],
         **overrides,
     }
     return json.dumps(body).encode()
@@ -297,8 +313,25 @@ class TestExtractRefusals:
             _deliverables("deliverables/a.html", path_base=None),
             _deliverables("deliverables/a.html", engagement_id="other-0001"),
             _deliverables("."),
+            _deliverables("/deliverables/a.html"),
+            _deliverables(
+                "deliverables/a.html", records=[{"label": "a", "path": "deliverables/a.html"}]
+            ),
+            _deliverables("deliverables/a.html", "deliverables/.cna-first-delivery.json"),
+            _deliverables("deliverables/a.html", "other/a.html"),
         ],
-        ids=["absolute", "traversal", "unlisted", "unmarked", "other-engagement", "dot"],
+        ids=[
+            "absolute",
+            "traversal",
+            "unlisted",
+            "unmarked",
+            "other-engagement",
+            "dot",
+            "leading-slash",
+            "missing-fields",
+            "reserved-name",
+            "duplicate-basename",
+        ],
     )
     def test_the_consumed_deliverable_manifest_must_name_verified_files(
         self, tmp_path, deliverables
@@ -329,6 +362,21 @@ class TestExtractRefusals:
         monkeypatch.setattr(bundle_extract, limit, value)
         with pytest.raises(BundleError, match="too many|too large"):
             extract_bundle(archive, SCOPE, tmp_path / "r", digest)
+
+    def test_a_negative_member_size_is_refused(self, tmp_path):
+        from cna.delivery_portal.bundle_extract import _list_files
+
+        class _Tar:
+            def __init__(self):
+                info = tarfile.TarInfo(f"{EID}/d")
+                info.type, info.size = tarfile.DIRTYPE, -10
+                self.members = iter([info])
+
+            def next(self):
+                return next(self.members, None)
+
+        with pytest.raises(BundleError, match="negative"):
+            _list_files(_Tar(), SCOPE)
 
     @pytest.mark.parametrize("name", [".", "./", ""])
     def test_a_dot_member_name_is_refused(self, name):

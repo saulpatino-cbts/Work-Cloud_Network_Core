@@ -47,6 +47,8 @@ def _list_files(tar: tarfile.TarFile, scope: BundleScope) -> dict[str, tarfile.T
     count = total = 0
     while (member := tar.next()) is not None:
         count += 1
+        if member.size < 0:
+            raise BundleError("archive member has a negative size")
         total += member.size
         if count > MAX_MEMBERS:
             raise BundleError("archive has too many members")

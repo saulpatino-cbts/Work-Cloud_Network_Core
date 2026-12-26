@@ -274,4 +274,73 @@ describe.skipIf(!PG_ENABLED)("credential re-encrypt job against PostgreSQL (CORE
     },
     LONG,
   );
+
+  it(
+    "a metadata-only save between read and write is caught by the updatedAt guard alone",
+    async () => {
+      const seeded = await seedUnderOldKey();
+      setKeyring(newKey, oldKey);
+      const injected = { cloudCredential: false, appSetting: false };
+      // Each save leaves the encrypted value as read, so only the `updatedAt`
+      // half of the compare-and-swap can see it: without that guard the job's
+      // rewrite would succeed and these expectations fail.
+      const saves = {
+        cloudCredential: () =>
+          prisma.cloudCredential.update({ where: { id: seeded.aws.id }, data: { label: "pg-aws-renamed" } }),
+        appSetting: () =>
+          prisma.appSetting.update({ where: { key: BYO_KEY }, data: { updatedBy: "pg-test-operator" } }),
+      };
+      const owns = {
+        cloudCredential: (row: { id?: string }) => row.id === seeded.aws.id,
+        appSetting: (row: { key?: string }) => row.key === BYO_KEY,
+      };
+      const db = new Proxy(prisma, {
+        get(target, prop, receiver) {
+          if (prop !== "cloudCredential" && prop !== "appSetting") return Reflect.get(target, prop, receiver);
+          const model = Reflect.get(target, prop, receiver) as { findMany: (args: unknown) => Promise<unknown[]> };
+          return new Proxy(model, {
+            get(m, p, r) {
+              if (p !== "findMany") return Reflect.get(m, p, r);
+              return async (args: unknown) => {
+                const rows = (await model.findMany(args)) as { id?: string; key?: string }[];
+                if (!injected[prop] && rows.some(owns[prop])) {
+                  injected[prop] = true;
+                  await saves[prop]();
+                }
+                return rows;
+              };
+            },
+          });
+        },
+      }) as PrismaClient;
+
+      const report = await reencrypt.reencryptStoredCredentials(db, realCipher(), { apply: true });
+      expect(injected).toEqual({ cloudCredential: true, appSetting: true });
+      expect(field(report, "CloudCredential.awsSecretEnc")).toMatchObject({ rewritten: 1, conflicts: 1, failed: 0 });
+      expect(field(report, "AppSetting")).toMatchObject({ rewritten: 0, conflicts: 1, failed: 0 });
+      expect(reencrypt.reportExitCode(report)).toBe(1);
+
+      // Both saves are intact: their timestamps moved and nothing rewrote them.
+      const aws = await prisma.cloudCredential.findUniqueOrThrow({ where: { id: seeded.aws.id } });
+      const byo = await prisma.appSetting.findUniqueOrThrow({ where: { key: BYO_KEY } });
+      expect(aws.label).toBe("pg-aws-renamed");
+      expect(byo.updatedBy).toBe("pg-test-operator");
+      expect(aws.updatedAt.getTime()).toBeGreaterThan(seeded.aws.updatedAt.getTime());
+      expect(byo.updatedAt.getTime()).toBeGreaterThan(seeded.byo.updatedAt.getTime());
+      // The job left the encrypted values under the old key.
+      setKeyring(oldKey);
+      expect(cryptoLib.decrypt(aws.awsSecretEnc as string)).toBe(plain.aws);
+      expect(cryptoLib.decrypt(byo.value)).toBe(plain.byo);
+
+      // A re-run finishes the job and keeps the saved timestamps.
+      setKeyring(newKey, oldKey);
+      const rerun = await reencrypt.reencryptStoredCredentials(prisma, realCipher(), { apply: true });
+      expect(reencrypt.reportExitCode(rerun)).toBe(0);
+      const awsAfter = await prisma.cloudCredential.findUniqueOrThrow({ where: { id: seeded.aws.id } });
+      const byoAfter = await prisma.appSetting.findUniqueOrThrow({ where: { key: BYO_KEY } });
+      expect(awsAfter.updatedAt.getTime()).toBe(aws.updatedAt.getTime());
+      expect(byoAfter.updatedAt.getTime()).toBe(byo.updatedAt.getTime());
+    },
+    LONG,
+  );
 });

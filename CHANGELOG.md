@@ -51,6 +51,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Build catalog v2: a digest-only, per-role contract for vendor registries
+  (CORE #354).** `latest-build.json` gains `schema_version: 2`,
+  `registries.dockerhub` and `evidence{}` (`role_annotation`, `provenance:
+  slsaprovenance02`, `sbom: buildkit-spdx`, `signature_storage:
+  oci-referrers`). Every v1 key is unchanged, so `390`,
+  `370` and the appliances' current readers are unaffected. The schema is
+  `.deployment-catalog/latest-build.schema.json`. `CLAUDE.md` contract item 2
+  records the rules for the vendor registries:
+  - a digest is identical in every registry;
+  - signatures and attestations are copied with the digest as OCI referrers
+    (the pinned cosign v3 writes Sigstore bundles there; legacy `.sig` / `.att`
+    tags of older digests are copied too), never re-signed;
+  - an SBOM is required from v2;
+  - the Docker Hub fallback is bounded and never automatic;
+  - v1 digests can be rollback targets only from Docker Hub.
+
+  The mirror job that copies to vendor ECR and ACR and adds
+  `registries.ecr` / `registries.acr` is a follow-up. It needs the vendor
+  registries and their push trust first. Appliances:
+  saulpatino-cbts/Work-Cloud_Network_AWS_Appliance#174,
+  saulpatino-cbts/Work-Cloud_Network_Azure_Appliance#134.
+
 - **DD-019 retention runs from a write-once first-delivery date (CORE #350).**
   `cna publish run` used to anchor the 90-day window on the local access
   record's `issued_at`, which every republish rewrote and which an appliance

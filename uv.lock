@@ -803,6 +803,7 @@ api = [
 dev = [
     { name = "detect-secrets" },
     { name = "hypothesis" },
+    { name = "jsonschema" },
     { name = "pre-commit" },
     { name = "pytest" },
     { name = "pytest-cov" },
@@ -858,6 +859,7 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.29.0" },
     { name = "hypothesis", marker = "extra == 'dev'", specifier = ">=6.177.1" },
     { name = "jinja2", specifier = ">=3.1.6" },
+    { name = "jsonschema", marker = "extra == 'dev'", specifier = ">=4.26.0" },
     { name = "markdown", specifier = ">=3.11.4" },
     { name = "matplotlib", specifier = ">=3.10.9" },
     { name = "mcp", marker = "extra == 'enrichment'", specifier = ">=2.3.0,<3" },

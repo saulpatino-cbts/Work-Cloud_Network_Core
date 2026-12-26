@@ -82,6 +82,30 @@ or leave linked board issues open naming them — never leave one side implied.
    `docker.io/<ns>/cna:<role>-sha-<7>@sha256:<64>` — tag for people and for the
    web tier's image-update check, digest as the authoritative pull. Floating
    `*-latest` tags are never deployed.
+   **Catalog v2** (board CORE #354; schema `.deployment-catalog/latest-build.schema.json`)
+   adds `schema_version: 2`, `registries{}` and `evidence{}` without changing any
+   v1 key. The `sha256` in `digests.<role>` is the role's identity in every
+   registry. `registries.dockerhub` is the source. `registries.ecr` and
+   `registries.acr` (vendor-owned) appear only once a mirror has copied each
+   digest byte-for-byte, *copying* its OCI referrers with it and re-reading
+   each destination digest. The pinned cosign (v3) stores the signature and
+   attestation as Sigstore bundles attached as OCI 1.1 referrers
+   (`evidence.signature_storage`: through the Referrers API, or the
+   referrers-tag fallback `sha256-<hex>` index on a registry without it), so
+   the mirror copies with referrers (e.g. `oras cp -r`, `regctl image copy
+   --referrers`) and also copies any legacy `sha256-<hex>.sig` / `.att` tags an
+   older digest carries. Nothing is re-signed, so one signer identity (item 5)
+   covers every registry. A consumer pulls `<registry>@<digest>` and compares
+   the digest it resolves. `evidence{}` states that every v2 digest carries the
+   signed role annotation, SLSA v0.2 provenance and BuildKit's SPDX SBOM inside
+   the signed index, and where the signature is stored; consumers require all
+   of it from v2 on. Docker Hub is a
+   fallback only when no registry is listed for the appliance's cloud or an
+   explicit per-run fallback flag is set — never automatically after a failed
+   vendor pull. A rollback target must be a digest `200` published (git
+   history of this file). A v1 entry is served from Docker Hub only, and it is
+   deployable only while the appliance's role requirement is off. The catalog
+   is data, never a trust root.
 3. **`repository_dispatch` event `cna-image-published`** with the manifest as
    `client_payload`, sent by `200-build-images.yml` to every repository listed in
    the `APPLIANCE_REPOS` variable (comma-separated names under this owner). It is

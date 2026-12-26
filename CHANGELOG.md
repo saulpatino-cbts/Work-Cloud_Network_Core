@@ -9,6 +9,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **The trusted engagement bundle for portal publication (CORE #351).** An
+  appliance's `320` downloaded the bundle from its own run, which never produced
+  one, and nothing proved which workflow made it. The Core now owns the format
+  and both ends:
+  - `cna bundle create --engagement-id --environment --output-dir` writes a
+    deterministic `engagement-bundle-<engagement_id>-<environment>.tar.gz`
+    (gzip `mtime` 0, sorted members, `created_at` from `SOURCE_DATE_EPOCH` or
+    the newest source file, never the wall clock) holding `bundle-manifest.json`
+    (`schema_version` 1, `kind`, `engagement_id`, `environment`, `created_at`,
+    `cna_version`, `build_sha`, and a `path`/`sha256`/`size` list),
+    `<engagement_id>/reports/deliverable_manifest.json` marked
+    `"path_base": "engagement"` with engagement-relative paths, the optional
+    `reports/findings_report.json` and the deliverables. It reads the store's
+    own layout (working-directory-relative record paths included), refuses a
+    deliverable outside the engagement directory, refuses a record naming the
+    access record (a hard-link alias included), and refuses inputs over the
+    limits `extract` enforces. It prints one
+    JSON line with `artifact_name`, `archive`, `sha256` and `file_count`.
+  - `cna bundle extract --archive --engagement-id --environment
+    --expected-sha256 --dest` checks the digest, lists every member before
+    writing, and refuses absolute paths, `..`, backslashes, members outside
+    `<engagement_id>/`, symlinks, hard links, devices, FIFOs, duplicates,
+    unlisted files, oversize archives, and any engagement, environment,
+    schema, size or digest mismatch. It extracts only into an empty root and
+    removes what it wrote on refusal. A missing, truncated or corrupt archive
+    and a member colliding with another on disk are refusals too. Refusals
+    exit 3.
+  - `cna publish run` rebases the record paths of a manifest marked
+    `"path_base": "engagement"`, so it runs unchanged with `--data-dir <dest>`;
+    any other manifest keeps its path format.
+
+  The appliances own the plumbing: one approved producer workflow on
+  `refs/heads/main` that uploads and attests the archive, and a `320` that takes
+  the producer `run_id`, verifies the attestation, then extracts — all before
+  any cloud login (saulpatino-cbts/Work-Cloud_Network_Azure_Appliance#167,
+  saulpatino-cbts/Work-Cloud_Network_AWS_Appliance#225). `CLAUDE.md` records it
+  as contract item 6.
+
 ### Changed
 
 - **DD-019 retention runs from a write-once first-delivery date (CORE #350).**

@@ -613,6 +613,77 @@ class TestPublishRunExpiry:
         assert fake_store.written is None
 
 
+class _RelativePathStore(FakeStore):
+    """A store extracted from a bundle: record paths are engagement-relative (CORE #351)."""
+
+    def engagement_dir(self, engagement_id):
+        return self._dir / engagement_id
+
+    def load_deliverable_manifest(self, engagement_id):
+        report = self.engagement_dir(engagement_id) / "reports" / "executive.html"
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text("<html>synthetic</html>")
+        return {"path_base": "engagement",
+                "records": [{"label": "Executive", "path": "reports/executive.html",
+                             "format": "html", "lang": "en"}]}  # fmt: skip
+
+
+class _WorkingDirPathStore(_RelativePathStore):
+    """`cna report generate` output: record paths relative to the working directory."""
+
+    def load_deliverable_manifest(self, engagement_id):
+        report = Path("cwd-reports") / "executive.html"
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text("<html>synthetic</html>")
+        return {"records": [{"label": "Executive", "path": str(report),
+                             "format": "html", "lang": "en"}]}  # fmt: skip
+
+
+def test_bundle_relative_record_paths_resolve_against_the_engagement_dir(tmp_path):
+    client = FakeS3Client()
+    with (
+        patch("cna.core.persistence.EngagementStore", _RelativePathStore),
+        patch.object(S3Deployer, "_make_client", return_value=client),
+    ):
+        result = _publish(tmp_path, "--cloud", "aws", "--bucket", "bucket")
+    assert result.exit_code == 0, result.output
+    assert f"{ENGAGEMENT_ID}/executive.html" in client.uploaded
+
+
+def test_unmarked_relative_record_paths_keep_their_working_directory_base(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    client = FakeS3Client()
+    with (
+        patch("cna.core.persistence.EngagementStore", _WorkingDirPathStore),
+        patch.object(S3Deployer, "_make_client", return_value=client),
+    ):
+        result = _publish(tmp_path, "--cloud", "aws", "--bucket", "bucket")
+    assert result.exit_code == 0, result.output
+    assert f"{ENGAGEMENT_ID}/executive.html" in client.uploaded
+
+
+class _EscapingBundleStore(_RelativePathStore):
+    """A marked bundle manifest whose record climbs out of the engagement."""
+
+    def load_deliverable_manifest(self, engagement_id):
+        outside = self._dir / "outside.html"
+        outside.write_text("<html>not in the bundle</html>")
+        return {"path_base": "engagement",
+                "records": [{"label": "x", "path": "../outside.html",
+                             "format": "html", "lang": "en"}]}  # fmt: skip
+
+
+def test_a_marked_manifest_cannot_name_a_path_outside_the_engagement(tmp_path):
+    client = FakeS3Client()
+    with (
+        patch("cna.core.persistence.EngagementStore", _EscapingBundleStore),
+        patch.object(S3Deployer, "_make_client", return_value=client),
+    ):
+        result = _publish(tmp_path, "--cloud", "aws", "--bucket", "bucket")
+    assert result.exit_code == 3
+    assert client.uploaded == {}
+
+
 # ── DD-019 write-once first-delivery anchor (board CORE #350) ─────────────────
 
 

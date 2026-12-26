@@ -36,6 +36,25 @@ def publish_group():
     pass
 
 
+def _rebase_bundle_paths(manifest_data: dict, store, engagement_id: str) -> None:
+    """Resolve a bundle's engagement-relative record paths (board CORE #351).
+
+    Only a manifest marked ``"path_base": "engagement"`` is rebased; one from
+    `cna report generate` keeps its own (working-directory-relative) format.
+    """
+    if manifest_data.get("path_base") != "engagement":
+        return
+    from cna.delivery_portal.engagement_bundle import EXIT_REFUSED
+
+    engagement_dir = store.engagement_dir(engagement_id).resolve()
+    for record in manifest_data["records"]:
+        path = (engagement_dir / record["path"]).resolve()
+        if Path(record["path"]).is_absolute() or not path.is_relative_to(engagement_dir):
+            click.echo("✗ The bundle's deliverable manifest names a path outside it.", err=True)
+            sys.exit(EXIT_REFUSED)
+        record["path"] = str(path)
+
+
 @publish_group.command("run")
 @click.option("--engagement-id", required=True, help="Engagement ID")
 @click.option("--cloud", required=True, type=click.Choice(["aws", "azure"]), help="Storage target")
@@ -124,6 +143,7 @@ def run(  # noqa: PLR0913, PLR0915
     click.echo("▶ Loading deliverable manifest...")
     try:
         manifest_data = store.load_deliverable_manifest(engagement_id)
+        _rebase_bundle_paths(manifest_data, store, engagement_id)
         manifest = DeliverableManifest(
             engagement_id=engagement_id,
             records=manifest_data["records"],

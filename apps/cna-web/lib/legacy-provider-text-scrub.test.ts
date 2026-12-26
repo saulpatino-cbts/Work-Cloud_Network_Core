@@ -1,7 +1,7 @@
 /**
  * CORE #324 item 3 — the one-off scrub of legacy provider error text in stored
- * rows. The scrub must remove the raw text while every page reads exactly as
- * it does today, never touch a live job or a concurrently changed row, refuse
+ * rows. The scrub must remove the raw text while every page reads as it does
+ * today (the one exception is pinned below), never touch a live job or a concurrently changed row, refuse
  * what it cannot rewrite safely, and print no stored value.
  */
 import { spawnSync } from "node:child_process";
@@ -12,10 +12,12 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 
 import type { ApplianceCloud } from "./ai-engine-rules";
+import { applianceCloudIsAws } from "./aws-auth-mode";
 import { blockedBannerAdvice, displaySafeFindingDescription, isCurrentBlockedFindingDescription } from "./discovery-block";
 import { JOB_ERROR_SEE_LOGS, displaySafeDiscoveryJob } from "./discovery-job-display";
 import {
   LEGACY_AWS_ACCESS_DENIED_BLOCK_REASON,
+  LEGACY_AZURE_ACCESS_DENIED_BLOCK_REASON,
   formatReport,
   parseArgs,
   reportExitCode,
@@ -24,14 +26,22 @@ import {
   scrubbedFindingDescription,
   type ScrubDb,
 } from "./legacy-provider-text-scrub";
-import { AWS_BLOCK_REMEDIATION, AZURE_BLOCK_REMEDIATION, summarizeBlockReason } from "./summarize-error";
+import {
+  AWS_BLOCK_REMEDIATION,
+  AWS_SANITIZED_DOWNSTREAM_ERROR,
+  AZURE_BLOCK_REMEDIATION,
+  blockReasonCategory,
+  summarizeBlockReason,
+} from "./summarize-error";
 
 const LEAK = "RequestId: 5e1f-SENTINEL-324 arn:aws:iam::999988887777:role/Leak324";
 const SENTINEL = "SENTINEL-324";
 const T0 = new Date("2026-01-01T00:00:00Z");
 const SUB = "11111111-2222-3333-4444-555555555555";
-// Beyond 2^53, so JSON.parse cannot keep it exact.
+// Beyond 2^53, so JSON.parse cannot keep it exact, in integer, decimal and
+// exponent form; and one that overflows to Infinity.
 const INEXACT_INTEGER = "9".repeat(21);
+const INEXACT_NUMBERS = [INEXACT_INTEGER, `${INEXACT_INTEGER}.0`, "1e400"];
 const BLOCKED_TITLE = "Discovery blocked for subscription 'Prod'";
 
 type JobRow = {
@@ -160,6 +170,7 @@ function rendered(job: JobRow, cloud: ApplianceCloud) {
     errorMessage: shown.errorMessage,
     progressLog: shown.progressLog,
     reasons: reasons.map((r) => (r ? summarizeBlockReason(r, cloud) : r)),
+    categories: reasons.map(blockReasonCategory),
     banner: blockedBannerAdvice(reasons),
   };
 }
@@ -198,9 +209,14 @@ describe("legacy provider text scrub (CORE #324)", () => {
 
     expect(jobs.map((j) => rendered(j, "azure"))).toEqual(shownBefore);
     expect(jobs[1].errorMessage).toBe(JOB_ERROR_SEE_LOGS);
-    expect(JSON.parse(jobs[0].topologyJson!).subscriptions[3].block_reason).toBe(
+    const stored = JSON.parse(jobs[0].topologyJson!).subscriptions.map((s: { block_reason: string | null }) => s.block_reason);
+    expect(stored).toEqual([
+      LEGACY_AZURE_ACCESS_DENIED_BLOCK_REASON,
+      `throttled: ${AZURE_BLOCK_REMEDIATION.throttled}`,
+      "Discovery was blocked; see the discovery logs.",
       `access_denied: ${AZURE_BLOCK_REMEDIATION.access_denied}`,
-    );
+      null,
+    ]);
 
     // Findings become what apps/cna-api writes today, keeping id and category.
     expect(findings[0].description).toBe(
@@ -237,6 +253,36 @@ describe("legacy provider text scrub (CORE #324)", () => {
     expect(JSON.parse(jobs[0].topologyJson!).regions[0].block_reason).toBe(LEGACY_AWS_ACCESS_DENIED_BLOCK_REASON);
   });
 
+  it("keeps each reason's category, so the inventory banner keeps its advice", async () => {
+    // A free-text AuthorizationFailed reason carries no category; a canonical
+    // access_denied one would outrank throttled and replace the banner advice.
+    const topology = JSON.stringify({
+      subscriptions: [
+        { subscription_id: "sub-1", discovery_blocked: true, block_reason: `AuthorizationFailed: ${LEAK}` },
+        { subscription_id: "sub-2", discovery_blocked: true, block_reason: `throttled: ${AZURE_BLOCK_REMEDIATION.throttled}` },
+      ],
+    });
+    const jobs: JobRow[] = [{ id: "c1", status: "COMPLETED", errorMessage: null, progressLog: null, topologyJson: topology, updatedAt: T0 }];
+    const before = rendered(jobs[0], "azure");
+    expect(before.banner).toBe(blockedBannerAdvice([`throttled: ${AZURE_BLOCK_REMEDIATION.throttled}`]));
+    await scrubLegacyProviderText(fakeDb(jobs, []), "azure", { apply: true });
+    expect(JSON.stringify(jobs)).not.toContain(SENTINEL);
+    expect(rendered(jobs[0], "azure")).toEqual(before);
+  });
+
+  it("stores the sanitized AWS message itself, since its displayed form is not shown unchanged", async () => {
+    const jobs: JobRow[] = [
+      { id: "d1", status: "FAILED", errorMessage: `${AWS_SANITIZED_DOWNSTREAM_ERROR}\n${LEAK}`, progressLog: null, topologyJson: null, updatedAt: T0 },
+    ];
+    const report = await scrubLegacyProviderText(fakeDb(jobs, []), "aws", { apply: true });
+    expect(report.jobs).toMatchObject({ rewritten: 1, failed: 0 });
+    // What today's API writes; the page shows it without the AWS service health advice.
+    expect(jobs[0].errorMessage).toBe(AWS_SANITIZED_DOWNSTREAM_ERROR);
+    expect(displaySafeDiscoveryJob(jobs[0], "aws").errorMessage).toBe(AWS_SANITIZED_DOWNSTREAM_ERROR);
+    const again = await scrubLegacyProviderText(fakeDb(jobs, []), "aws", { apply: true });
+    expect(again.jobs).toMatchObject({ clean: 1, rewritten: 0 });
+  });
+
   it("does not overwrite a row changed after it was read", async () => {
     const { jobs, findings } = azureSeed();
     const later = new Date("2026-02-01T00:00:00Z");
@@ -256,26 +302,26 @@ describe("legacy provider text scrub (CORE #324)", () => {
   it("refuses an unreadable topology without echoing it, and still scrubs the row's other columns", async () => {
     const jobs: JobRow[] = [
       { id: "b1", status: "FAILED", errorMessage: `boom ${LEAK}`, progressLog: null, topologyJson: `{not json ${LEAK}`, updatedAt: T0 },
-      {
-        id: "b2",
+      ...INEXACT_NUMBERS.map((n, i) => ({
+        id: `b${i + 2}`,
         status: "COMPLETED",
         errorMessage: null,
         progressLog: null,
-        topologyJson: `{"subscriptions":[{"block_reason":"x ${SENTINEL}"}],"asn":${INEXACT_INTEGER}}`,
+        topologyJson: `{"subscriptions":[{"block_reason":"x ${SENTINEL}"}],"asn":${n}}`,
         updatedAt: T0,
-      },
+      })),
     ];
     const report = await scrubLegacyProviderText(fakeDb(jobs, []), "azure", { apply: true });
-    expect(report.jobs).toMatchObject({ failed: 2, rewritten: 1, clean: 0 });
+    expect(report.jobs).toMatchObject({ failed: 4, rewritten: 1, clean: 0 });
     expect(reportExitCode(report)).toBe(1);
-    expect(Object.keys(report.failures).sort()).toEqual([
-      "topologyJson holds an integer JSON.parse cannot keep exact",
-      "topologyJson is not valid JSON",
-    ]);
+    expect(report.failures).toEqual({
+      "topologyJson holds a number JSON.parse cannot keep exact": 3,
+      "topologyJson is not valid JSON": 1,
+    });
     expect(formatReport(report)).not.toContain(SENTINEL);
     expect(jobs[0].errorMessage).toBe(JOB_ERROR_SEE_LOGS);
     expect(jobs[0].topologyJson).toContain(SENTINEL);
-    expect(jobs[1].topologyJson).toContain(INEXACT_INTEGER);
+    INEXACT_NUMBERS.forEach((n, i) => expect(jobs[i + 1].topologyJson).toContain(n));
   });
 
   it("rebuilds a blocked finding with an unreadable subscription id the way the writer does", () => {
@@ -288,8 +334,13 @@ describe("legacy provider text scrub (CORE #324)", () => {
   });
 
   it("refuses to guess the appliance cloud and never echoes an unknown argument", () => {
-    expect(resolveScrubCloud(" AWS ")).toBe("aws");
+    // The pages' rule (serverApplianceCloud): exactly `aws` after trim, case-sensitive.
+    expect([" aws ", "aws", " AWS ", "Aws"].map(applianceCloudIsAws)).toEqual([true, true, false, false]);
+    expect(resolveScrubCloud(" aws ")).toBe("aws");
+    expect(resolveScrubCloud(" AWS ")).toBeNull();
+    expect(resolveScrubCloud("Aws")).toBeNull();
     expect(resolveScrubCloud("azure")).toBe("azure");
+    expect(resolveScrubCloud("Azure")).toBeNull();
     expect(resolveScrubCloud(undefined)).toBeNull();
     expect(resolveScrubCloud("gcp")).toBeNull();
     expect(parseArgs([])).toEqual({ apply: false });

@@ -4,7 +4,11 @@ import type { ApplianceCloud } from "./ai-engine-rules";
 import { DISCOVERY_BLOCKED_TITLE_PREFIX } from "./discovery-block";
 import { ScrubRefusal, scrubbedFindingDescription, scrubbedJobColumn, type JobColumn } from "./legacy-provider-text-values";
 
-export { LEGACY_AWS_ACCESS_DENIED_BLOCK_REASON, scrubbedFindingDescription } from "./legacy-provider-text-values";
+export {
+  LEGACY_AWS_ACCESS_DENIED_BLOCK_REASON,
+  LEGACY_AZURE_ACCESS_DENIED_BLOCK_REASON,
+  scrubbedFindingDescription,
+} from "./legacy-provider-text-values";
 
 /**
  * One-off scrub of legacy provider error text in stored rows (CORE #324, item 3).
@@ -16,7 +20,8 @@ export { LEGACY_AWS_ACCESS_DENIED_BLOCK_REASON, scrubbedFindingDescription } fro
  * blocked-subscription findings. Since CORE #319 every page and API redacts
  * them at display time; this job rewrites the stored values so the raw text is
  * gone from the database too, with the rewrites in
- * lib/legacy-provider-text-values.ts (the pages read the same afterwards).
+ * lib/legacy-provider-text-values.ts (the pages read the same afterwards, but
+ * for the AWS service health advice on a legacy sanitized AWS error).
  *
  * Same shape as the credential re-encrypt job (lib/credential-reencrypt.ts):
  * dry run unless `apply`; idempotent; keyset pagination; each write guarded by
@@ -250,10 +255,12 @@ export function parseArgs(args: readonly string[]): { apply: boolean } | { help:
 }
 
 /**
- * CNA_APPLIANCE_CLOUD, strictly. The pages default an unset value to Azure for
- * display; a rewrite is permanent, so the job refuses to guess instead.
+ * CNA_APPLIANCE_CLOUD by the rule the pages use (serverApplianceCloud: exactly
+ * `aws` after trim, case-sensitive), but strict: the pages treat anything else
+ * as Azure for display, while a rewrite is permanent, so the job accepts only
+ * `aws` or `azure` and refuses to guess otherwise.
  */
 export function resolveScrubCloud(value: string | undefined): ApplianceCloud | null {
-  const clean = value?.trim().toLowerCase();
+  const clean = (value ?? "").trim();
   return clean === "aws" || clean === "azure" ? clean : null;
 }

@@ -32,13 +32,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Finding.description`. Display has redacted it since CORE #319; the new
   `node provider-text-tools/scripts/scrub-legacy-provider-text.mjs` in the web
   image rewrites the stored values (`lib/legacy-provider-text-scrub.ts`).
-  Error messages and progress logs become exactly what the pages already show;
-  a `block_reason` becomes a fixed value checked to render the same advice and
-  banner before it is written; a blocked finding becomes the description the
+  Error messages and progress logs become what the pages already show, stored
+  only when the page shows that unchanged in turn; the one exception is a legacy
+  sanitized AWS downstream error, stored as the message the API writes today,
+  which the page then shows without its AWS service health advice. A
+  `block_reason` becomes a fixed value with the same reason category (or none),
+  checked to render the same advice, so the inventory banner's precedence
+  across subscriptions is unchanged; a blocked finding becomes the description the
   API writes today, keeping only the subscription id and reason category.
   Dry run unless `--apply`; QUEUED and RUNNING jobs are skipped; each write is
   guarded by the values and `updatedAt` read, and keeps `updatedAt`; it refuses
-  without a strict `CNA_APPLIANCE_CLOUD`; output is counts and fixed messages
+  without `CNA_APPLIANCE_CLOUD` set to exactly `aws` or `azure`; output is counts and fixed messages
   only. It writes production data, so it runs only in an owner-scheduled window,
   after a backup and a reviewed dry run. `300-test-codebase` smoke-tests it in
   the built web image.

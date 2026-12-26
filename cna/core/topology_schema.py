@@ -381,6 +381,8 @@ class AWSRegionTopology(BaseModel):
     network_firewalls: list[NetworkFirewallPolicy] = Field(default_factory=list)
     aws_network_firewalls: list[AWSNetworkFirewall] = Field(default_factory=list)
     waf_web_acls: list[AWSWAFWebACL] = Field(default_factory=list)
+    # Nothing populates this since CORE #315 deleted the unwired collector; kept
+    # so stored topologies that carry the key still load.
     security_findings: list[AWSSecurityFinding] = Field(default_factory=list)
     # BUILD-01 surpass collectors (all observed-state, all optional).
     network_metrics: list[AWSNetworkMetric] = Field(default_factory=list)

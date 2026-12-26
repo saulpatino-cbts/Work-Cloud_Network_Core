@@ -4,7 +4,7 @@ Collects CloudWatch metrics for discovered network resources in one account +
 region — the AWS match for the Azure network collector's Phase 2 metrics scan
 (cna.modules.network.discovery.azure_discovery._run_metrics_scan).
 
-Design principles (mirrors aws_discovery / aws_security):
+Design principles (mirrors aws_discovery):
   - Observed state only (DD-002): a metric is reported as returned; "no data" is
     recorded as a fact, never inferred.
   - cna.core.throttle.with_retry for rate limiting, same convention as the rest

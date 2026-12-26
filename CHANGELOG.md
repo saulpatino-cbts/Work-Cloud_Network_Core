@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- **The unwired AWS security-findings collector (CORE #315).**
+  `cna/modules/security/discovery/aws_security.py` (`AWSSecurityDiscovery`:
+  Security Hub, GuardDuty and Config findings) had no caller and never had one.
+  The AWS appliance withdrew the five actions its role script granted for it
+  (saulpatino-cbts/Work-Cloud_Network_AWS_Appliance#151), so the collector, its
+  package and its test are deleted, and `cna/modules/security/module.yaml` now
+  declares no AWS actions. The `security` module keeps its manifest, which other
+  modules depend on. `AWSRegionTopology.security_findings` stays so stored
+  topologies still load; nothing fills it. To collect security findings again,
+  wire a collector first, settle its data classification, and only then ask the
+  appliance for the grant.
+
 ### Security
 
 - **The BYO data-egress acknowledgement is bound to a recorded configuration

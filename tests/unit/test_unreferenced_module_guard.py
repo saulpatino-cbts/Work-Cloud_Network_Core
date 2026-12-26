@@ -136,13 +136,14 @@ EXCLUDED_PARTS = frozenset(
 # reason. Lower the pin and drop the entry when one is wired or deleted; never
 # add one to make a red build green.
 #
-# All six are the package marker of a module directory whose `module.yaml` IS
+# All seven are the package marker of a module directory whose `module.yaml` IS
 # read at runtime, by `cna.modules.registry.list_all_modules` (which globs
 # `*/module.yaml`) and by `scripts/validate_module_deps.py`. The manifest is the
 # whole module: `container`, `dns`, `hybrid` and `iam` are declared
-# `available_not_installed` and ship no code at all, and `landingzone` and
-# `zerotrust` are analysis layers over data the network and security modules
-# collect, with no module of their own to import. The `__init__.py` is what
+# `available_not_installed` and ship no code at all, and `landingzone`,
+# `security` and `zerotrust` are analysis layers over data the network module
+# collects, with no module of their own to import (`security` lost its unwired
+# AWS findings collector in CORE #315). The `__init__.py` is what
 # makes setuptools' `packages.find` treat the directory as part of the
 # distribution, so it stays even though no `import` names it.
 ALLOWED_UNREACHABLE = frozenset(
@@ -152,10 +153,11 @@ ALLOWED_UNREACHABLE = frozenset(
         "cna.modules.hybrid",
         "cna.modules.iam",
         "cna.modules.landingzone",
+        "cna.modules.security",
         "cna.modules.zerotrust",
     }
 )
-ALLOWED_UNREACHABLE_COUNT = 6
+ALLOWED_UNREACHABLE_COUNT = 7
 
 # `cna.*` modules that production never reaches — their only importer is a test
 # in `tests/`. Each entry needs a reason, and being on this list is *not* a
@@ -165,7 +167,9 @@ ALLOWED_UNREACHABLE_COUNT = 6
 #
 # Measured and classified for CORE #244: twelve modules, eleven listed here.
 # CORE #193 replaced `cna.core.auth`'s unwired Phase-A stubs with the AWS
-# credential-source rules discovery and the API now import; ten remain.
+# credential-source rules discovery and the API now import; ten remained.
+# CORE #315 deleted the unwired `aws_security` collector, its package marker
+# and test (`cna.modules.security` moved to ALLOWED_UNREACHABLE); seven remain.
 # Every one was read; none is reached dynamically — the package has no
 # `importlib.import_module` (only `importlib.metadata` version lookups), no
 # `__import__`, no `pkgutil`, no entry-point group beyond
@@ -212,22 +216,9 @@ ALLOWED_TEST_ONLY = frozenset(
         # The second of the two rival naming conventions — see
         # `cna.core.diagram_naming`. The pair has to be decided together.
         "cna.diagram_engine.naming",
-        # Package markers for `aws_security` and nothing else; both
-        # `__init__.py` files are empty. They go when it does.
-        "cna.modules.security",
-        "cna.modules.security.discovery",
-        # NOT an acceptance. `AWSSecurityDiscovery` is finished, working code
-        # that nothing has ever called, and `cna/modules/security/module.yaml`
-        # declares five IAM actions for it (securityhub:GetFindings,
-        # guardduty:{ListDetectors,ListFindings,GetFindings},
-        # config:DescribeComplianceByConfigRule) which the AWS appliance's
-        # customer-run role script grants under `-IncludeSecurityCollection`.
-        # Listed here only so the ratchet can hold while that is decided;
-        # see CORE #244.
-        "cna.modules.security.discovery.aws_security",
     }
 )
-ALLOWED_TEST_ONLY_COUNT = 10
+ALLOWED_TEST_ONLY_COUNT = 7
 
 
 def _is_searchable(path: Path) -> bool:

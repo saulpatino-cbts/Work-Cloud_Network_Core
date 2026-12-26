@@ -16,8 +16,9 @@ the workflow plumbing around them:
    with the expected engagement, environment and digest — all before any cloud
    login.
 3. ``cna bundle extract`` (:mod:`cna.delivery_portal.bundle_extract`) lists
-   every member before writing anything and refuses absolute paths, ``..``, backslashes, links, devices, duplicates,
-   members outside ``<engagement_id>/`` and oversize archives. It extracts into
+   every member before writing anything and refuses absolute paths, ``..``,
+   backslashes, links, devices, duplicates, members outside
+   ``<engagement_id>/``, oversize archives and unreadable ones. It extracts into
    an empty root and then checks the tree against ``bundle-manifest.json``
    exactly: same files, same sizes, same SHA-256, same engagement and
    environment. Any refusal exits 3 and removes what it wrote.
@@ -25,9 +26,17 @@ the workflow plumbing around them:
 Archive layout::
 
     bundle-manifest.json
-    <engagement_id>/deliverable_manifest.json   (record paths engagement-relative)
-    <engagement_id>/findings_report.json        (optional, staleness checksum)
+    <engagement_id>/reports/deliverable_manifest.json   (path_base "engagement")
+    <engagement_id>/reports/findings_report.json        (optional, staleness checksum)
     <engagement_id>/<every deliverable file the manifest lists>
+
+The bundled deliverable manifest carries ``"path_base": "engagement"`` and
+engagement-relative record paths, so ``cna publish run`` rebases exactly those;
+a manifest written by ``cna report generate`` keeps its own path format. The
+producer refuses the inputs the consumer would refuse (the same member, size
+and manifest limits), and ``created_at`` comes from ``SOURCE_DATE_EPOCH`` or the
+newest bundled source file, never the wall clock, so unchanged inputs give an
+identical archive.
 
 ``cna publish run --data-dir <root>`` then runs unchanged from the extracted
 root. The access record is deliberately not bundled: the DD-019 anchor lives in
@@ -50,8 +59,19 @@ from pathlib import Path, PurePosixPath
 BUNDLE_SCHEMA_VERSION = 1
 BUNDLE_KIND = "cna-engagement-bundle"
 BUNDLE_MANIFEST_NAME = "bundle-manifest.json"
-DELIVERABLE_MANIFEST_NAME = "deliverable_manifest.json"
-FINDINGS_REPORT_NAME = "findings_report.json"
+#: Engagement-relative locations, matching ``EngagementStore``'s layout.
+DELIVERABLE_MANIFEST_NAME = "reports/deliverable_manifest.json"
+FINDINGS_REPORT_NAME = "reports/findings_report.json"
+#: Never bundled: the access record is per-publish metadata (CORE #350).
+ACCESS_RECORD_NAME = "access_record.json"
+#: Marks a deliverable manifest whose record paths are engagement-relative.
+PATH_BASE_KEY = "path_base"
+PATH_BASE_ENGAGEMENT = "engagement"
+
+#: Limits both ends enforce: a bundle is a handful of reports, not a dataset.
+MAX_MEMBERS = 2_000
+MAX_TOTAL_BYTES = 2 * 1024**3
+MAX_MANIFEST_BYTES = 4 * 1024**2
 
 #: Same alphabet the API's portal publisher accepts for an engagement id.
 ENGAGEMENT_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
@@ -136,8 +156,42 @@ def _relative_inside(path: Path, root: Path) -> PurePosixPath:
     return PurePosixPath(rel.as_posix())
 
 
-def _collect_members(scope: BundleScope, eng_dir: Path) -> dict[str, bytes]:
-    """Every bundled file, keyed by archive member name, as bytes."""
+def _is_access_record(source: Path, eng_dir: Path) -> bool:
+    record = eng_dir / ACCESS_RECORD_NAME
+    if source.resolve() == record.resolve():
+        return True
+    return record.is_file() and os.path.samefile(source, record)  # a hard-link alias
+
+
+def _source_path(raw: str, eng_dir: Path, engagement_relative: bool) -> Path:
+    """Where a record's file is: absolute, engagement-relative (a bundle), or as written."""
+    path = Path(raw)
+    if path.is_absolute():
+        return path
+    # `cna report generate` writes paths as given (relative to the working
+    # directory); only a bundled manifest marks its paths engagement-relative.
+    return eng_dir / path if engagement_relative else path
+
+
+@dataclass
+class _Members:
+    """The files one bundle will hold, read under the extraction limits."""
+
+    files: dict[str, bytes]
+    total: int = 0
+    newest_mtime: float = 0.0
+
+    def add(self, name: str, source: Path) -> None:
+        stat = source.stat()
+        self.total += stat.st_size
+        if len(self.files) + 2 > MAX_MEMBERS or self.total > MAX_TOTAL_BYTES:
+            raise BundleError("the deliverables exceed the bundle size limits")
+        self.files[name] = source.read_bytes()
+        self.newest_mtime = max(self.newest_mtime, stat.st_mtime)
+
+
+def _collect_members(scope: BundleScope, eng_dir: Path) -> _Members:
+    """Every bundled file, keyed by archive member name."""
     manifest_path = eng_dir / DELIVERABLE_MANIFEST_NAME
     if not manifest_path.is_file():
         raise BundleError("no deliverable manifest; run `cna report generate` first")
@@ -146,22 +200,36 @@ def _collect_members(scope: BundleScope, eng_dir: Path) -> dict[str, bytes]:
     if not isinstance(records, list) or not records:
         raise BundleError("the deliverable manifest lists no deliverables")
 
+    engagement_relative = deliverables.get(PATH_BASE_KEY) == PATH_BASE_ENGAGEMENT
     prefix = scope.engagement_id
-    members: dict[str, bytes] = {}
+    members = _Members(files={})
     rewritten = []
     for record in records:
-        raw = Path(record["path"])
-        source = raw if raw.is_absolute() else eng_dir / raw
+        source = _source_path(record["path"], eng_dir, engagement_relative)
         rel = _relative_inside(source, eng_dir)
-        members[f"{prefix}/{rel}"] = source.resolve().read_bytes()
+        if _is_access_record(source, eng_dir):
+            raise BundleError("a deliverable record names the access record")
+        members.add(f"{prefix}/{rel}", source.resolve())
         rewritten.append({**record, "path": str(rel)})
-    members[f"{prefix}/{DELIVERABLE_MANIFEST_NAME}"] = _json_bytes(
-        {**deliverables, "records": rewritten}
-    )
+    bundled = {**deliverables, PATH_BASE_KEY: PATH_BASE_ENGAGEMENT, "records": rewritten}
+    members.files[f"{prefix}/{DELIVERABLE_MANIFEST_NAME}"] = _json_bytes(bundled)
     findings = eng_dir / FINDINGS_REPORT_NAME
     if findings.is_file() and not findings.is_symlink():
-        members[f"{prefix}/{FINDINGS_REPORT_NAME}"] = findings.read_bytes()
+        members.add(f"{prefix}/{FINDINGS_REPORT_NAME}", findings)
     return members
+
+
+def _created_at(provenance: BundleProvenance, members: _Members) -> datetime:
+    """A reproducible timestamp: explicit, SOURCE_DATE_EPOCH, or the newest source."""
+    if provenance.created_at is not None:
+        return provenance.created_at.astimezone(UTC)
+    epoch = os.environ.get("SOURCE_DATE_EPOCH")
+    if epoch is not None:
+        try:
+            return datetime.fromtimestamp(int(epoch), UTC)
+        except (ValueError, OverflowError):
+            raise BundleError("SOURCE_DATE_EPOCH must be whole seconds") from None
+    return datetime.fromtimestamp(int(members.newest_mtime), UTC)
 
 
 def _json_bytes(value: object) -> bytes:
@@ -184,8 +252,9 @@ def create_bundle(
 ) -> CreatedBundle:
     """Pack one engagement's deliverables into a deterministic, verifiable archive."""
     provenance = provenance or BundleProvenance()
-    members = _collect_members(scope, data_dir / scope.engagement_id)
-    created_at = (provenance.created_at or datetime.now(UTC)).astimezone(UTC)
+    collected = _collect_members(scope, data_dir / scope.engagement_id)
+    members = collected.files
+    created_at = _created_at(provenance, collected)
     bundle_manifest = {
         "schema_version": BUNDLE_SCHEMA_VERSION,
         "kind": BUNDLE_KIND,
@@ -200,13 +269,17 @@ def create_bundle(
         ],
     }
 
+    manifest_bytes = _json_bytes(bundle_manifest)
+    if len(manifest_bytes) > MAX_MANIFEST_BYTES:
+        raise BundleError("the bundle manifest exceeds its size limit")
+
     output_dir.mkdir(parents=True, exist_ok=True)
     archive = output_dir / f"{scope.artifact_name}.tar.gz"
     # gzip with mtime 0 and sorted members: the same inputs give the same digest.
     with archive.open("wb") as raw_out:
         with gzip.GzipFile(filename="", mode="wb", fileobj=raw_out, mtime=0) as gz:
             with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tar:
-                _tar_add_bytes(tar, BUNDLE_MANIFEST_NAME, _json_bytes(bundle_manifest))
+                _tar_add_bytes(tar, BUNDLE_MANIFEST_NAME, manifest_bytes)
                 for name, data in sorted(members.items()):
                     _tar_add_bytes(tar, name, data)
     return CreatedBundle(archive, sha256_file(archive), scope.artifact_name, len(members))

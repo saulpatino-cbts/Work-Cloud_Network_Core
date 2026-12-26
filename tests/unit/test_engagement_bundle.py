@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import tarfile
 from pathlib import Path
 
@@ -12,6 +13,7 @@ import pytest
 from click.testing import CliRunner
 
 from cna.cli.main import cli
+from cna.delivery_portal import engagement_bundle
 from cna.delivery_portal.bundle_extract import extract_bundle
 from cna.delivery_portal.engagement_bundle import (
     BUNDLE_MANIFEST_NAME,
@@ -28,22 +30,33 @@ ENV = "prod"
 SCOPE = BundleScope(EID, ENV)
 
 
+SOURCE_MTIME = 1_790_000_000
+
+
 @pytest.fixture
-def engagement(tmp_path) -> Path:
+def engagement(tmp_path, monkeypatch) -> Path:
+    """The layout `cna report generate` leaves behind, with a relative --data-dir."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("SOURCE_DATE_EPOCH", raising=False)
     data = tmp_path / "engagements"
     reports = data / EID / "reports"
+    deliverables = data / EID / "deliverables"
     reports.mkdir(parents=True)
-    (reports / "executive.html").write_text("<html>synthetic</html>", "utf-8")
-    (reports / "technical.md").write_text("# synthetic", "utf-8")
+    deliverables.mkdir()
+    (deliverables / "executive.html").write_text("<html>synthetic</html>", "utf-8")
+    (deliverables / "technical.md").write_text("# synthetic", "utf-8")
     records = [
-        {"label": "Executive", "path": str(reports / "executive.html"), "format": "html"},
-        {"label": "Technical", "path": "reports/technical.md", "format": "md"},
+        {"label": "Executive", "path": str(deliverables / "executive.html"), "format": "html"},
+        # RenderPipeline writes paths as given: relative to the working directory.
+        {"label": "Technical", "path": f"engagements/{EID}/deliverables/technical.md"},
     ]
-    (data / EID / "deliverable_manifest.json").write_text(
+    (reports / "deliverable_manifest.json").write_text(
         json.dumps({"engagement_id": EID, "records": records}), "utf-8"
     )
-    (data / EID / "findings_report.json").write_text("{}", "utf-8")
+    (reports / "findings_report.json").write_text("{}", "utf-8")
     (data / EID / "access_record.json").write_text("{}", "utf-8")
+    for path in (*reports.iterdir(), *deliverables.iterdir()):
+        os.utime(path, (SOURCE_MTIME, SOURCE_MTIME))
     return data
 
 
@@ -58,22 +71,64 @@ class TestCreate:
         dest = tmp_path / "root"
         manifest = extract_bundle(bundle.archive, SCOPE, dest, bundle.sha256)
         assert manifest["build_sha"] == "abc1234"
-        deliverables = json.loads((dest / EID / "deliverable_manifest.json").read_text())
+        deliverables = json.loads(
+            (dest / EID / "reports" / "deliverable_manifest.json").read_text()
+        )
         for record in deliverables["records"]:
             assert not Path(record["path"]).is_absolute()
             assert (dest / EID / record["path"]).is_file()
+        assert deliverables["path_base"] == "engagement"
+        assert (dest / EID / "reports" / "findings_report.json").is_file()
         assert not (dest / EID / "access_record.json").exists()
-        assert (dest / EID / "reports" / "executive.html").read_text() == "<html>synthetic</html>"
+        executive = dest / EID / "deliverables" / "executive.html"
+        assert executive.read_text() == "<html>synthetic</html>"
 
-    def test_the_same_inputs_give_the_same_digest(self, engagement, tmp_path):
+    def test_the_same_inputs_give_the_same_digest_at_any_wall_clock_time(
+        self, engagement, tmp_path
+    ):
         first = _create(engagement, tmp_path / "a")
+        # No wall clock is read: created_at is the newest source file's mtime.
+        with tarfile.open(first.archive) as tar:
+            member = tar.extractfile(BUNDLE_MANIFEST_NAME)
+            assert member is not None
+            created_at = json.loads(member.read())["created_at"]
+        assert created_at == "2026-09-21T14:13:20Z"  # SOURCE_MTIME
         second = _create(engagement, tmp_path / "b")
         assert first.sha256 == second.sha256
+
+    def test_source_date_epoch_sets_created_at(self, engagement, tmp_path, monkeypatch):
+        monkeypatch.setenv("SOURCE_DATE_EPOCH", "0")
+        bundle = _create(engagement, tmp_path / "out")
+        manifest = extract_bundle(bundle.archive, SCOPE, tmp_path / "r", bundle.sha256)
+        assert manifest["created_at"] == "1970-01-01T00:00:00Z"
+
+    def test_a_bundled_manifest_rebundles(self, engagement, tmp_path):
+        bundle = _create(engagement, tmp_path / "out")
+        extract_bundle(bundle.archive, SCOPE, tmp_path / "root", bundle.sha256)
+        again = _create(tmp_path / "root", tmp_path / "again")
+        assert again.file_count == bundle.file_count
+
+    @pytest.mark.parametrize("alias", ["direct", "hardlink"])
+    def test_the_access_record_is_never_bundled(self, engagement, tmp_path, alias):
+        eng = engagement / EID
+        target = eng / "access_record.json"
+        if alias == "hardlink":
+            target = eng / "deliverables" / "looks-harmless.json"
+            os.link(eng / "access_record.json", target)
+        manifest = eng / "reports" / "deliverable_manifest.json"
+        manifest.write_text(json.dumps({"records": [{"label": "x", "path": str(target)}]}))
+        with pytest.raises(BundleError, match="access record"):
+            _create(engagement, tmp_path / "out")
+
+    def test_creation_applies_the_extraction_limits(self, engagement, tmp_path, monkeypatch):
+        monkeypatch.setattr(engagement_bundle, "MAX_MEMBERS", 3)
+        with pytest.raises(BundleError, match="limits"):
+            _create(engagement, tmp_path / "out")
 
     def test_a_deliverable_outside_the_engagement_is_refused(self, engagement, tmp_path):
         outside = tmp_path / "secret.txt"
         outside.write_text("x")
-        manifest = engagement / EID / "deliverable_manifest.json"
+        manifest = engagement / EID / "reports" / "deliverable_manifest.json"
         manifest.write_text(json.dumps({"records": [{"label": "x", "path": str(outside)}]}))
         with pytest.raises(BundleError, match="outside"):
             _create(engagement, tmp_path / "out")
@@ -112,7 +167,7 @@ def _manifest(files: dict[str, bytes], **overrides) -> bytes:
     return json.dumps(body).encode()
 
 
-GOOD = {f"{EID}/deliverable_manifest.json": b'{"records": []}'}
+GOOD = {f"{EID}/reports/deliverable_manifest.json": b'{"records": []}'}
 
 
 def _special(name: str, kind: bytes, linkname: str = "") -> tuple[tarfile.TarInfo, None]:
@@ -128,10 +183,12 @@ HOSTILE = {
     "backslash": [_file(f"{EID}\\..\\x", b"x")],
     "outside-engagement": [_file("other-engagement/x", b"x")],
     "symlink": [_special(f"{EID}/link", tarfile.SYMTYPE, "/home/runner/.azure")],
-    "hardlink": [_special(f"{EID}/hard", tarfile.LNKTYPE, f"{EID}/deliverable_manifest.json")],
+    "hardlink": [
+        _special(f"{EID}/hard", tarfile.LNKTYPE, f"{EID}/reports/deliverable_manifest.json")
+    ],
     "device": [_special(f"{EID}/dev", tarfile.CHRTYPE)],
     "fifo": [_special(f"{EID}/fifo", tarfile.FIFOTYPE)],
-    "duplicate": [_file(f"{EID}/deliverable_manifest.json", b"{}")],
+    "duplicate": [_file(f"{EID}/reports/deliverable_manifest.json", b"{}")],
     "unlisted-extra-file": [_file(f"{EID}/extra.html", b"x")],
 }
 
@@ -177,7 +234,7 @@ class TestExtractRefusals:
             archive,
             [
                 _file(BUNDLE_MANIFEST_NAME, _manifest(GOOD)),
-                _file(f"{EID}/deliverable_manifest.json", b'{"records": [1]}'),
+                _file(f"{EID}/reports/deliverable_manifest.json", b'{"records": [1]}'),
             ],
         )
         dest = tmp_path / "root"
@@ -185,6 +242,31 @@ class TestExtractRefusals:
         with pytest.raises(BundleError, match="does not match"):
             extract_bundle(archive, SCOPE, dest, digest)
         assert list(dest.iterdir()) == []
+
+    def test_a_missing_or_truncated_archive_is_a_refusal(self, engagement, tmp_path):
+        with pytest.raises(BundleError):
+            extract_bundle(tmp_path / "absent.tar.gz", SCOPE, tmp_path / "r", "0" * 64)
+        bundle = _create(engagement, tmp_path / "out")
+        truncated = tmp_path / "truncated.tar.gz"
+        truncated.write_bytes(bundle.archive.read_bytes()[:200])
+        with pytest.raises(BundleError, match="could not be read"):
+            extract_bundle(truncated, SCOPE, tmp_path / "r", sha256_file(truncated))
+        assert not (tmp_path / "r").exists()
+
+    def test_a_file_colliding_with_a_directory_is_refused_and_cleaned_up(self, tmp_path):
+        files = {**GOOD, f"{EID}/a": b"x", f"{EID}/a/b": b"y"}
+        archive = tmp_path / "b.tar.gz"
+        digest = _write_archive(
+            archive,
+            [
+                _file(BUNDLE_MANIFEST_NAME, _manifest(files)),
+                *[_file(n, d) for n, d in files.items()],
+            ],
+        )
+        dest = tmp_path / "root"
+        with pytest.raises(BundleError, match="could not be read or extracted"):
+            extract_bundle(archive, SCOPE, dest, digest)
+        assert not dest.exists()
 
     def test_a_digest_other_than_the_attested_one_is_refused(self, engagement, tmp_path):
         bundle = _create(engagement, tmp_path / "out")

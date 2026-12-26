@@ -165,8 +165,10 @@ or leave linked board issues open naming them — never leave one side implied.
    before any cloud login (board CORE #351). `cna publish run` then reads the
    write-once DD-019 anchor `.cna-first-delivery.json` in the publish storage
    and exits 3 on any refusal (board CORE #350). The bundle schema
-   (`bundle-manifest.json`, `schema_version` 1), the command names and exit
-   status are the contract; `cna/delivery_portal/engagement_bundle.py`,
+   (`bundle-manifest.json`, `schema_version` 1; the deliverable manifest at
+   `<engagement_id>/reports/deliverable_manifest.json`, marked
+   `"path_base": "engagement"`), the command names and exit status are the
+   contract; `cna/delivery_portal/engagement_bundle.py`,
    `bundle_extract.py` and
    `first_delivery.py` are authoritative.
 

@@ -13,6 +13,7 @@ import hashlib
 import json
 import shutil
 import tarfile
+import zlib
 from pathlib import Path, PurePosixPath
 
 from cna.delivery_portal.engagement_bundle import (
@@ -20,6 +21,9 @@ from cna.delivery_portal.engagement_bundle import (
     BUNDLE_MANIFEST_NAME,
     BUNDLE_SCHEMA_VERSION,
     DELIVERABLE_MANIFEST_NAME,
+    MAX_MANIFEST_BYTES,
+    MAX_MEMBERS,
+    MAX_TOTAL_BYTES,
     READ_CHUNK,
     SHA256_RE,
     BundleError,
@@ -28,10 +32,8 @@ from cna.delivery_portal.engagement_bundle import (
     sha256_file,
 )
 
-#: Extraction limits: a bundle is a handful of reports, not a dataset.
-MAX_MEMBERS = 2_000
-MAX_TOTAL_BYTES = 2 * 1024**3
-MAX_MANIFEST_BYTES = 4 * 1024**2
+#: Read and filesystem failures a damaged archive or a colliding member raises.
+_ARCHIVE_ERRORS = (OSError, EOFError, tarfile.TarError, zlib.error)
 
 
 def _list_files(tar: tarfile.TarFile, scope: BundleScope) -> dict[str, tarfile.TarInfo]:
@@ -155,7 +157,18 @@ def _open(archive: Path) -> tarfile.TarFile:
 
 
 def extract_bundle(archive: Path, scope: BundleScope, dest: Path, expected_sha256: str) -> dict:
-    """Verify a bundle and extract it into the empty ``dest``; return its manifest."""
+    """Verify a bundle and extract it into the empty ``dest``; return its manifest.
+
+    A missing, truncated or corrupt archive, or a member that collides with
+    another on disk, is a refusal like any other (nothing is left behind).
+    """
+    try:
+        return _extract(archive, scope, dest, expected_sha256)
+    except _ARCHIVE_ERRORS:
+        raise BundleError("archive could not be read or extracted") from None
+
+
+def _extract(archive: Path, scope: BundleScope, dest: Path, expected_sha256: str) -> dict:
     _check_destination(archive, dest, expected_sha256)
     with _open(archive) as tar:
         files = _list_files(tar, scope)

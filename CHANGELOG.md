@@ -17,12 +17,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and both ends:
   - `cna bundle create --engagement-id --environment --output-dir` writes a
     deterministic `engagement-bundle-<engagement_id>-<environment>.tar.gz`
-    (gzip `mtime` 0, sorted members) holding `bundle-manifest.json`
+    (gzip `mtime` 0, sorted members, `created_at` from `SOURCE_DATE_EPOCH` or
+    the newest source file, never the wall clock) holding `bundle-manifest.json`
     (`schema_version` 1, `kind`, `engagement_id`, `environment`, `created_at`,
-    `cna_version`, `build_sha`, and a `path`/`sha256`/`size` list), the
-    deliverable manifest with engagement-relative paths, the optional findings
-    report and the deliverables. It refuses a deliverable outside the
-    engagement directory and never bundles the access record. It prints one
+    `cna_version`, `build_sha`, and a `path`/`sha256`/`size` list),
+    `<engagement_id>/reports/deliverable_manifest.json` marked
+    `"path_base": "engagement"` with engagement-relative paths, the optional
+    `reports/findings_report.json` and the deliverables. It reads the store's
+    own layout (working-directory-relative record paths included), refuses a
+    deliverable outside the engagement directory, refuses a record naming the
+    access record (a hard-link alias included), and refuses inputs over the
+    limits `extract` enforces. It prints one
     JSON line with `artifact_name`, `archive`, `sha256` and `file_count`.
   - `cna bundle extract --archive --engagement-id --environment
     --expected-sha256 --dest` checks the digest, lists every member before
@@ -30,9 +35,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `<engagement_id>/`, symlinks, hard links, devices, FIFOs, duplicates,
     unlisted files, oversize archives, and any engagement, environment,
     schema, size or digest mismatch. It extracts only into an empty root and
-    removes what it wrote on refusal. Refusals exit 3.
-  - `cna publish run` resolves engagement-relative record paths, so it runs
-    unchanged with `--data-dir <dest>`.
+    removes what it wrote on refusal. A missing, truncated or corrupt archive
+    and a member colliding with another on disk are refusals too. Refusals
+    exit 3.
+  - `cna publish run` rebases the record paths of a manifest marked
+    `"path_base": "engagement"`, so it runs unchanged with `--data-dir <dest>`;
+    any other manifest keeps its path format.
 
   The appliances own the plumbing: one approved producer workflow on
   `refs/heads/main` that uploads and attests the archive, and a `320` that takes

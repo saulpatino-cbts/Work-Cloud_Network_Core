@@ -11,4 +11,4 @@ from importlib.metadata import version as _pkg_version
 try:
     __version__ = _pkg_version("cna")
 except PackageNotFoundError:  # running from source without an installed dist
-    __version__ = "0.8.0b0"
+    __version__ = "1.0.0"

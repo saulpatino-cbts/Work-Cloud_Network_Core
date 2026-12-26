@@ -41,6 +41,9 @@ from cna.delivery_portal.portal_generator import CONTENT_TYPES
 
 logger = logging.getLogger("cna.portal.s3")
 
+#: Attempts at a conditional create that S3 answers with 409 ConditionalRequestConflict.
+_CONDITIONAL_WRITE_ATTEMPTS = 3
+
 _MAX_PRESIGNED_TTL_SECONDS = 7 * 24 * 3600  # 7 days hard cap
 _DEFAULT_PRESIGNED_TTL_SECONDS = 7 * 24 * 3600
 #: Signing attempts allowed to land inside one clock second (see
@@ -273,27 +276,43 @@ class S3Deployer:
         """Create the object only if absent (``If-None-Match: *``). False if it exists."""
         from botocore.exceptions import ClientError
 
-        try:
-            self._client.put_object(
-                Bucket=self._bucket,
-                Key=self._named_key(name),
-                Body=body,
-                ContentType="application/json",
-                IfNoneMatch="*",
-            )
-        except ClientError as err:
-            # 412: it exists. 409: a concurrent conditional write is in flight.
-            if self._error_code(err) in {"PreconditionFailed", "412", "ConditionalRequestConflict"}:
-                return False
-            raise
-        return True
+        conflict: ClientError | None = None
+        for _ in range(_CONDITIONAL_WRITE_ATTEMPTS):
+            try:
+                self._client.put_object(
+                    Bucket=self._bucket,
+                    Key=self._named_key(name),
+                    Body=body,
+                    ContentType="application/json",
+                    IfNoneMatch="*",
+                )
+            except ClientError as err:
+                code = self._error_code(err)
+                if code in {"PreconditionFailed", "412"}:
+                    return False
+                # 409: a concurrent conditional write was in flight; S3 asks for a retry.
+                if code != "ConditionalRequestConflict":
+                    raise
+                conflict = err
+                continue
+            return True
+        assert conflict is not None
+        raise conflict
 
-    def delete_prefix(self, prefix: str) -> int:
-        """Delete all objects under prefix. Used by RetentionEngine. Returns count deleted."""
+    def delete_prefix(self, prefix: str, keep: frozenset[str] = frozenset()) -> int:
+        """Delete all objects under prefix except names in ``keep``. Returns count deleted.
+
+        RetentionEngine keeps the DD-019 first-delivery marker, so an expired
+        engagement cannot be republished into a fresh window (board CORE #350).
+        """
         paginator = self._client.get_paginator("list_objects_v2")
         deleted = 0
         for page in paginator.paginate(Bucket=self._bucket, Prefix=prefix):
-            objects = [{"Key": obj["Key"]} for obj in page.get("Contents", [])]
+            objects = [
+                {"Key": obj["Key"]}
+                for obj in page.get("Contents", [])
+                if obj["Key"].rsplit("/", 1)[-1] not in keep
+            ]
             if objects:
                 self._client.delete_objects(
                     Bucket=self._bucket,

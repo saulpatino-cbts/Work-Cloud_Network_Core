@@ -32,6 +32,7 @@ from cna.delivery_portal.access_manager import (
     AccessManager,
     AccessRecord,
 )
+from cna.delivery_portal.first_delivery import MARKER_NAME
 from cna.delivery_portal.portal_generator import PortalEntry, PortalGenerator
 from cna.delivery_portal.retention_engine import RetentionEngine, RetentionExpiredError
 from cna.report_engine.deliverable_manifest import DeliverableManifest, DeliverableRecord
@@ -307,12 +308,14 @@ class TestRetentionEngine:
     def test_enforce_calls_s3_delete(self):
         mock_deployer = MagicMock()
         RetentionEngine.enforce("test-001", mock_deployer, cloud="aws")
-        mock_deployer.delete_prefix.assert_called_once_with(prefix="test-001")
+        mock_deployer.delete_prefix.assert_called_once_with(
+            prefix="test-001", keep=frozenset({MARKER_NAME})
+        )
 
     def test_enforce_calls_azure_delete(self):
         mock_deployer = MagicMock()
         RetentionEngine.enforce("test-001", mock_deployer, cloud="azure")
-        mock_deployer.delete_container.assert_called_once()
+        mock_deployer.delete_blobs.assert_called_once_with(keep=frozenset({MARKER_NAME}))
 
 
 # ---------------------------------------------------------------- Deployer content-type mapping

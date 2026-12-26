@@ -30,9 +30,10 @@ from cna.delivery_portal.first_delivery import (
     EXIT_REFUSED,
     MARKER_NAME,
     FirstDeliveryError,
+    check_first_delivery,
     marker_body,
     propose_backfill,
-    resolve_first_delivery,
+    record_first_delivery,
 )
 from cna.delivery_portal.s3_deployer import S3Deployer
 
@@ -455,8 +456,15 @@ class FakeStore:
     def __init__(self, engagement_id, data_dir) -> None:
         self._dir = Path(data_dir)
 
+    access_record: dict | None = None
+
     def get_delivery_date(self, _engagement_id):
         return None
+
+    def load_access_record(self, _engagement_id):
+        if FakeStore.access_record is None:
+            raise FileNotFoundError
+        return FakeStore.access_record
 
     def load_deliverable_manifest(self, _engagement_id):
         report = self._dir / "executive.html"
@@ -475,6 +483,7 @@ class FakeStore:
 @pytest.fixture
 def fake_store():
     FakeStore.written = None
+    FakeStore.access_record = None
     with patch("cna.core.persistence.EngagementStore", FakeStore):
         yield FakeStore
 
@@ -608,12 +617,16 @@ class TestPublishRunExpiry:
 
 
 class MemoryStorage:
-    def __init__(self, objects: dict[str, bytes] | None = None, lose_race: bytes | None = None):
+    def __init__(self, objects: dict[str, bytes] | None = None, appears: bytes | None = None):
         self.objects = dict(objects or {})
-        self.lose_race = lose_race
+        self.appears = appears  # a marker another runner writes after our first read
+        self.reads = 0
         self.creates = 0
 
     def read_object(self, name):
+        self.reads += 1
+        if self.appears is not None and self.reads > 1:
+            self.objects[name] = self.appears
         return self.objects.get(name)
 
     def object_exists(self, name):
@@ -621,9 +634,8 @@ class MemoryStorage:
 
     def create_object_if_absent(self, name, body):
         self.creates += 1
-        if self.lose_race is not None:
-            self.objects[name] = self.lose_race
-            return False
+        if self.appears is not None:
+            self.objects[name] = self.appears
         if name in self.objects:
             return False
         self.objects[name] = body
@@ -633,44 +645,47 @@ class MemoryStorage:
 T0 = datetime(2026, 9, 1, 10, 0, 0, tzinfo=UTC)
 
 
-class TestResolveFirstDelivery:
-    def test_first_delivery_records_now_once(self):
+class TestCheckFirstDelivery:
+    def test_a_first_delivery_writes_nothing_until_it_is_recorded(self):
         storage = MemoryStorage()
-        result = resolve_first_delivery(
-            storage, ENGAGEMENT_ID, local_delivery_evidence=None, now=T0
-        )
-        assert result.created and result.first_delivered_at == T0
+        assert check_first_delivery(storage, ENGAGEMENT_ID, delivered_before=False, now=T0) is None
+        assert storage.objects == {}
+        assert record_first_delivery(storage, ENGAGEMENT_ID, T0) == T0
         assert json.loads(storage.objects[MARKER_NAME])["first_delivered_at"] == _iso_z(T0)
 
     def test_republish_inside_the_window_keeps_the_original_anchor(self):
         body = marker_body(ENGAGEMENT_ID, T0)
         storage = MemoryStorage({MARKER_NAME: body, "index.html": b"x"})
         later = T0 + timedelta(days=60)
-        result = resolve_first_delivery(
-            storage, ENGAGEMENT_ID, local_delivery_evidence=_iso_z(later), now=later
-        )
-        assert not result.created and result.first_delivered_at == T0
+        anchor = check_first_delivery(storage, ENGAGEMENT_ID, delivered_before=True, now=later)
+        assert anchor == T0
         assert storage.objects[MARKER_NAME] == body
         assert storage.creates == 0
 
     def test_replay_after_ninety_days_is_refused(self):
         storage = MemoryStorage({MARKER_NAME: marker_body(ENGAGEMENT_ID, T0)})
         with pytest.raises(FirstDeliveryError, match="closed") as err:
-            resolve_first_delivery(
-                storage, ENGAGEMENT_ID, local_delivery_evidence=None, now=T0 + timedelta(days=90)
+            check_first_delivery(
+                storage, ENGAGEMENT_ID, delivered_before=False, now=T0 + timedelta(days=90)
             )
         assert "http" not in str(err.value)
 
     @pytest.mark.parametrize(
-        ("objects", "local"),
-        [({"index.html": b"<html>"}, None), ({}, "2026-09-01T10:00:00+00:00")],
+        ("objects", "delivered_before"),
+        [({"index.html": b"<html>"}, False), ({}, True)],
         ids=["remote-portal-page", "local-access-record"],
     )
-    def test_an_unknown_legacy_date_is_refused_not_restarted(self, objects, local):
+    def test_an_unknown_legacy_date_is_refused_not_restarted(self, objects, delivered_before):
         storage = MemoryStorage(objects)
         with pytest.raises(FirstDeliveryError, match="backfill"):
-            resolve_first_delivery(storage, ENGAGEMENT_ID, local_delivery_evidence=local, now=T0)
+            check_first_delivery(storage, ENGAGEMENT_ID, delivered_before=delivered_before, now=T0)
         assert MARKER_NAME not in storage.objects
+
+    def test_a_marker_recorded_after_the_first_read_is_adopted(self):
+        winner = T0 - timedelta(minutes=2)
+        storage = MemoryStorage({"index.html": b"x"}, appears=marker_body(ENGAGEMENT_ID, winner))
+        anchor = check_first_delivery(storage, ENGAGEMENT_ID, delivered_before=False, now=T0)
+        assert anchor == winner
 
     @pytest.mark.parametrize(
         "body",
@@ -686,15 +701,12 @@ class TestResolveFirstDelivery:
     def test_an_untrustworthy_marker_is_refused(self, body):
         storage = MemoryStorage({MARKER_NAME: body})
         with pytest.raises(FirstDeliveryError):
-            resolve_first_delivery(storage, ENGAGEMENT_ID, local_delivery_evidence=None, now=T0)
+            check_first_delivery(storage, ENGAGEMENT_ID, delivered_before=False, now=T0)
 
     def test_a_lost_creation_race_adopts_the_winner(self):
         winner = T0 - timedelta(seconds=3)
-        storage = MemoryStorage(lose_race=marker_body(ENGAGEMENT_ID, winner))
-        result = resolve_first_delivery(
-            storage, ENGAGEMENT_ID, local_delivery_evidence=None, now=T0
-        )
-        assert not result.created and result.first_delivered_at == winner
+        storage = MemoryStorage(appears=marker_body(ENGAGEMENT_ID, winner))
+        assert record_first_delivery(storage, ENGAGEMENT_ID, T0) == winner
 
 
 class TestProposeBackfill:
@@ -721,6 +733,28 @@ class TestPublishRunFirstDelivery:
         assert result.exit_code == 0, result.output
         marker = json.loads(client.uploaded[f"{ENGAGEMENT_ID}/{MARKER_NAME}"])
         assert marker["first_delivered_at"] == fake_store.written["first_delivered_at"]
+
+    def test_a_failed_first_upload_records_no_anchor(self, tmp_path, fake_store):
+        client = FakeS3Client()
+
+        def fail(*_args, **_kwargs):
+            raise SigningWindowError("synthetic")
+
+        with (
+            patch.object(S3Deployer, "_make_client", return_value=client),
+            patch.object(S3Deployer, "upload_all", fail),
+        ):
+            result = _publish(tmp_path, "--cloud", "aws", "--bucket", "bucket")
+        assert result.exit_code == 1
+        assert f"{ENGAGEMENT_ID}/{MARKER_NAME}" not in client.uploaded
+
+    def test_a_dateless_local_access_record_still_counts_as_delivered(self, tmp_path, fake_store):
+        fake_store.access_record = {"engagement_id": ENGAGEMENT_ID}
+        client = FakeS3Client()
+        with patch.object(S3Deployer, "_make_client", return_value=client):
+            result = _publish(tmp_path, "--cloud", "aws", "--bucket", "bucket")
+        assert result.exit_code == EXIT_REFUSED
+        assert client.uploaded == {}
 
     def test_an_expired_window_stops_before_any_upload_without_a_url(
         self, tmp_path, fake_store, sas_calls
@@ -765,14 +799,53 @@ class TestBackfillCommand:
         args = ("--evidence", "2026-09-01T10:00:00Z", "--apply", "--board-decision", "CORE#350")
         with patch.object(S3Deployer, "_make_client", return_value=client):
             first = _backfill(tmp_path, *args)
-            second = _backfill(tmp_path, "--evidence", "2026-08-01T00:00:00Z", "--apply",
+            second = _backfill(tmp_path, "--evidence", "2026-09-02T00:00:00Z", "--apply",
                                "--board-decision", "CORE#350")  # fmt: skip
         assert first.exit_code == 0, first.output
         assert second.exit_code == 0 and "Unchanged" in second.output
         marker = json.loads(client.uploaded[f"{ENGAGEMENT_ID}/{MARKER_NAME}"])
         assert marker["first_delivered_at"] == "2026-09-01T10:00:00Z"
 
+    @pytest.mark.parametrize("evidence", ["2026-08-01T00:00:00Z", "not-a-date"])
+    def test_an_existing_marker_still_validates_the_evidence(self, tmp_path, fake_store, evidence):
+        client = FakeS3Client()
+        client.uploaded[f"{ENGAGEMENT_ID}/{MARKER_NAME}"] = marker_body(ENGAGEMENT_ID, T0)
+        with patch.object(S3Deployer, "_make_client", return_value=client):
+            result = _backfill(tmp_path, "--evidence", evidence)
+        assert result.exit_code == EXIT_REFUSED
+
     def test_no_evidence_is_refused(self, tmp_path, fake_store):
         with patch.object(S3Deployer, "_make_client", return_value=FakeS3Client()):
             result = _backfill(tmp_path)
         assert result.exit_code == EXIT_REFUSED
+
+
+class TestStorageEdges:
+    def test_an_s3_conditional_conflict_is_retried(self):
+        from botocore.exceptions import ClientError
+
+        client = FakeS3Client()
+        real_put = client.put_object
+        calls = {"n": 0}
+
+        def flaky_put(**kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise ClientError({"Error": {"Code": "ConditionalRequestConflict"}}, "PutObject")
+            return real_put(**kwargs)
+
+        client.put_object = flaky_put
+        assert _s3(client).create_object_if_absent(MARKER_NAME, b"{}") is True
+        assert calls["n"] == 2
+
+    def test_retention_enforcement_keeps_the_marker(self):
+        from cna.delivery_portal.retention_engine import RetentionEngine
+
+        deployer = SimpleNamespace(delete_prefix=lambda **kw: kw, delete_blobs=lambda **kw: kw)
+        seen = {}
+        deployer.delete_prefix = lambda **kw: seen.setdefault("aws", kw)
+        deployer.delete_blobs = lambda **kw: seen.setdefault("azure", kw)
+        RetentionEngine.enforce(ENGAGEMENT_ID, deployer, "aws")
+        RetentionEngine.enforce(ENGAGEMENT_ID, deployer, "azure")
+        assert MARKER_NAME in seen["aws"]["keep"]
+        assert MARKER_NAME in seen["azure"]["keep"]

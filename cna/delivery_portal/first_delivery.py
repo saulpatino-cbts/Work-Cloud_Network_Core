@@ -10,13 +10,20 @@ as one small JSON object (:data:`MARKER_NAME`). ``cna publish run`` owns it:
 
 * It is created once, with create-if-absent (S3 ``PutObject`` ``If-None-Match: *``;
   Azure ``upload_blob(overwrite=False)``, which sends ``If-None-Match: *``), and
-  never rewritten. A lost creation race re-reads the winner's value.
-* Every publish reads it and refuses — before any upload — when the window has
-  closed, the value is unparsable, names another engagement or lies in the
-  future, or when the marker is missing although the engagement was already
-  delivered (a remote portal page or a local access record exists). A missing
-  legacy anchor is never silently replaced by "now"; ``cna publish
-  backfill-first-delivery`` proposes one from trusted evidence for review.
+  never rewritten — and only AFTER the portal page has been uploaded, so a
+  failed first attempt delivers nothing and starts no window. A lost creation
+  race adopts the winner's value.
+* Every publish reads it and refuses — before any upload, and again with a
+  fresh clock just before uploading — when the window has closed, the value is
+  unparsable, names another engagement or lies in the future, or when the
+  marker is missing although the engagement was already delivered (a remote
+  portal page or a local access record exists). A missing legacy anchor is
+  never silently replaced by "now"; ``cna publish backfill-first-delivery``
+  proposes one from trusted evidence for review.
+* Retention enforcement deletes everything except the marker, so an expired
+  engagement cannot be republished into a fresh window.
+* On S3 a missing object must read as 404, so the publish identity needs
+  ``s3:ListBucket`` on the prefix; a 403 fails closed.
 
 Refusal messages carry no URL, so an appliance's ``320`` can print them as-is
 and fail closed on the non-zero exit status.
@@ -58,21 +65,6 @@ class AnchorStorage(Protocol):
     def object_exists(self, name: str) -> bool: ...
 
 
-@dataclass(frozen=True)
-class FirstDelivery:
-    """The resolved anchor and whether this run created it."""
-
-    first_delivered_at: datetime
-    created: bool
-
-    @property
-    def retention_expires_at(self) -> datetime:
-        return self.first_delivered_at + timedelta(days=RETENTION_DAYS)
-
-    def iso(self) -> str:
-        return format_instant(self.first_delivered_at)
-
-
 def format_instant(value: datetime) -> str:
     return floor_to_second(value).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -105,7 +97,9 @@ def parse_marker(engagement_id: str, body: bytes, now: datetime) -> datetime:
     return anchor
 
 
-def _check_window(engagement_id: str, anchor: datetime, now: datetime) -> None:
+def check_window(engagement_id: str, anchor: datetime, now: datetime | None = None) -> None:
+    """Refuse once ``now`` is 90 days or more after ``anchor``."""
+    now = (now or datetime.now(UTC)).astimezone(UTC)
     expiry = anchor + timedelta(days=RETENTION_DAYS)
     if now >= expiry:
         raise FirstDeliveryError(
@@ -115,43 +109,51 @@ def _check_window(engagement_id: str, anchor: datetime, now: datetime) -> None:
         )
 
 
-def resolve_first_delivery(
+def _read_anchor(storage: AnchorStorage, engagement_id: str, now: datetime) -> datetime | None:
+    body = storage.read_object(MARKER_NAME)
+    return None if body is None else parse_marker(engagement_id, body, now)
+
+
+def check_first_delivery(
     storage: AnchorStorage,
     engagement_id: str,
     *,
-    local_delivery_evidence: str | None,
+    delivered_before: bool,
     now: datetime | None = None,
-) -> FirstDelivery:
-    """Read or create the anchor and enforce the 90-day window, before any upload.
+) -> datetime | None:
+    """The recorded anchor (window still open), or None for a true first delivery.
 
-    ``local_delivery_evidence`` is the local access record's date when one
-    exists: proof that this engagement was delivered before, so a missing
-    marker is a legacy delivery needing backfill, not a first delivery.
+    ``delivered_before`` is True when a local access record exists — with or
+    without a date — so a missing marker is a legacy delivery, not a first one.
+    Refuses before any upload; writes nothing.
     """
     now = (now or datetime.now(UTC)).astimezone(UTC)
-    body = storage.read_object(MARKER_NAME)
-    if body is not None:
-        anchor = parse_marker(engagement_id, body, now)
-        _check_window(engagement_id, anchor, now)
-        return FirstDelivery(anchor, created=False)
+    anchor = _read_anchor(storage, engagement_id, now)
+    if anchor is None and (delivered_before or storage.object_exists(PORTAL_PAGE_NAME)):
+        # Another publish may have recorded its anchor after our first read.
+        anchor = _read_anchor(storage, engagement_id, now)
+        if anchor is None:
+            raise FirstDeliveryError(
+                f"Engagement {engagement_id} was delivered before but has no first-delivery "
+                "record. Run `cna publish backfill-first-delivery` and record the reviewed "
+                "date; the retention window is never restarted silently."
+            )
+    if anchor is not None:
+        check_window(engagement_id, anchor, now)
+    return anchor
 
-    if local_delivery_evidence is not None or storage.object_exists(PORTAL_PAGE_NAME):
-        raise FirstDeliveryError(
-            f"Engagement {engagement_id} was delivered before but has no first-delivery "
-            "record. Run `cna publish backfill-first-delivery` and record the reviewed "
-            "date; the retention window is never restarted silently."
-        )
 
-    anchor = floor_to_second(now)
+def record_first_delivery(
+    storage: AnchorStorage, engagement_id: str, delivered_at: datetime
+) -> datetime:
+    """Record the anchor after a first delivery; a lost race adopts the winner."""
+    anchor = floor_to_second(delivered_at)
     if storage.create_object_if_absent(MARKER_NAME, marker_body(engagement_id, anchor)):
-        return FirstDelivery(anchor, created=True)
-    # Another publish created it between our read and write: theirs is the anchor.
-    body = storage.read_object(MARKER_NAME)
-    if body is None:
+        return anchor
+    winner = _read_anchor(storage, engagement_id, datetime.now(UTC))
+    if winner is None:
         raise FirstDeliveryError("first-delivery record vanished during creation")
-    anchor = parse_marker(engagement_id, body, now)
-    _check_window(engagement_id, anchor, now)
-    return FirstDelivery(anchor, created=False)
+    return winner
 
 
 @dataclass(frozen=True)

@@ -97,10 +97,15 @@ class RetentionEngine:
             engagement_id,
             cloud,
         )
+        # The write-once first-delivery marker survives (board CORE #350): without
+        # it a fresh artifact could republish the engagement into a new window.
+        from cna.delivery_portal.first_delivery import MARKER_NAME
+
+        keep = frozenset({MARKER_NAME})
         if cloud == "aws":
-            deployer.delete_prefix(prefix=engagement_id)
+            deployer.delete_prefix(prefix=engagement_id, keep=keep)
         elif cloud == "azure":
-            deployer.delete_container()
+            deployer.delete_blobs(keep=keep)
         else:
             raise ValueError(f"Unknown cloud provider: {cloud!r}")
         logger.info("RETENTION ENFORCEMENT COMPLETE: [%s] on %s.", engagement_id, cloud)

@@ -101,12 +101,7 @@ def run(  # noqa: PLR0913, PLR0915
         InvalidExpiryError,
         SigningWindowError,
     )
-    from cna.delivery_portal.first_delivery import (
-        EXIT_REFUSED,
-        AnchorStorage,
-        FirstDeliveryError,
-        resolve_first_delivery,
-    )
+    from cna.delivery_portal.first_delivery import AnchorStorage
     from cna.delivery_portal.portal_generator import PortalGenerator
     from cna.report_engine.deliverable_manifest import DeliverableManifest
 
@@ -121,9 +116,9 @@ def run(  # noqa: PLR0913, PLR0915
         data_dir=Path(data_dir),
     )
     # DD-019 (board CORE #350): the retention anchor is the write-once marker in
-    # the publish storage, checked and created below before any upload. A local
-    # access record only proves an earlier delivery happened.
-    local_delivery_evidence = store.get_delivery_date(engagement_id)
+    # the publish storage. A local access record, dated or not, only proves an
+    # earlier delivery happened.
+    delivered_before = _has_access_record(store, engagement_id)
 
     # Load manifest
     click.echo("▶ Loading deliverable manifest...")
@@ -210,20 +205,9 @@ def run(  # noqa: PLR0913, PLR0915
         click.echo(f"✗ Cannot sign to the requested expiry: {err}", err=True)
         sys.exit(1)
 
-    # DD-019 FIRST, before any upload: read (or, on a true first delivery,
-    # create) the write-once anchor and refuse once its 90 days have passed.
-    click.echo("▶ Checking retention window (first delivery)...")
-    try:
-        first_delivery = resolve_first_delivery(
-            anchor_storage, engagement_id, local_delivery_evidence=local_delivery_evidence
-        )
-    except FirstDeliveryError as err:
-        click.echo(f"\n✗ Retention: {err}", err=True)
-        sys.exit(EXIT_REFUSED)
-    click.echo(
-        f"   First delivered: {first_delivery.iso()}"
-        + (" (recorded now)" if first_delivery.created else "")
-    )
+    # DD-019 FIRST, before any upload: refuse once the recorded anchor's 90 days
+    # have passed, or when a delivered engagement has no anchor.
+    anchor = _check_retention(anchor_storage, engagement_id, delivered_before)
 
     try:
         signed_urls = upload_all()
@@ -260,7 +244,6 @@ def run(  # noqa: PLR0913, PLR0915
         expires_at=deadline,
         issued_at=issued_at,
     )
-    access_record.first_delivered_at = first_delivery.iso()
     import tempfile
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -277,6 +260,11 @@ def run(  # noqa: PLR0913, PLR0915
         except SigningWindowError as err:
             click.echo(f"✗ The expiry passed while publishing: {err}", err=True)
             sys.exit(1)
+
+    # Only a delivered portal starts the window: record the anchor now.
+    access_record.first_delivered_at = _record_retention(
+        anchor_storage, engagement_id, anchor, issued_at
+    )
 
     # Store access record (metadata only, no URL)
     store.write_access_record(
@@ -305,6 +293,73 @@ def run(  # noqa: PLR0913, PLR0915
             sys.exit(1)
 
 
+def _has_access_record(store, engagement_id: str) -> bool:
+    try:
+        store.load_access_record(engagement_id)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _check_retention(storage, engagement_id: str, delivered_before: bool) -> datetime | None:
+    """The recorded DD-019 anchor (window open), None for a first delivery, or exit 3."""
+    from cna.delivery_portal.first_delivery import (
+        EXIT_REFUSED,
+        FirstDeliveryError,
+        check_first_delivery,
+        check_window,
+        format_instant,
+    )
+
+    click.echo("▶ Checking retention window (first delivery)...")
+    try:
+        anchor = check_first_delivery(storage, engagement_id, delivered_before=delivered_before)
+        if anchor is not None:
+            # The storage reads took time: judge the window again with a fresh clock.
+            check_window(engagement_id, anchor)
+    except FirstDeliveryError as err:
+        click.echo(f"\n✗ Retention: {err}", err=True)
+        sys.exit(EXIT_REFUSED)
+    click.echo(
+        f"   First delivered: {format_instant(anchor)}"
+        if anchor
+        else "   First delivery: recorded once the portal is published"
+    )
+    return anchor
+
+
+def _record_retention(storage, engagement_id: str, anchor, delivered_at: datetime) -> str:
+    from cna.delivery_portal.first_delivery import (
+        FirstDeliveryError,
+        format_instant,
+        record_first_delivery,
+    )
+
+    if anchor is None:
+        try:
+            anchor = record_first_delivery(storage, engagement_id, delivered_at)
+        except FirstDeliveryError as err:
+            # The portal exists; the next publish will require a reviewed backfill.
+            click.echo(f"✗ Retention: the first-delivery record was not written: {err}", err=True)
+            sys.exit(1)
+    return format_instant(anchor)
+
+
+def _anchor_storage(target: dict):
+    """The publish storage for backfill-first-delivery's target options."""
+    engagement_id = target["engagement_id"]
+    if target["cloud"] == "aws":
+        from cna.delivery_portal.s3_deployer import S3Deployer
+
+        return S3Deployer(bucket=target["bucket"], prefix=target["s3_prefix"] or engagement_id)
+    from cna.delivery_portal.azure_blob_deployer import AzureBlobDeployer
+
+    return AzureBlobDeployer(
+        account_name=target["storage_account"],
+        container_name=target["container"] or engagement_id,
+    )
+
+
 @publish_group.command("backfill-first-delivery")
 @click.option("--engagement-id", required=True, help="Engagement ID")
 @click.option("--cloud", required=True, type=click.Choice(["aws", "azure"]), help="Storage target")
@@ -329,25 +384,15 @@ def run(  # noqa: PLR0913, PLR0915
     "--apply", is_flag=True, help="Write the marker. Without it, only print the proposal."
 )
 @click.option("--data-dir", default="./engagements")
-def backfill_first_delivery(  # noqa: PLR0913
-    engagement_id,
-    cloud,
-    bucket,
-    s3_prefix,
-    storage_account,
-    container,
-    evidence,
-    board_decision,
-    apply,
-    data_dir,
-):
+def backfill_first_delivery(evidence, board_decision, apply, **target):
     """Propose (and, reviewed, record) a legacy engagement's first-delivery date.
 
     \b
     The proposal is the EARLIEST trusted evidence: the local access record's
     date, if any, plus every --evidence value. Unparsable or future evidence,
     or none at all, is refused: the owner decides on the board. An existing
-    marker is never overwritten. Board CORE #350.
+    marker is never overwritten, and evidence earlier than it is refused for
+    a board decision. Board CORE #350.
     """
     from cna.core.persistence import EngagementStore
     from cna.delivery_portal.first_delivery import (
@@ -363,27 +408,22 @@ def backfill_first_delivery(  # noqa: PLR0913
     if apply and not board_decision:
         raise click.UsageError("--apply needs --board-decision naming the reviewed board issue")
 
-    store = EngagementStore(engagement_id=engagement_id, data_dir=Path(data_dir))
+    engagement_id = target["engagement_id"]
+    store = EngagementStore(engagement_id=engagement_id, data_dir=Path(target["data_dir"]))
     items = list(evidence)
     local = store.get_delivery_date(engagement_id)
     if local is not None:
         items.append(local)
+    deployer = _anchor_storage(target)
 
-    if cloud == "aws":
-        from cna.delivery_portal.s3_deployer import S3Deployer
-
-        deployer = S3Deployer(bucket=bucket, prefix=s3_prefix or engagement_id)
-    else:
-        from cna.delivery_portal.azure_blob_deployer import AzureBlobDeployer
-
-        deployer = AzureBlobDeployer(
-            account_name=storage_account, container_name=container or engagement_id
-        )
-
-    existing = deployer.read_object(MARKER_NAME)
     try:
+        existing = deployer.read_object(MARKER_NAME)
         if existing is not None:
             anchor = parse_marker(engagement_id, existing, datetime.now(UTC))
+            if items and propose_backfill(items).proposed < anchor:
+                raise FirstDeliveryError(
+                    "evidence predates the recorded first delivery; resolve on the board"
+                )
             click.echo(f"✓ First delivery already recorded: {format_instant(anchor)}. Unchanged.")
             return
         proposal = propose_backfill(items)

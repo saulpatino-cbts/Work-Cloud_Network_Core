@@ -254,6 +254,21 @@ class AzureBlobDeployer:
             return False
         return True
 
+    def delete_blobs(self, keep: frozenset[str] = frozenset()) -> int:
+        """Delete every blob except names in ``keep``; the container stays. Returns count.
+
+        RetentionEngine keeps the DD-019 first-delivery marker, so an expired
+        engagement cannot be republished into a fresh window (board CORE #350).
+        """
+        container_client = self._client.get_container_client(self._container)
+        deleted = 0
+        for blob in container_client.list_blobs():
+            if blob.name not in keep:
+                container_client.delete_blob(blob.name)
+                deleted += 1
+        logger.info("RetentionEngine: deleted %d blobs from %s", deleted, self._container)
+        return deleted
+
     def delete_container(self) -> None:
         """Delete the entire container. Used by RetentionEngine for 90-day cleanup."""
         container_client = self._client.get_container_client(self._container)

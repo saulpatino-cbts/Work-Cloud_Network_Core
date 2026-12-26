@@ -19,9 +19,12 @@ const FAILED_FALLBACK = "AI generation failed — the full error has been logged
 export function CreateInteractiveAssessmentButton({
   engagementId,
   existing,
+  label = "Create Interactive Assessment",
 }: {
   engagementId: string;
   existing?: { id: string; status: string } | null;
+  /** Idle label; "Regenerate" when a published assessment exists (CORE #310). */
+  label?: string;
 }) {
   const router = useRouter();
   const wasRunning = existing?.status === "RUNNING" || existing?.status === "QUEUED";
@@ -108,7 +111,7 @@ export function CreateInteractiveAssessmentButton({
             <svg aria-hidden="true" focusable="false" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
               <path strokeLinecap="round" strokeLinejoin="round" d="M12 4v16m8-8H4" />
             </svg>
-            {error ? "Retry generation" : "Create Interactive Assessment"}
+            {error ? "Retry generation" : label}
           </>
         )}
       </button>

@@ -5,6 +5,7 @@ import Link from "next/link";
 import { deleteDeliverableFromPortal, deleteDocument } from "./actions";
 import { ConfirmSubmitButton } from "@/components/ui/confirm-submit-button";
 import { PortalPublishPanel } from "./portal-publish-panel";
+import { CreateInteractiveAssessmentButton } from "../presentation/_components/create-assessment-button";
 import { isBlobStorageAvailable, isPortalPublishingAvailable } from "@/lib/storage";
 
 interface PageProps {
@@ -77,6 +78,11 @@ export default async function ClientDeliverablesPage({ params }: PageProps) {
   // still generating (or failed) is unpublished and does not displace it.
   const interactiveAssessment = engagement.deliverables.find(
     (d) => d.type === "INTERACTIVE_ASSESSMENT" && d.status === "COMPLETED" && d.publishedAt !== null,
+  );
+  // The newest unpublished interactive row: a replacement generating (the
+  // Regenerate control polls it) or one that failed (it shows the error).
+  const interactiveReplacement = engagement.deliverables.find(
+    (d) => d.type === "INTERACTIVE_ASSESSMENT" && d.publishedAt === null,
   );
   const assessments = engagement.deliverables.filter((d) => d.type !== "INTERACTIVE_ASSESSMENT");
   const publishedAssessments = assessments.filter((d) => d.publishedAt !== null);
@@ -216,6 +222,25 @@ export default async function ClientDeliverablesPage({ params }: PageProps) {
                 Create →
               </Link>
             )}
+          </div>
+        )}
+        {/* CORE #310: regenerating keeps the published assessment live until the
+            replacement completes, so offer it here instead of delete-then-create. */}
+        {interactiveAssessment && storageAvailable && (
+          <div className="glass flex flex-col gap-2 p-4">
+            <p className="text-xs text-navy-500">
+              Regenerating keeps the published assessment live until the new one finishes; a
+              failed generation leaves it unchanged.
+            </p>
+            <CreateInteractiveAssessmentButton
+              engagementId={id}
+              existing={
+                interactiveReplacement
+                  ? { id: interactiveReplacement.id, status: interactiveReplacement.status }
+                  : null
+              }
+              label="Regenerate interactive assessment"
+            />
           </div>
         )}
       </section>

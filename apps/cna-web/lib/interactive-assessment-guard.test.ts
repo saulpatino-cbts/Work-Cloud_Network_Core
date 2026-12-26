@@ -131,55 +131,110 @@ describe("createInteractiveAssessment — one live generation per engagement", (
   });
 });
 
-describe("interactive runner — the published assessment survives until its replacement completes (CORE #310)", () => {
-  async function runBackground(beforeRun?: () => void) {
-    liveInteractive(false);
-    await createInteractiveAssessment("eng-1");
-    mocks.deleteMany.mockClear();
-    mocks.txOps.length = 0;
-    beforeRun?.();
+// CORE #310. A stateful in-memory Deliverable table: every findMany, updateMany,
+// deleteMany and create below evaluates its real `where` (including NOT, AND,
+// OR, not / in / notIn / lt), so these tests assert which rows SURVIVE, not the
+// shape of a query. Against the pre-#310 code they fail: its create-time delete
+// removed the published row before generation started.
+type Row = Record<string, unknown> & { id: string };
+
+function matches(row: Row, where: Record<string, unknown> | undefined): boolean {
+  if (!where) return true;
+  return Object.entries(where).every(([key, cond]) => {
+    if (key === "AND") return (cond as Record<string, unknown>[]).every((w) => matches(row, w));
+    if (key === "OR") return (cond as Record<string, unknown>[]).some((w) => matches(row, w));
+    if (key === "NOT") {
+      const list = Array.isArray(cond) ? cond : [cond];
+      return list.every((w) => !matches(row, w as Record<string, unknown>));
+    }
+    const value = row[key] ?? null;
+    if (cond !== null && typeof cond === "object" && !(cond instanceof Date)) {
+      const c = cond as { not?: unknown; in?: unknown[]; notIn?: unknown[]; lt?: Date; gt?: Date };
+      if ("not" in c && value === c.not) return false;
+      if (c.in && !c.in.includes(value)) return false;
+      if (c.notIn && c.notIn.includes(value)) return false;
+      if (c.lt && !(value instanceof Date && value < c.lt)) return false;
+      if (c.gt && !(value instanceof Date && value > c.gt)) return false;
+      return true;
+    }
+    return value === cond;
+  });
+}
+
+describe("regeneration keeps the published assessment until its replacement completes (CORE #310)", () => {
+  const PUBLISHED_BLOB = "deliverables/eng-1/published.md";
+  let table: Row[];
+
+  function seedTable() {
+    const now = new Date();
+    table = [
+      { id: "ia-published", engagementId: "eng-1", type: "INTERACTIVE_ASSESSMENT", status: "COMPLETED",
+        publishedAt: now, blobPath: PUBLISHED_BLOB, heartbeatAt: now, updatedAt: now },
+      // An earlier failed attempt, from an image that published at creation.
+      { id: "ia-failed", engagementId: "eng-1", type: "INTERACTIVE_ASSESSMENT", status: "FAILED",
+        publishedAt: now, blobPath: null, heartbeatAt: now, updatedAt: now },
+    ];
+    type Args = { where?: Record<string, unknown>; data?: Record<string, unknown> };
+    mocks.findMany.mockImplementation(async ({ where }: Args) => table.filter((r) => matches(r, where)));
+    mocks.create.mockImplementation(async ({ data }: Args) => {
+      const row = { id: "ia-new", publishedAt: null, blobPath: null, updatedAt: new Date(), ...data } as Row;
+      table.push(row);
+      return row;
+    });
+    mocks.updateMany.mockImplementation(async ({ where, data }: Args) => {
+      const hit = table.filter((r) => matches(r, where));
+      for (const r of hit) Object.assign(r, data);
+      return { count: hit.length };
+    });
+    mocks.deleteMany.mockImplementation(async ({ where }: Args) => {
+      const before = table.length;
+      table = table.filter((r) => !matches(r, where));
+      return { count: before - table.length };
+    });
+  }
+
+  async function regenerate() {
+    seedTable();
+    await expect(createInteractiveAssessment("eng-1")).resolves.toEqual({ success: true, deliverableId: "ia-new" });
+    // Creation alone: the published row is untouched and the replacement is unpublished.
+    expect(table.find((r) => r.id === "ia-published")).toMatchObject({ status: "COMPLETED", publishedAt: expect.any(Date) });
+    expect(table.find((r) => r.id === "ia-new")).toMatchObject({ status: "RUNNING", publishedAt: null });
+    expect(table.find((r) => r.id === "ia-failed")).toBeUndefined();
     await (mocks.after.mock.calls[0][0] as () => Promise<void>)();
   }
 
-  it("a failed regeneration deletes nothing and never publishes the failed row", async () => {
+  it("a failed regeneration leaves the published assessment and its blob intact", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
-    mocks.updateMany.mockResolvedValue({ count: 1 });
     mocks.generate.mockRejectedValue(new Error("provider down"));
-    await runBackground();
-    expect(mocks.deleteMany).not.toHaveBeenCalled();
-    const writes = mocks.updateMany.mock.calls.map(([a]) => a as UpdateArgs & { data: Record<string, unknown> });
-    expect(writes.some((w) => w.data.status === "FAILED")).toBe(true);
-    expect(writes.some((w) => "publishedAt" in w.data)).toBe(false);
+    await regenerate();
+    expect(table.find((r) => r.id === "ia-published")).toMatchObject({
+      status: "COMPLETED", publishedAt: expect.any(Date), blobPath: PUBLISHED_BLOB,
+    });
+    expect(table.find((r) => r.id === "ia-new")).toMatchObject({ status: "FAILED", publishedAt: null });
+    expect(mocks.deleteBlob).not.toHaveBeenCalledWith(PUBLISHED_BLOB, "eng-1");
   });
 
-  it("on completion, publishes the replacement and removes the old one in one transaction, then its blob", async () => {
-    mocks.updateMany.mockResolvedValue({ count: 1 });
-    await runBackground(() =>
-      mocks.findMany.mockImplementation(async (args: { where?: { id?: unknown } }) =>
-        args?.where?.id ? [{ blobPath: "deliverables/eng-1/old.md" }] : [],
-      ),
-    );
-
-    const swap = mocks.txOps.find((ops) => ops.includes("deleteMany"));
-    expect(swap).toEqual(["updateMany", "findMany", "deleteMany"]);
-    const completed = mocks.updateMany.mock.calls
-      .map(([a]) => a as { where: Record<string, unknown>; data: Record<string, unknown> })
-      .find((a) => a.data.status === "COMPLETED");
-    expect(completed?.where).toMatchObject({ id: "ia-new", status: "RUNNING" });
-    expect(completed?.data).toMatchObject({ publishedBy: "u1", publishedAt: expect.any(Date) });
-    expect(mocks.deleteMany.mock.calls[0][0].where).toEqual({
-      engagementId: "eng-1", type: "INTERACTIVE_ASSESSMENT", id: { not: "ia-new" },
-      status: { notIn: ["QUEUED", "RUNNING"] },
+  it("a completed regeneration replaces it in one transaction, then removes the old blob", async () => {
+    await regenerate();
+    expect(table.map((r) => r.id)).toEqual(["ia-new"]);
+    expect(table[0]).toMatchObject({
+      status: "COMPLETED", publishedAt: expect.any(Date), publishedBy: "u1", blobPath: "deliverables/eng-1/ia.md",
     });
-    expect(mocks.deleteBlob).toHaveBeenCalledWith("deliverables/eng-1/old.md", "eng-1");
+    const swap = mocks.txOps.find((ops) => ops.join() === "updateMany,findMany,deleteMany");
+    expect(swap, "publish + delete run in one transaction").toBeDefined();
+    expect(mocks.deleteBlob).toHaveBeenCalledWith(PUBLISHED_BLOB, "eng-1");
     expect(mocks.deleteBlob).not.toHaveBeenCalledWith("deliverables/eng-1/ia.md", "eng-1");
   });
 
-  it("a lost lease at completion leaves the published row and discards only the new blob", async () => {
+  it("a lease lost before completion leaves the published assessment and discards only the new blob", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
-    mocks.updateMany.mockImplementation(async ({ data }: UpdateArgs) => ({ count: data.status === "COMPLETED" ? 0 : 1 }));
-    await runBackground();
-    expect(mocks.deleteMany).not.toHaveBeenCalled();
+    mocks.generate.mockImplementation(async () => {
+      // Another process took the row over (or the reaper failed it) mid-run.
+      table.find((r) => r.id === "ia-new")!.leaseOwner = "someone-else";
+      return "# report";
+    });
+    await regenerate();
+    expect(table.find((r) => r.id === "ia-published")).toMatchObject({ status: "COMPLETED", publishedAt: expect.any(Date) });
     expect(mocks.deleteBlob).toHaveBeenCalledTimes(1);
     expect(mocks.deleteBlob).toHaveBeenCalledWith("deliverables/eng-1/ia.md", "eng-1");
   });

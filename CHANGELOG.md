@@ -304,7 +304,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the previous rows, and their blobs are removed after the commit. A failed or
   lost-lease generation changes nothing published. The client deliverables page
   and the presentation gate now select the published, completed assessment
-  first.
+  first, and the client deliverables page offers **Regenerate** next to a
+  published assessment, so regenerating no longer means delete-then-create.
 
 - **Web: one live discovery job per credential, Cancel, and deliverables that cannot
   spin forever (CORE #164 / CORE T-706, part 2).** Starting discovery takes a per-credential

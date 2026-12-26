@@ -12,6 +12,7 @@ import {
   NON_SCALAR_PLACEHOLDER,
   TRUNCATION_MARKER,
   REFUSAL_AUDIT_ROWS_PER_WINDOW,
+  REFUSAL_AUDIT_WINDOW_MS,
   recordAuditEvent,
   recordRefusedAttempt,
   sanitizeAuditMetadata,
@@ -265,13 +266,27 @@ describe("recordRefusedAttempt", () => {
 
   // The budget is per action, so flooding one refusal cannot blind another.
   it("budgets each action separately", async () => {
-    for (let i = 0; i < REFUSAL_AUDIT_ROWS_PER_WINDOW + 2; i += 1) {
-      await recordRefusedAttempt({
+    const counts = new Map<string, number>();
+    mocks.checkRateLimit.mockImplementation(async (actorId, namespace, limit) => {
+      const key = JSON.stringify([actorId, namespace]);
+      const count = counts.get(key) ?? 0;
+      if (count >= limit) return false;
+      counts.set(key, count + 1);
+      return true;
+    });
+
+    const attempt = () =>
+      recordRefusedAttempt({
         action: "credential.delete",
         actorId: "refuse-partitioned",
         reason: "forbidden",
       });
+
+    for (let i = 0; i < REFUSAL_AUDIT_ROWS_PER_WINDOW; i += 1) {
+      await expect(attempt()).resolves.toBe(true);
     }
+    await expect(attempt()).resolves.toBe(false);
+    await expect(attempt()).resolves.toBe(false);
     await expect(
       recordRefusedAttempt({
         action: "ai.engine.change",
@@ -279,6 +294,21 @@ describe("recordRefusedAttempt", () => {
         reason: "forbidden",
       }),
     ).resolves.toBe(true);
+    expect(mocks.create).toHaveBeenCalledTimes(REFUSAL_AUDIT_ROWS_PER_WINDOW + 1);
+    expect(mocks.checkRateLimit).toHaveBeenCalledTimes(REFUSAL_AUDIT_ROWS_PER_WINDOW + 3);
+    expect(mocks.checkRateLimit).toHaveBeenNthCalledWith(
+      1, "refuse-partitioned", "audit.refusal:credential.delete",
+      REFUSAL_AUDIT_ROWS_PER_WINDOW, REFUSAL_AUDIT_WINDOW_MS,
+    );
+    expect(mocks.checkRateLimit).toHaveBeenLastCalledWith(
+      "refuse-partitioned", "audit.refusal:ai.engine.change",
+      REFUSAL_AUDIT_ROWS_PER_WINDOW, REFUSAL_AUDIT_WINDOW_MS,
+    );
+    expect(mocks.create.mock.calls[REFUSAL_AUDIT_ROWS_PER_WINDOW][0].data).toMatchObject({
+      action: "ai.engine.change",
+      outcome: "failure",
+      actorId: "refuse-partitioned",
+    });
   });
 
   // The contract that keeps a refusal a refusal: the caller's `throw` or

@@ -587,6 +587,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The credential re-encrypt job now runs against real PostgreSQL in CI (CORE #309).**
+  `lib/credential-reencrypt.pg.test.ts`, in the `migrations` job of
+  `300-test-codebase` after `migrate.sh`, seeds Azure and AWS `CloudCredential`
+  secrets and a BYO key under an old key, runs `--apply` with the real keyring,
+  and asserts the plaintext and `updatedAt` are unchanged, a save injected
+  between the job's read and write is kept and reported as a conflict, and every
+  value still decrypts once the old key is dropped. Same opt-in
+  (`CNA_PG_INTEGRATION=1`) and disposable-loopback-database guard as the BYO
+  epoch test.
+
 - **The client portal panel flags a link a key switch has invalidated (CORE #308).**
   Portal tokens are signed only with a key derived from the current
   `CREDENTIAL_ENCRYPTION_KEY`, so after a switch every outstanding link fails

@@ -102,6 +102,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Removing `LOCAL_ADMIN_PASSWORD` now revokes break-glass (CORE #322, Azure
+  #38).** `.env.example` already said "blank = feature off", but the migrator's
+  `prisma/seed-local-admin.js` only skipped when the variable was unset. A local
+  admin seeded by an earlier deploy kept its password and its sessions, so
+  removing the secret did not turn the feature off. Now a deploy with the
+  variable unset or blank clears the password hash of every local admin account
+  and deletes their sessions in one transaction, and logs a warning with the
+  counts. Where no local admin was ever seeded nothing changes. To re-enable
+  break-glass, set the secret again and redeploy. The `migrations` CI job
+  checks the revocation against PostgreSQL 16. Appliance action: none for the
+  code. Operators should know that removing the secret and running `210`
+  revokes break-glass.
+
+### Security
+
 - **The BYO data-egress acknowledgement is bound to a recorded configuration
   epoch (CORE #318 item 1).** Both tiers record the BYO configuration (the
   enabled providers, `[]` outside `byo-api`, and the optional new

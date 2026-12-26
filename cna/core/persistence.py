@@ -411,17 +411,19 @@ class EngagementStore:
         return json.loads(record_path.read_text(encoding="utf-8"))
 
     def get_delivery_date(self, engagement_id: str) -> str | None:
-        """Return the delivery date that starts the 90-day retention clock (DD-019).
+        """Return the earliest recorded delivery date for this engagement (DD-019).
 
-        Delivery is the first successful `cna publish run`, recorded as the
-        access record's `issued_at`. Returns None when nothing has been
-        published yet — RetentionEngine treats that as "clock not started".
+        Prefers the ``first_delivered_at`` copied from the write-once storage
+        marker (board CORE #350), else the record's ``issued_at``. ``cna publish
+        run`` uses it only as evidence that the engagement was delivered before;
+        the authoritative anchor is the marker in the publish storage. Returns
+        None when nothing has been published from this data directory.
         """
         try:
             record = self.load_access_record(engagement_id)
         except FileNotFoundError:
             return None
-        return record.get("issued_at")
+        return record.get("first_delivered_at") or record.get("issued_at")
 
     @staticmethod
     def _atomic_write(path: Path, data: dict) -> None:

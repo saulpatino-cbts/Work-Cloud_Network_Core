@@ -8,6 +8,8 @@ import {
   parsePortalToken,
   portalLinkBase,
   portalTokenKey,
+  portalSigningKeyId,
+  portalTokenNeedsRepublish,
   PORTAL_BASE_URL_UNAVAILABLE,
   PORTAL_TOKEN_DEFAULT_TTL_HOURS,
   PORTAL_TOKEN_KEY_INFO,
@@ -80,6 +82,28 @@ describe("portal token signing key", () => {
     const valid = Buffer.alloc(32, 9).toString("base64");
     vi.stubEnv("CREDENTIAL_ENCRYPTION_KEY", `${valid.slice(0, -2)}*!${valid.slice(-2)}`);
     expect(() => portalTokenKey()).toThrow(/valid base64/);
+  });
+});
+
+describe("signing key id (CORE #308)", () => {
+  it("is a stable 16-hex fingerprint that differs per key", () => {
+    const id = portalSigningKeyId();
+    expect(id).toMatch(/^[0-9a-f]{16}$/);
+    expect(portalSigningKeyId()).toBe(id);
+    vi.stubEnv("CREDENTIAL_ENCRYPTION_KEY", OTHER_KEY);
+    expect(portalSigningKeyId()).not.toBe(id);
+  });
+
+  it("flags a live token signed by a retired key, and only that", () => {
+    const oldId = portalSigningKeyId();
+    expect(portalTokenNeedsRepublish(oldId)).toBe(false);
+    vi.stubEnv("CREDENTIAL_ENCRYPTION_KEY", OTHER_KEY);
+    expect(portalTokenNeedsRepublish(oldId)).toBe(true);
+    // Issued before the signer was recorded: unknown, so not claimed.
+    expect(portalTokenNeedsRepublish(null)).toBe(false);
+    // No usable key: the panel does not guess either way.
+    vi.stubEnv("CREDENTIAL_ENCRYPTION_KEY", "");
+    expect(portalTokenNeedsRepublish(oldId)).toBe(false);
   });
 });
 

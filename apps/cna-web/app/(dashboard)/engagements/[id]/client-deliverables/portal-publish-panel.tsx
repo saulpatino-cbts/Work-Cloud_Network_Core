@@ -13,11 +13,14 @@ export function PortalPublishPanel({
   engagementId,
   storageAvailable,
   hasPublishedDeliverables,
+  republishNeeded = false,
   latestPublication,
 }: {
   engagementId: string;
   storageAvailable: boolean;
   hasPublishedDeliverables: boolean;
+  /** The live link was signed with a retired key and no longer opens (CORE #308). */
+  republishNeeded?: boolean;
   latestPublication: LatestPublication | null;
 }) {
   const [isPublishing, startPublish] = useTransition();
@@ -87,7 +90,12 @@ export function PortalPublishPanel({
           </p>
           {latestPublication && !result?.portalUrl && (
             <p className="mt-2 text-xs text-navy-500">
-              {isLive ? (
+              {isLive && republishNeeded ? (
+                <>
+                  Republish needed — the portal link was signed with a key this appliance
+                  no longer uses, so it no longer opens. Re-publish to issue a new link.
+                </>
+              ) : isLive ? (
                 <>
                   Portal live — {latestPublication.deliverableCount} deliverable(s), expires{" "}
                   {new Date(latestPublication.expiresAt).toLocaleString()}. Re-publish to issue

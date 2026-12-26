@@ -462,6 +462,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The client portal panel flags a link a key switch has invalidated (CORE #308).**
+  Portal tokens are signed only with a key derived from the current
+  `CREDENTIAL_ENCRYPTION_KEY`, so after a switch every outstanding link fails
+  verification while the panel kept saying "Portal live". Each new
+  `PortalAccessToken` row now records `signingKeyId`, a non-secret 16-hex HKDF
+  fingerprint of the signing key (migration `20261226000022`), and the panel
+  shows "Republish needed" when the live link's signer differs from the current
+  key. The fingerprint lives on the token row, not `PortalPublication`: the web
+  tier holds the key and writes the token; the API, which writes the
+  publication row, never sees it. Links issued before this release have no
+  signer record and are not flagged.
+
 - **`cna publish run --expires-at <RFC 3339>` and `--record-file <path>`: one real
   expiry per publication (CORE #317, for AWS #165 / Azure #148).** Before, the CLI
   had several clocks: each S3 URL and each Azure SAS expired `TTL` after its own

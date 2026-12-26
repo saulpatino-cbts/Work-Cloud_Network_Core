@@ -6,6 +6,7 @@ import { deleteDeliverableFromPortal, deleteDocument } from "./actions";
 import { ConfirmSubmitButton } from "@/components/ui/confirm-submit-button";
 import { PortalPublishPanel } from "./portal-publish-panel";
 import { isBlobStorageAvailable, isPortalPublishingAvailable } from "@/lib/storage";
+import { portalTokenNeedsRepublish } from "@/lib/portal-token";
 
 interface PageProps {
   params: Promise<{ id: string }>;
@@ -90,6 +91,20 @@ export default async function ClientDeliverablesPage({ params }: PageProps) {
   } catch {
     /* migration pending */
   }
+  // Board CORE #308. A key switch invalidates every outstanding portal link,
+  // but the publication row still looks live. Compare the live token's signer
+  // with the current key so the panel can say "republish needed" instead.
+  let republishNeeded = false;
+  try {
+    const liveToken = await prisma.portalAccessToken.findFirst({
+      where: { engagementId: id, revokedAt: null, expiresAt: { gt: new Date() } },
+      orderBy: { issuedAt: "desc" },
+      select: { signingKeyId: true },
+    });
+    republishNeeded = liveToken ? portalTokenNeedsRepublish(liveToken.signingKeyId) : false;
+  } catch {
+    /* migration pending */
+  }
   const hasPublishedDeliverables =
     engagement.deliverables.some((d) => d.publishedAt !== null && d.content);
 
@@ -112,6 +127,7 @@ export default async function ClientDeliverablesPage({ params }: PageProps) {
         engagementId={id}
         storageAvailable={isPortalPublishingAvailable()}
         hasPublishedDeliverables={hasPublishedDeliverables}
+        republishNeeded={republishNeeded}
         latestPublication={
           latestPublication
             ? {

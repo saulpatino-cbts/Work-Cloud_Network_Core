@@ -220,6 +220,40 @@ export function portalTokenKey(): Buffer {
   return Buffer.from(hkdfSync("sha256", root, Buffer.alloc(0), PORTAL_TOKEN_KEY_INFO, 32));
 }
 
+/**
+ * HKDF `info` label for the portal signing key's fingerprint. Distinct from
+ * every other label derived from the root key, so the id reveals nothing
+ * usable about the signing key or the credential key.
+ */
+export const PORTAL_SIGNING_KEY_ID_INFO = "cna:portal-access-token-key-id:v1";
+
+/**
+ * Non-secret fingerprint (16 hex characters) of the key that signs portal
+ * tokens now. Stored on each `PortalAccessToken` row so the publish panel can
+ * tell when a key switch has invalidated the live link (board CORE #308).
+ * Throws exactly when `portalTokenKey()` would.
+ */
+export function portalSigningKeyId(): string {
+  return Buffer.from(
+    hkdfSync("sha256", portalTokenKey(), Buffer.alloc(0), PORTAL_SIGNING_KEY_ID_INFO, 8),
+  ).toString("hex");
+}
+
+/**
+ * Whether a live token was signed by a key other than the current one, and so
+ * no longer verifies. `null` (issued before the signer was recorded) and an
+ * unreadable current key both answer `false`: the panel only claims what it
+ * can prove.
+ */
+export function portalTokenNeedsRepublish(signingKeyId: string | null): boolean {
+  if (signingKeyId === null) return false;
+  try {
+    return signingKeyId !== portalSigningKeyId();
+  } catch {
+    return false;
+  }
+}
+
 function sign(signingInput: string): Buffer {
   return createHmac("sha256", portalTokenKey()).update(signingInput, "utf8").digest();
 }

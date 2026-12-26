@@ -27,6 +27,7 @@ import {
   portalLinkBase,
   PORTAL_BASE_URL_UNAVAILABLE,
   PORTAL_TOKEN_DEFAULT_TTL_HOURS,
+  portalSigningKeyId,
   signPortalToken,
   tokenExpirySeconds,
 } from "@/lib/portal-token";
@@ -366,8 +367,10 @@ export async function publishClientPortal(
   const tokenId = randomBytes(16).toString("base64url");
   const expiresAt = tokenExpirySeconds(new Date(Date.now() + effectiveTtl * 3600 * 1000));
   let linkBase: string;
+  let signingKeyId: string;
   try {
     linkBase = portalLinkBase(signPortalToken({ jti: tokenId, engagementId, expiresAt }));
+    signingKeyId = portalSigningKeyId();
   } catch (err: unknown) {
     // A missing signing key or public URL. The message is one of this
     // module's own constants, never the underlying error.
@@ -441,6 +444,7 @@ export async function publishClientPortal(
         cloud: process.env.CNA_APPLIANCE_CLOUD ?? "",
         indexObject: data.index_object,
         expiresAt,
+        signingKeyId,
       },
     });
 

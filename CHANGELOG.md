@@ -9,6 +9,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **DD-019 retention runs from a write-once first-delivery date (CORE #350).**
+  `cna publish run` used to anchor the 90-day window on the local access
+  record's `issued_at`, which every republish rewrote and which an appliance
+  `320` run (a fresh artifact) did not carry. The anchor is now
+  `.cna-first-delivery.json` in the publish storage, beside the deliverables
+  (`{"schema_version": 1, "engagement_id", "first_delivered_at"}`), created
+  once with create-if-absent (S3 `If-None-Match: *`; Azure
+  `upload_blob(overwrite=False)`; an S3 409 conflict is retried) and never
+  rewritten. A first delivery records it only after the portal page is
+  uploaded, so a failed publish starts no window, and retention enforcement
+  deletes everything but the marker (and refuses to delete anything while
+  the marker is missing, so a legacy delivery needs a reviewed backfill
+  first). Every publish checks it after signing is
+  prepared and before any upload (and again, with a fresh clock, right before
+  uploading), re-reads it before refusing so a concurrent first delivery is
+  adopted, and exits **3** with a
+  URL-free message when the window has closed, when the marker is unparsable,
+  names another engagement or lies more than five minutes in the future, or
+  when it is missing although the engagement was delivered before (a remote
+  `index.html` or a local access record). The access record and
+  `--record-file` gain `first_delivered_at`. Legacy deliveries use the new
+  `cna publish backfill-first-delivery`: a dry run proposes the earliest
+  trusted `--evidence` instant, refuses missing, unparsable or future evidence,
+  and `--apply` needs `--board-decision` and never overwrites; evidence
+  earlier than an existing marker is refused for a board decision. The API's own
+  publish path already anchored on its earliest, append-only
+  `PortalPublication` row and is unchanged. Appliances: `320` passes the CLI's
+  exit status through (saulpatino-cbts/Work-Cloud_Network_Azure_Appliance#166,
+  saulpatino-cbts/Work-Cloud_Network_AWS_Appliance#225); the publish identity
+  needs read on the marker, which blob read grants on Azure. On AWS it also
+  needs `s3:ListBucket` on the engagement prefix: without it a missing marker
+  reads as 403, which fails closed (exit 3), not as a first delivery. Any
+  storage failure on the marker is a sanitized exit-3 refusal, and the
+  recorded instant is taken after the portal upload, not at link issuance.
+
 ### Removed
 
 - **The unwired AWS security-findings collector (CORE #315).**

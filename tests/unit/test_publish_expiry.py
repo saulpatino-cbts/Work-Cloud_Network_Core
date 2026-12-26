@@ -26,6 +26,15 @@ from cna.delivery_portal.access_manager import (
     parse_rfc3339,
 )
 from cna.delivery_portal.azure_blob_deployer import AzureBlobDeployer
+from cna.delivery_portal.first_delivery import (
+    EXIT_REFUSED,
+    MARKER_NAME,
+    FirstDeliveryError,
+    check_first_delivery,
+    marker_body,
+    propose_backfill,
+    record_first_delivery,
+)
 from cna.delivery_portal.s3_deployer import S3Deployer
 
 NOW = datetime(2026, 12, 22, 12, 0, 0, 500_000, tzinfo=UTC)
@@ -50,6 +59,31 @@ class FakeS3Client:
 
     def upload_file(self, filename, _bucket, key, **_kwargs) -> None:
         self.uploaded[key] = Path(filename).read_bytes()
+
+    @staticmethod
+    def _missing(op: str):
+        from botocore.exceptions import ClientError
+
+        return ClientError({"Error": {"Code": "NoSuchKey"}}, op)
+
+    def get_object(self, Bucket, Key):  # noqa: N803
+        if Key not in self.uploaded:
+            raise self._missing("GetObject")
+        body = self.uploaded[Key]
+        return {"Body": SimpleNamespace(read=lambda: body)}
+
+    def head_object(self, Bucket, Key):  # noqa: N803
+        if Key not in self.uploaded:
+            raise self._missing("HeadObject")
+        return {}
+
+    def put_object(self, Bucket, Key, Body, IfNoneMatch=None, **_kwargs):  # noqa: N803
+        from botocore.exceptions import ClientError
+
+        if IfNoneMatch == "*" and Key in self.uploaded:
+            raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
+        self.uploaded[Key] = Body
+        return {}
 
     def generate_presigned_url(self, _op, Params, ExpiresIn):  # noqa: N803
         self.presign_calls.append({"key": Params["Key"], "expires_in": ExpiresIn})
@@ -81,8 +115,23 @@ class FakeBlobService:
             def __init__(self, name):
                 self.name = name
 
-            def upload_blob(self, data, **_kwargs):
-                service.uploaded[self.name] = data.read()
+            def upload_blob(self, data, overwrite=True, **_kwargs):
+                from azure.core.exceptions import ResourceExistsError
+
+                if not overwrite and self.name in service.uploaded:
+                    raise ResourceExistsError("exists")
+                service.uploaded[self.name] = data if isinstance(data, bytes) else data.read()
+
+            def download_blob(self):
+                from azure.core.exceptions import ResourceNotFoundError
+
+                if self.name not in service.uploaded:
+                    raise ResourceNotFoundError("missing")
+                body = service.uploaded[self.name]
+                return SimpleNamespace(readall=lambda: body)
+
+            def exists(self):
+                return self.name in service.uploaded
 
         return SimpleNamespace(
             create_container=lambda **_kw: None,
@@ -407,8 +456,15 @@ class FakeStore:
     def __init__(self, engagement_id, data_dir) -> None:
         self._dir = Path(data_dir)
 
+    access_record: dict | None = None
+
     def get_delivery_date(self, _engagement_id):
         return None
+
+    def load_access_record(self, _engagement_id):
+        if FakeStore.access_record is None:
+            raise FileNotFoundError
+        return FakeStore.access_record
 
     def load_deliverable_manifest(self, _engagement_id):
         report = self._dir / "executive.html"
@@ -427,6 +483,7 @@ class FakeStore:
 @pytest.fixture
 def fake_store():
     FakeStore.written = None
+    FakeStore.access_record = None
     with patch("cna.core.persistence.EngagementStore", FakeStore):
         yield FakeStore
 
@@ -554,3 +611,286 @@ class TestPublishRunExpiry:
         assert service.uploaded == {}
         assert sas_calls == []
         assert fake_store.written is None
+
+
+# ── DD-019 write-once first-delivery anchor (board CORE #350) ─────────────────
+
+
+class MemoryStorage:
+    def __init__(self, objects: dict[str, bytes] | None = None, appears: bytes | None = None):
+        self.objects = dict(objects or {})
+        self.appears = appears  # a marker another runner writes after our first read
+        self.reads = 0
+        self.creates = 0
+
+    def read_object(self, name):
+        self.reads += 1
+        if self.appears is not None and self.reads > 1:
+            self.objects[name] = self.appears
+        return self.objects.get(name)
+
+    def object_exists(self, name):
+        return name in self.objects
+
+    def create_object_if_absent(self, name, body):
+        self.creates += 1
+        if self.appears is not None:
+            self.objects[name] = self.appears
+        if name in self.objects:
+            return False
+        self.objects[name] = body
+        return True
+
+
+T0 = datetime(2026, 9, 1, 10, 0, 0, tzinfo=UTC)
+
+
+class TestCheckFirstDelivery:
+    def test_a_first_delivery_writes_nothing_until_it_is_recorded(self):
+        storage = MemoryStorage()
+        assert check_first_delivery(storage, ENGAGEMENT_ID, delivered_before=False, now=T0) is None
+        assert storage.objects == {}
+        assert record_first_delivery(storage, ENGAGEMENT_ID, T0) == T0
+        assert json.loads(storage.objects[MARKER_NAME])["first_delivered_at"] == _iso_z(T0)
+
+    def test_republish_inside_the_window_keeps_the_original_anchor(self):
+        body = marker_body(ENGAGEMENT_ID, T0)
+        storage = MemoryStorage({MARKER_NAME: body, "index.html": b"x"})
+        later = T0 + timedelta(days=60)
+        anchor = check_first_delivery(storage, ENGAGEMENT_ID, delivered_before=True, now=later)
+        assert anchor == T0
+        assert storage.objects[MARKER_NAME] == body
+        assert storage.creates == 0
+
+    def test_replay_after_ninety_days_is_refused(self):
+        storage = MemoryStorage({MARKER_NAME: marker_body(ENGAGEMENT_ID, T0)})
+        with pytest.raises(FirstDeliveryError, match="closed") as err:
+            check_first_delivery(
+                storage, ENGAGEMENT_ID, delivered_before=False, now=T0 + timedelta(days=90)
+            )
+        assert "http" not in str(err.value)
+
+    @pytest.mark.parametrize(
+        ("objects", "delivered_before"),
+        [({"index.html": b"<html>"}, False), ({}, True)],
+        ids=["remote-portal-page", "local-access-record"],
+    )
+    def test_an_unknown_legacy_date_is_refused_not_restarted(self, objects, delivered_before):
+        storage = MemoryStorage(objects)
+        with pytest.raises(FirstDeliveryError, match="backfill"):
+            check_first_delivery(storage, ENGAGEMENT_ID, delivered_before=delivered_before, now=T0)
+        assert MARKER_NAME not in storage.objects
+
+    def test_a_marker_recorded_after_the_first_read_is_adopted(self):
+        winner = T0 - timedelta(minutes=2)
+        storage = MemoryStorage({"index.html": b"x"}, appears=marker_body(ENGAGEMENT_ID, winner))
+        anchor = check_first_delivery(storage, ENGAGEMENT_ID, delivered_before=False, now=T0)
+        assert anchor == winner
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            marker_body(ENGAGEMENT_ID, T0 + timedelta(hours=1)),
+            marker_body("other-engagement", T0),
+            b"{not json",
+            json.dumps({"schema_version": 1, "engagement_id": ENGAGEMENT_ID}).encode(),
+            json.dumps({"schema_version": 2, "engagement_id": ENGAGEMENT_ID}).encode(),
+        ],
+        ids=["future", "other-engagement", "malformed", "no-date", "unknown-schema"],
+    )
+    def test_an_untrustworthy_marker_is_refused(self, body):
+        storage = MemoryStorage({MARKER_NAME: body})
+        with pytest.raises(FirstDeliveryError):
+            check_first_delivery(storage, ENGAGEMENT_ID, delivered_before=False, now=T0)
+
+    def test_an_untrustworthy_race_winner_is_refused(self):
+        storage = MemoryStorage(appears=marker_body("other-engagement", T0))
+        with pytest.raises(FirstDeliveryError, match="different engagement"):
+            record_first_delivery(storage, ENGAGEMENT_ID, T0)
+
+    def test_an_expired_race_winner_is_refused(self):
+        # A concurrent backfill recorded a date whose window has already closed.
+        storage = MemoryStorage(appears=marker_body(ENGAGEMENT_ID, T0 - timedelta(days=200)))
+        with pytest.raises(FirstDeliveryError, match="closed"):
+            record_first_delivery(storage, ENGAGEMENT_ID, T0)
+
+    def test_a_lost_creation_race_adopts_the_winner(self):
+        now = datetime.now(UTC).replace(microsecond=0)
+        winner = now - timedelta(seconds=3)
+        storage = MemoryStorage(appears=marker_body(ENGAGEMENT_ID, winner))
+        assert record_first_delivery(storage, ENGAGEMENT_ID, now) == winner
+
+
+class TestProposeBackfill:
+    def test_proposes_the_earliest_evidence(self):
+        proposal = propose_backfill(
+            ["2026-09-03T00:00:00Z", "2026-09-01T10:00:00+00:00"], now=T0 + timedelta(days=5)
+        )
+        assert proposal.proposed == T0
+        assert proposal.spread == timedelta(days=1, hours=14)
+
+    @pytest.mark.parametrize(
+        "evidence", [[], ["yesterday"], ["2026-09-01T10:00:00"], ["2027-01-01T00:00:00Z"]]
+    )
+    def test_missing_or_conflicting_evidence_needs_a_human_decision(self, evidence):
+        with pytest.raises(FirstDeliveryError):
+            propose_backfill(evidence, now=T0)
+
+
+class TestPublishRunFirstDelivery:
+    def test_first_publish_records_the_anchor_in_storage_and_the_record(self, tmp_path, fake_store):
+        client = FakeS3Client()
+        with patch.object(S3Deployer, "_make_client", return_value=client):
+            result = _publish(tmp_path, "--cloud", "aws", "--bucket", "bucket")
+        assert result.exit_code == 0, result.output
+        marker = json.loads(client.uploaded[f"{ENGAGEMENT_ID}/{MARKER_NAME}"])
+        assert marker["first_delivered_at"] == fake_store.written["first_delivered_at"]
+
+    def test_a_failed_first_upload_records_no_anchor(self, tmp_path, fake_store):
+        client = FakeS3Client()
+
+        def fail(*_args, **_kwargs):
+            raise SigningWindowError("synthetic")
+
+        with (
+            patch.object(S3Deployer, "_make_client", return_value=client),
+            patch.object(S3Deployer, "upload_all", fail),
+        ):
+            result = _publish(tmp_path, "--cloud", "aws", "--bucket", "bucket")
+        assert result.exit_code == 1
+        assert f"{ENGAGEMENT_ID}/{MARKER_NAME}" not in client.uploaded
+
+    def test_a_denied_marker_read_is_a_refusal_not_a_first_delivery(self, tmp_path, fake_store):
+        from botocore.exceptions import ClientError
+
+        client = FakeS3Client()
+
+        def denied(**_kwargs):
+            raise ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject")
+
+        client.get_object = denied
+        with patch.object(S3Deployer, "_make_client", return_value=client):
+            result = _publish(tmp_path, "--cloud", "aws", "--bucket", "bucket")
+        assert result.exit_code == EXIT_REFUSED
+        assert "ClientError" in result.output
+        assert client.uploaded == {}
+
+    def test_the_anchor_is_the_instant_after_the_portal_upload(self, tmp_path, fake_store):
+        client = FakeS3Client()
+        real_upload = client.upload_file
+        uploaded_at = {}
+
+        def stamp(filename, bucket, key, **kwargs):
+            real_upload(filename, bucket, key, **kwargs)
+            if key.endswith("index.html"):
+                uploaded_at["t"] = datetime.now(UTC).replace(microsecond=0)
+
+        client.upload_file = stamp
+        with patch.object(S3Deployer, "_make_client", return_value=client):
+            result = _publish(tmp_path, "--cloud", "aws", "--bucket", "bucket")
+        assert result.exit_code == 0, result.output
+        marker = json.loads(client.uploaded[f"{ENGAGEMENT_ID}/{MARKER_NAME}"])
+        assert parse_rfc3339(marker["first_delivered_at"]) >= uploaded_at["t"]
+
+    def test_a_dateless_local_access_record_still_counts_as_delivered(self, tmp_path, fake_store):
+        fake_store.access_record = {"engagement_id": ENGAGEMENT_ID}
+        client = FakeS3Client()
+        with patch.object(S3Deployer, "_make_client", return_value=client):
+            result = _publish(tmp_path, "--cloud", "aws", "--bucket", "bucket")
+        assert result.exit_code == EXIT_REFUSED
+        assert client.uploaded == {}
+
+    def test_an_expired_window_stops_before_any_upload_without_a_url(
+        self, tmp_path, fake_store, sas_calls
+    ):
+        service = FakeBlobService()
+        old = datetime.now(UTC) - timedelta(days=91)
+        service.uploaded[MARKER_NAME] = marker_body(ENGAGEMENT_ID, old)
+        with patch.object(AzureBlobDeployer, "_make_client", return_value=service):
+            result = _publish(tmp_path, "--cloud", "azure", "--storage-account", "acct")
+        assert result.exit_code == EXIT_REFUSED
+        assert set(service.uploaded) == {MARKER_NAME}
+        assert sas_calls == []
+        assert fake_store.written is None
+        assert "http" not in result.output
+
+
+def _backfill(tmp_path, *args):
+    return CliRunner().invoke(
+        cli,
+        ["publish", "backfill-first-delivery", "--engagement-id", ENGAGEMENT_ID,
+         "--cloud", "aws", "--bucket", "bucket", "--data-dir", str(tmp_path), *args],
+        catch_exceptions=False,
+    )  # fmt: skip
+
+
+class TestBackfillCommand:
+    def test_dry_run_proposes_without_writing(self, tmp_path, fake_store):
+        client = FakeS3Client()
+        with patch.object(S3Deployer, "_make_client", return_value=client):
+            result = _backfill(tmp_path, "--evidence", "2026-09-01T10:00:00Z")
+        assert result.exit_code == 0, result.output
+        assert "2026-09-01T10:00:00Z" in result.output
+        assert client.uploaded == {}
+
+    def test_apply_needs_a_board_decision(self, tmp_path, fake_store):
+        with patch.object(S3Deployer, "_make_client", return_value=FakeS3Client()):
+            result = _backfill(tmp_path, "--evidence", "2026-09-01T10:00:00Z", "--apply")
+        assert result.exit_code == 2
+
+    def test_apply_writes_once_and_never_overwrites(self, tmp_path, fake_store):
+        client = FakeS3Client()
+        args = ("--evidence", "2026-09-01T10:00:00Z", "--apply", "--board-decision", "CORE#350")
+        with patch.object(S3Deployer, "_make_client", return_value=client):
+            first = _backfill(tmp_path, *args)
+            second = _backfill(tmp_path, "--evidence", "2026-09-02T00:00:00Z", "--apply",
+                               "--board-decision", "CORE#350")  # fmt: skip
+        assert first.exit_code == 0, first.output
+        assert second.exit_code == 0 and "Unchanged" in second.output
+        marker = json.loads(client.uploaded[f"{ENGAGEMENT_ID}/{MARKER_NAME}"])
+        assert marker["first_delivered_at"] == "2026-09-01T10:00:00Z"
+
+    @pytest.mark.parametrize("evidence", ["2026-08-01T00:00:00Z", "not-a-date"])
+    def test_an_existing_marker_still_validates_the_evidence(self, tmp_path, fake_store, evidence):
+        client = FakeS3Client()
+        client.uploaded[f"{ENGAGEMENT_ID}/{MARKER_NAME}"] = marker_body(ENGAGEMENT_ID, T0)
+        with patch.object(S3Deployer, "_make_client", return_value=client):
+            result = _backfill(tmp_path, "--evidence", evidence)
+        assert result.exit_code == EXIT_REFUSED
+
+    def test_no_evidence_is_refused(self, tmp_path, fake_store):
+        with patch.object(S3Deployer, "_make_client", return_value=FakeS3Client()):
+            result = _backfill(tmp_path)
+        assert result.exit_code == EXIT_REFUSED
+
+
+class TestStorageEdges:
+    def test_an_s3_conditional_conflict_is_retried(self):
+        from botocore.exceptions import ClientError
+
+        client = FakeS3Client()
+        real_put = client.put_object
+        calls = {"n": 0}
+
+        def flaky_put(**kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise ClientError({"Error": {"Code": "ConditionalRequestConflict"}}, "PutObject")
+            return real_put(**kwargs)
+
+        client.put_object = flaky_put
+        assert _s3(client).create_object_if_absent(MARKER_NAME, b"{}") is True
+        assert calls["n"] == 2
+
+    def test_retention_enforcement_keeps_the_marker(self):
+        from cna.delivery_portal.retention_engine import RetentionEngine
+
+        recorded = marker_body(ENGAGEMENT_ID, T0)
+        deployer = SimpleNamespace(read_object=lambda _name: recorded)
+        seen = {}
+        deployer.delete_prefix = lambda **kw: seen.setdefault("aws", kw)
+        deployer.delete_blobs = lambda **kw: seen.setdefault("azure", kw)
+        RetentionEngine.enforce(ENGAGEMENT_ID, deployer, "aws")
+        RetentionEngine.enforce(ENGAGEMENT_ID, deployer, "azure")
+        assert MARKER_NAME in seen["aws"]["keep"]
+        assert MARKER_NAME in seen["azure"]["keep"]

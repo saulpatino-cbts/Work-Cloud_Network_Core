@@ -80,7 +80,7 @@ export default async function ClientDeliverablesPage({ params }: PageProps) {
     (d) => d.type === "INTERACTIVE_ASSESSMENT" && d.status === "COMPLETED" && d.publishedAt !== null,
   );
   // The newest unpublished interactive row: a replacement generating (the
-  // Regenerate control polls it) or one that failed (it shows the error).
+  // Regenerate control polls it) or one that failed (the page flags it).
   const interactiveReplacement = engagement.deliverables.find(
     (d) => d.type === "INTERACTIVE_ASSESSMENT" && d.publishedAt === null,
   );
@@ -232,6 +232,12 @@ export default async function ClientDeliverablesPage({ params }: PageProps) {
               Regenerating keeps the published assessment live until the new one finishes; a
               failed generation leaves it unchanged.
             </p>
+            {interactiveReplacement?.status === "FAILED" && (
+              <p role="alert" className="text-xs text-red-600 dark:text-red-400">
+                The last regeneration failed; the published assessment above is unchanged.
+                Regenerate to try again.
+              </p>
+            )}
             <CreateInteractiveAssessmentButton
               engagementId={id}
               existing={

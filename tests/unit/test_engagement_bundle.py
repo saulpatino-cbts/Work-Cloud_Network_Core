@@ -116,8 +116,17 @@ class TestCreate:
             target = eng / "deliverables" / "looks-harmless.json"
             os.link(eng / "access_record.json", target)
         manifest = eng / "reports" / "deliverable_manifest.json"
-        manifest.write_text(json.dumps({"records": [{"label": "x", "path": str(target)}]}))
+        manifest.write_text(
+            json.dumps({"engagement_id": EID, "records": [{"label": "x", "path": str(target)}]})
+        )
         with pytest.raises(BundleError, match="access record"):
+            _create(engagement, tmp_path / "out")
+
+    def test_a_manifest_for_another_engagement_is_refused(self, engagement, tmp_path):
+        manifest = engagement / EID / "reports" / "deliverable_manifest.json"
+        body = json.loads(manifest.read_text())
+        manifest.write_text(json.dumps({**body, "engagement_id": "other-0001"}))
+        with pytest.raises(BundleError, match="different engagement"):
             _create(engagement, tmp_path / "out")
 
     def test_creation_applies_the_extraction_limits(self, engagement, tmp_path, monkeypatch):
@@ -129,7 +138,9 @@ class TestCreate:
         outside = tmp_path / "secret.txt"
         outside.write_text("x")
         manifest = engagement / EID / "reports" / "deliverable_manifest.json"
-        manifest.write_text(json.dumps({"records": [{"label": "x", "path": str(outside)}]}))
+        manifest.write_text(
+            json.dumps({"engagement_id": EID, "records": [{"label": "x", "path": str(outside)}]})
+        )
         with pytest.raises(BundleError, match="outside"):
             _create(engagement, tmp_path / "out")
 
@@ -167,7 +178,20 @@ def _manifest(files: dict[str, bytes], **overrides) -> bytes:
     return json.dumps(body).encode()
 
 
-GOOD = {f"{EID}/reports/deliverable_manifest.json": b'{"records": []}'}
+def _deliverables(*paths: str, **overrides) -> bytes:
+    body = {
+        "engagement_id": EID,
+        "path_base": "engagement",
+        "records": [{"label": p, "path": p} for p in paths],
+        **overrides,
+    }
+    return json.dumps(body).encode()
+
+
+GOOD = {
+    f"{EID}/reports/deliverable_manifest.json": _deliverables("deliverables/a.html"),
+    f"{EID}/deliverables/a.html": b"<html>synthetic</html>",
+}
 
 
 def _special(name: str, kind: bytes, linkname: str = "") -> tuple[tarfile.TarInfo, None]:
@@ -234,7 +258,11 @@ class TestExtractRefusals:
             archive,
             [
                 _file(BUNDLE_MANIFEST_NAME, _manifest(GOOD)),
-                _file(f"{EID}/reports/deliverable_manifest.json", b'{"records": [1]}'),
+                _file(
+                    f"{EID}/reports/deliverable_manifest.json",
+                    GOOD[f"{EID}/reports/deliverable_manifest.json"],
+                ),
+                _file(f"{EID}/deliverables/a.html", b"<html>tampered</html>"),
             ],
         )
         dest = tmp_path / "root"
@@ -242,6 +270,55 @@ class TestExtractRefusals:
         with pytest.raises(BundleError, match="does not match"):
             extract_bundle(archive, SCOPE, dest, digest)
         assert list(dest.iterdir()) == []
+
+    @pytest.mark.parametrize(
+        "deliverables",
+        [
+            _deliverables("/etc/passwd"),
+            _deliverables("../../outside.html"),
+            _deliverables("deliverables/unlisted.html"),
+            _deliverables("deliverables/a.html", path_base=None),
+            _deliverables("deliverables/a.html", engagement_id="other-0001"),
+            _deliverables("."),
+        ],
+        ids=["absolute", "traversal", "unlisted", "unmarked", "other-engagement", "dot"],
+    )
+    def test_the_consumed_deliverable_manifest_must_name_verified_files(
+        self, tmp_path, deliverables
+    ):
+        files = {**GOOD, f"{EID}/reports/deliverable_manifest.json": deliverables}
+        archive = tmp_path / "b.tar.gz"
+        digest = _write_archive(
+            archive,
+            [
+                _file(BUNDLE_MANIFEST_NAME, _manifest(files)),
+                *[_file(n, d) for n, d in files.items()],
+            ],
+        )
+        dest = tmp_path / "root"
+        with pytest.raises(BundleError):
+            extract_bundle(archive, SCOPE, dest, digest)
+        assert not dest.exists()
+
+    @pytest.mark.parametrize(("limit", "value"), [("MAX_MEMBERS", 2), ("MAX_TOTAL_BYTES", 10)])
+    def test_the_limits_refuse_while_reading_headers(self, tmp_path, monkeypatch, limit, value):
+        from cna.delivery_portal import bundle_extract
+
+        archive = tmp_path / "b.tar.gz"
+        digest = _write_archive(
+            archive,
+            [_file(BUNDLE_MANIFEST_NAME, _manifest(GOOD)), *[_file(n, d) for n, d in GOOD.items()]],
+        )
+        monkeypatch.setattr(bundle_extract, limit, value)
+        with pytest.raises(BundleError, match="too many|too large"):
+            extract_bundle(archive, SCOPE, tmp_path / "r", digest)
+
+    @pytest.mark.parametrize("name", [".", "./", ""])
+    def test_a_dot_member_name_is_refused(self, name):
+        from cna.delivery_portal.engagement_bundle import safe_member_name
+
+        with pytest.raises(BundleError, match="unsafe"):
+            safe_member_name(name, SCOPE)
 
     def test_a_missing_or_truncated_archive_is_a_refusal(self, engagement, tmp_path):
         with pytest.raises(BundleError):

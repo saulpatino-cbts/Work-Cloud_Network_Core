@@ -603,3 +603,25 @@ def test_unmarked_relative_record_paths_keep_their_working_directory_base(tmp_pa
         result = _publish(tmp_path, "--cloud", "aws", "--bucket", "bucket")
     assert result.exit_code == 0, result.output
     assert f"{ENGAGEMENT_ID}/executive.html" in client.uploaded
+
+
+class _EscapingBundleStore(_RelativePathStore):
+    """A marked bundle manifest whose record climbs out of the engagement."""
+
+    def load_deliverable_manifest(self, engagement_id):
+        outside = self._dir / "outside.html"
+        outside.write_text("<html>not in the bundle</html>")
+        return {"path_base": "engagement",
+                "records": [{"label": "x", "path": "../outside.html",
+                             "format": "html", "lang": "en"}]}  # fmt: skip
+
+
+def test_a_marked_manifest_cannot_name_a_path_outside_the_engagement(tmp_path):
+    client = FakeS3Client()
+    with (
+        patch("cna.core.persistence.EngagementStore", _EscapingBundleStore),
+        patch.object(S3Deployer, "_make_client", return_value=client),
+    ):
+        result = _publish(tmp_path, "--cloud", "aws", "--bucket", "bucket")
+    assert result.exit_code == 3
+    assert client.uploaded == {}

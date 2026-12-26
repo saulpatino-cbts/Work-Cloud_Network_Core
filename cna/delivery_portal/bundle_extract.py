@@ -17,9 +17,7 @@ import zlib
 from pathlib import Path, PurePosixPath
 
 from cna.delivery_portal.engagement_bundle import (
-    BUNDLE_KIND,
     BUNDLE_MANIFEST_NAME,
-    BUNDLE_SCHEMA_VERSION,
     DELIVERABLE_MANIFEST_NAME,
     MAX_MANIFEST_BYTES,
     MAX_MEMBERS,
@@ -28,8 +26,11 @@ from cna.delivery_portal.engagement_bundle import (
     SHA256_RE,
     BundleError,
     BundleScope,
+    check_bundle_deliverables,
+    check_manifest_header,
     safe_member_name,
     sha256_file,
+    valid_file_entry,
 )
 
 #: Read and filesystem failures a damaged archive or a colliding member raises.
@@ -37,12 +38,20 @@ _ARCHIVE_ERRORS = (OSError, EOFError, tarfile.TarError, zlib.error)
 
 
 def _list_files(tar: tarfile.TarFile, scope: BundleScope) -> dict[str, tarfile.TarInfo]:
-    """Every regular-file member by name; refuse anything else before writing."""
-    members = tar.getmembers()
-    if len(members) > MAX_MEMBERS:
-        raise BundleError("archive has too many members")
+    """Every regular-file member by name; refuse anything else before writing.
+
+    Headers are read one at a time and both limits are enforced before the
+    next one is requested, so a hostile archive is refused early.
+    """
     files: dict[str, tarfile.TarInfo] = {}
-    for member in members:
+    count = total = 0
+    while (member := tar.next()) is not None:
+        count += 1
+        total += member.size
+        if count > MAX_MEMBERS:
+            raise BundleError("archive has too many members")
+        if total > MAX_TOTAL_BYTES:
+            raise BundleError("archive is too large")
         name = safe_member_name(member.name.rstrip("/"), scope)
         if member.isdir():
             continue
@@ -51,8 +60,6 @@ def _list_files(tar: tarfile.TarFile, scope: BundleScope) -> dict[str, tarfile.T
         if name in files:
             raise BundleError("archive member is duplicated")
         files[name] = member
-    if sum(m.size for m in files.values()) > MAX_TOTAL_BYTES:
-        raise BundleError("archive is too large")
     if BUNDLE_MANIFEST_NAME not in files:
         raise BundleError("archive has no bundle manifest")
     return files
@@ -73,35 +80,14 @@ def _read_manifest(tar: tarfile.TarFile, member: tarfile.TarInfo) -> dict:
     return manifest
 
 
-def _valid_entry(entry: object) -> bool:
-    if not isinstance(entry, dict):
-        return False
-    path, digest, size = entry.get("path"), entry.get("sha256"), entry.get("size")
-    path_ok = isinstance(path, str)
-    digest_ok = isinstance(digest, str) and SHA256_RE.fullmatch(digest) is not None
-    size_ok = isinstance(size, int) and size >= 0
-    return path_ok and digest_ok and size_ok
-
-
-def _check_header(manifest: dict, scope: BundleScope) -> None:
-    if manifest.get("schema_version") != BUNDLE_SCHEMA_VERSION:
-        raise BundleError("bundle manifest has an unsupported schema")
-    if manifest.get("kind") != BUNDLE_KIND:
-        raise BundleError("bundle manifest has an unsupported schema")
-    if manifest.get("engagement_id") != scope.engagement_id:
-        raise BundleError("bundle is for a different engagement")
-    if manifest.get("environment") != scope.environment:
-        raise BundleError("bundle is for a different environment")
-
-
 def _expected_files(manifest: dict, scope: BundleScope) -> dict[str, dict]:
-    _check_header(manifest, scope)
+    check_manifest_header(manifest, scope)
     entries = manifest.get("files")
     if not isinstance(entries, list) or not entries:
         raise BundleError("bundle manifest lists no files")
     expected: dict[str, dict] = {}
     for entry in entries:
-        if not _valid_entry(entry):
+        if not valid_file_entry(entry):
             raise BundleError("bundle manifest file entry is malformed")
         name = safe_member_name(entry["path"], scope)
         if name == BUNDLE_MANIFEST_NAME or name in expected:
@@ -110,6 +96,12 @@ def _expected_files(manifest: dict, scope: BundleScope) -> dict[str, dict]:
     if f"{scope.engagement_id}/{DELIVERABLE_MANIFEST_NAME}" not in expected:
         raise BundleError("bundle has no deliverable manifest")
     return expected
+
+
+def _check_deliverables(tar: tarfile.TarFile, files: dict, scope: BundleScope) -> None:
+    """The deliverable manifest `publish run` consumes names only verified members."""
+    member = files[f"{scope.engagement_id}/{DELIVERABLE_MANIFEST_NAME}"]
+    check_bundle_deliverables(_read_manifest(tar, member), set(files), scope)
 
 
 def _check_destination(archive: Path, dest: Path, expected_sha256: str) -> None:
@@ -176,6 +168,7 @@ def _extract(archive: Path, scope: BundleScope, dest: Path, expected_sha256: str
         expected = _expected_files(manifest, scope)
         if set(expected) != set(files) - {BUNDLE_MANIFEST_NAME}:
             raise BundleError("archive members do not match the bundle manifest")
+        _check_deliverables(tar, files, scope)
 
         created_root = not dest.exists()
         dest.mkdir(parents=True, exist_ok=True)

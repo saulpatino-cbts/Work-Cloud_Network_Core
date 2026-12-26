@@ -112,12 +112,49 @@ def safe_member_name(name: str, scope: BundleScope) -> str:
     """A relative POSIX member name inside the bundle, or refuse it."""
     unsafe = not name or "\x00" in name or "\\" in name or name.startswith("/")
     path = PurePosixPath(name)
-    if unsafe or _DRIVE_RE.match(name) or any(p in ("", ".", "..") for p in path.parts):
+    bad_part = any(p in ("", ".", "..") for p in path.parts)
+    if unsafe or _DRIVE_RE.match(name) or bad_part or not path.parts:
         raise BundleError("archive member has an unsafe name")
     normalised = path.as_posix()
     if normalised != BUNDLE_MANIFEST_NAME and path.parts[0] != scope.engagement_id:
         raise BundleError("archive member lies outside the engagement")
     return normalised
+
+
+def valid_file_entry(entry: object) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    path, digest, size = entry.get("path"), entry.get("sha256"), entry.get("size")
+    path_ok = isinstance(path, str)
+    digest_ok = isinstance(digest, str) and SHA256_RE.fullmatch(digest) is not None
+    size_ok = isinstance(size, int) and size >= 0
+    return path_ok and digest_ok and size_ok
+
+
+def check_manifest_header(manifest: dict, scope: BundleScope) -> None:
+    if manifest.get("schema_version") != BUNDLE_SCHEMA_VERSION:
+        raise BundleError("bundle manifest has an unsupported schema")
+    if manifest.get("kind") != BUNDLE_KIND:
+        raise BundleError("bundle manifest has an unsupported schema")
+    if manifest.get("engagement_id") != scope.engagement_id:
+        raise BundleError("bundle is for a different engagement")
+    if manifest.get("environment") != scope.environment:
+        raise BundleError("bundle is for a different environment")
+
+
+def check_bundle_deliverables(deliverables: dict, members: set[str], scope: BundleScope) -> None:
+    """Every record of a bundled deliverable manifest names a member the bundle holds."""
+    records = deliverables.get("records")
+    marked = deliverables.get(PATH_BASE_KEY) == PATH_BASE_ENGAGEMENT
+    ours = deliverables.get("engagement_id") == scope.engagement_id
+    if not (marked and ours and isinstance(records, list) and records):
+        raise BundleError("the deliverable manifest is not a bundle manifest for this engagement")
+    for record in records:
+        path = record.get("path") if isinstance(record, dict) else None
+        if not isinstance(path, str):
+            raise BundleError("a deliverable record has no path")
+        if safe_member_name(f"{scope.engagement_id}/{path}", scope) not in members:
+            raise BundleError("a deliverable record names a file the bundle does not hold")
 
 
 @dataclass(frozen=True)
@@ -196,6 +233,8 @@ def _collect_members(scope: BundleScope, eng_dir: Path) -> _Members:
     if not manifest_path.is_file():
         raise BundleError("no deliverable manifest; run `cna report generate` first")
     deliverables = json.loads(manifest_path.read_text("utf-8"))
+    if deliverables.get("engagement_id") != scope.engagement_id:
+        raise BundleError("the deliverable manifest names a different engagement")
     records = deliverables.get("records")
     if not isinstance(records, list) or not records:
         raise BundleError("the deliverable manifest lists no deliverables")

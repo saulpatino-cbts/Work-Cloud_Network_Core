@@ -43,10 +43,15 @@ def _rebase_bundle_paths(manifest_data: dict, store, engagement_id: str) -> None
     """
     if manifest_data.get("path_base") != "engagement":
         return
-    engagement_dir = store.engagement_dir(engagement_id)
+    from cna.delivery_portal.engagement_bundle import EXIT_REFUSED
+
+    engagement_dir = store.engagement_dir(engagement_id).resolve()
     for record in manifest_data["records"]:
-        if not Path(record["path"]).is_absolute():
-            record["path"] = str(engagement_dir / record["path"])
+        path = (engagement_dir / record["path"]).resolve()
+        if Path(record["path"]).is_absolute() or not path.is_relative_to(engagement_dir):
+            click.echo("✗ The bundle's deliverable manifest names a path outside it.", err=True)
+            sys.exit(EXIT_REFUSED)
+        record["path"] = str(path)
 
 
 @publish_group.command("run")

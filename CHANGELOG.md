@@ -462,6 +462,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The credential re-encrypt job now runs against real PostgreSQL in CI (CORE #309).**
+  `lib/credential-reencrypt.pg.test.ts`, in the `migrations` job of
+  `300-test-codebase` after `migrate.sh`, seeds Azure and AWS `CloudCredential`
+  secrets and a BYO key under an old key, runs `--apply` with the real keyring,
+  and asserts the plaintext and `updatedAt` are unchanged, a save injected
+  between the job's read and write is kept and reported as a conflict, and every
+  value still decrypts once the old key is dropped. Same opt-in
+  (`CNA_PG_INTEGRATION=1`) and disposable-loopback-database guard as the BYO
+  epoch test.
+
 - **`cna publish run --expires-at <RFC 3339>` and `--record-file <path>`: one real
   expiry per publication (CORE #317, for AWS #165 / Azure #148).** Before, the CLI
   had several clocks: each S3 URL and each Azure SAS expired `TTL` after its own

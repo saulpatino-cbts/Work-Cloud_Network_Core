@@ -614,6 +614,16 @@ jobs:
           CNA_PG_INTEGRATION: "1"
         run: npx vitest run lib/ai-byo-credentials.pg.test.ts
 
+      - name: Credential re-encrypt job against real PostgreSQL (CORE #309)
+        # credential-reencrypt.test.ts uses an in-memory fake; this runs the
+        # job's real Prisma filters, `updatedAt` compare-and-swap and explicit
+        # `updatedAt` preservation against the migrated schema. Same opt-in and
+        # loopback/disposable-database guard as the step above; it refuses to
+        # run if the database holds CloudCredential rows it did not create.
+        env:
+          CNA_PG_INTEGRATION: "1"
+        run: npx vitest run lib/credential-reencrypt.pg.test.ts
+
       - name: PostgreSQL rate-limit integration test
         env:
           CNA_RATE_LIMIT_POSTGRES_INTEGRATION: "1"

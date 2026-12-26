@@ -35,6 +35,43 @@ const ENV_KEYS = ["CREDENTIAL_ENCRYPTION_KEY", "CREDENTIAL_ENCRYPTION_KEYS_PREVI
 const BYO_KEY = "ai.byo.anthropic.apiKey";
 const LONG = 120_000;
 
+type Row = Record<string, unknown>;
+
+/**
+ * Wraps `base` so the first `model.findMany` result holding a row `owns`
+ * selects runs `save` before the caller sees it: a concurrent save landing
+ * between the job's read and its guarded write.
+ */
+function saveOnFirstRead(
+  base: PrismaClient,
+  model: "cloudCredential" | "appSetting",
+  owns: (row: Row) => boolean,
+  save: () => Promise<unknown>,
+): { db: PrismaClient; injected: () => boolean } {
+  let injected = false;
+  const db = new Proxy(base, {
+    get(target, prop, receiver) {
+      const value = Reflect.get(target, prop, receiver);
+      if (prop !== model) return value;
+      const delegate = value as { findMany: (args: unknown) => Promise<Row[]> };
+      return new Proxy(delegate, {
+        get: (m, p, r) =>
+          p !== "findMany"
+            ? Reflect.get(m, p, r)
+            : async (args: unknown) => {
+                const rows = await delegate.findMany(args);
+                if (!injected && rows.some(owns)) {
+                  injected = true;
+                  await save();
+                }
+                return rows;
+              },
+      });
+    },
+  }) as PrismaClient;
+  return { db, injected: () => injected };
+}
+
 describe.runIf(PG_FLAG && !PG_ENABLED)("credential re-encrypt (PostgreSQL) prerequisites", () => {
   it("CNA_PG_INTEGRATION=1 requires a disposable loopback DATABASE_URL", () => {
     expect.fail(`Refusing to run the destructive PostgreSQL tests: ${PG_TARGET_PROBLEM}`);
@@ -224,39 +261,21 @@ describe.skipIf(!PG_ENABLED)("credential re-encrypt job against PostgreSQL (CORE
       const seeded = await seedUnderOldKey();
       setKeyring(newKey, oldKey);
       const operatorValue = `pg-test-operator-${randomUUID()}`;
-      let injected = false;
       const cipher = realCipher();
       // The operator's save lands after the job's batch read returns and before
       // its guarded write: the window the compare-and-swap exists for. The
       // cipher is synchronous, so the save is injected on the read instead.
-      const db = new Proxy(prisma, {
-        get(target, prop, receiver) {
-          if (prop !== "cloudCredential") return Reflect.get(target, prop, receiver);
-          const model = target.cloudCredential;
-          return new Proxy(model, {
-            get(m, p, r) {
-              if (p !== "findMany") return Reflect.get(m, p, r);
-              return async (args: Parameters<typeof model.findMany>[0]) => {
-                const rows = await model.findMany(args);
-                const select = (args as { select?: Record<string, unknown> } | undefined)?.select ?? {};
-                if (!injected && "awsSecretEnc" in select && rows.some((row) => row.id === seeded.aws.id)) {
-                  injected = true;
-                  // An operator re-saves the AWS secret under the current key.
-                  await prisma.cloudCredential.update({
-                    where: { id: seeded.aws.id },
-                    data: { awsSecretEnc: cipher.encrypt(operatorValue) },
-                  });
-                }
-                return rows;
-              };
-            },
-          });
-        },
-      }) as PrismaClient;
+      // An operator re-saves the AWS secret under the current key.
+      const hook = saveOnFirstRead(prisma, "cloudCredential", (row) => row.id === seeded.aws.id, () =>
+        prisma.cloudCredential.update({
+          where: { id: seeded.aws.id },
+          data: { awsSecretEnc: cipher.encrypt(operatorValue) },
+        }),
+      );
 
       expect(plain.aws).not.toBe(operatorValue);
-      const report = await reencrypt.reencryptStoredCredentials(db, cipher, { apply: true });
-      expect(injected, "the concurrent save was injected").toBe(true);
+      const report = await reencrypt.reencryptStoredCredentials(hook.db, cipher, { apply: true });
+      expect(hook.injected(), "the concurrent save was injected").toBe(true);
       expect(field(report, "CloudCredential.awsSecretEnc")).toMatchObject({ rewritten: 1, conflicts: 1, failed: 0 });
       expect(reencrypt.reportExitCode(report)).toBe(1);
 
@@ -280,42 +299,18 @@ describe.skipIf(!PG_ENABLED)("credential re-encrypt job against PostgreSQL (CORE
     async () => {
       const seeded = await seedUnderOldKey();
       setKeyring(newKey, oldKey);
-      const injected = { cloudCredential: false, appSetting: false };
       // Each save leaves the encrypted value as read, so only the `updatedAt`
       // half of the compare-and-swap can see it: without that guard the job's
       // rewrite would succeed and these expectations fail.
-      const saves = {
-        cloudCredential: () =>
-          prisma.cloudCredential.update({ where: { id: seeded.aws.id }, data: { label: "pg-aws-renamed" } }),
-        appSetting: () =>
-          prisma.appSetting.update({ where: { key: BYO_KEY }, data: { updatedBy: "pg-test-operator" } }),
-      };
-      const owns = {
-        cloudCredential: (row: { id?: string }) => row.id === seeded.aws.id,
-        appSetting: (row: { key?: string }) => row.key === BYO_KEY,
-      };
-      const db = new Proxy(prisma, {
-        get(target, prop, receiver) {
-          if (prop !== "cloudCredential" && prop !== "appSetting") return Reflect.get(target, prop, receiver);
-          const model = Reflect.get(target, prop, receiver) as { findMany: (args: unknown) => Promise<unknown[]> };
-          return new Proxy(model, {
-            get(m, p, r) {
-              if (p !== "findMany") return Reflect.get(m, p, r);
-              return async (args: unknown) => {
-                const rows = (await model.findMany(args)) as { id?: string; key?: string }[];
-                if (!injected[prop] && rows.some(owns[prop])) {
-                  injected[prop] = true;
-                  await saves[prop]();
-                }
-                return rows;
-              };
-            },
-          });
-        },
-      }) as PrismaClient;
+      const credHook = saveOnFirstRead(prisma, "cloudCredential", (row) => row.id === seeded.aws.id, () =>
+        prisma.cloudCredential.update({ where: { id: seeded.aws.id }, data: { label: "pg-aws-renamed" } }),
+      );
+      const settingHook = saveOnFirstRead(credHook.db, "appSetting", (row) => row.key === BYO_KEY, () =>
+        prisma.appSetting.update({ where: { key: BYO_KEY }, data: { updatedBy: "pg-test-operator" } }),
+      );
 
-      const report = await reencrypt.reencryptStoredCredentials(db, realCipher(), { apply: true });
-      expect(injected).toEqual({ cloudCredential: true, appSetting: true });
+      const report = await reencrypt.reencryptStoredCredentials(settingHook.db, realCipher(), { apply: true });
+      expect([credHook.injected(), settingHook.injected()]).toEqual([true, true]);
       expect(field(report, "CloudCredential.awsSecretEnc")).toMatchObject({ rewritten: 1, conflicts: 1, failed: 0 });
       expect(field(report, "AppSetting")).toMatchObject({ rewritten: 0, conflicts: 1, failed: 0 });
       expect(reencrypt.reportExitCode(report)).toBe(1);

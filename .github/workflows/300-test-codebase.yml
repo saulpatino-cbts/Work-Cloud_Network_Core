@@ -530,6 +530,36 @@ jobs:
           fi
           echo "OK: refused without a keyring"
 
+      # CORE #324. The legacy provider text scrub ships the same way, with the
+      # display-redaction modules it reuses. `--help` proves the module closure
+      # resolves under type stripping (the entry point imports it before parsing
+      # arguments); no CNA_APPLIANCE_CLOUD must be refused (exit 2) before any
+      # database access; with a cloud but no DATABASE_URL it must load
+      # @prisma/client and abort on the database (exit 2, "aborted").
+      - name: Smoke test — web image's legacy provider text scrub loads
+        if: matrix.key == 'web'
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint node cna-ci:web \
+            provider-text-tools/scripts/scrub-legacy-provider-text.mjs --help
+          set +e
+          docker run --rm --entrypoint node -e CNA_APPLIANCE_CLOUD= cna-ci:web \
+            provider-text-tools/scripts/scrub-legacy-provider-text.mjs
+          status=$?
+          out=$(docker run --rm --entrypoint node -e CNA_APPLIANCE_CLOUD=azure -e DATABASE_URL= cna-ci:web \
+            provider-text-tools/scripts/scrub-legacy-provider-text.mjs 2>&1)
+          db_status=$?
+          set -e
+          if [ "$status" -ne 2 ]; then
+            echo "FAIL: expected exit 2 (refused: no appliance cloud), got $status"
+            exit 1
+          fi
+          if [ "$db_status" -ne 2 ] || ! grep -q "aborted: database error" <<<"$out"; then
+            echo "FAIL: expected exit 2 with a database abort, got $db_status: $out"
+            exit 1
+          fi
+          echo "OK: refused without a cloud; loads @prisma/client and aborts without a database"
+
   # ------------------------------------------------------------------
   # 5c. Prisma migrations against a real PostgreSQL (TODO.md T-716)
   # ------------------------------------------------------------------

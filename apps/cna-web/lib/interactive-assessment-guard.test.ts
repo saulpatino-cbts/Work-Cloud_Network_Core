@@ -117,13 +117,71 @@ describe("createInteractiveAssessment — one live generation per engagement", (
     // lock → reap → live check → delete terminal → create, all in one transaction
     expect(tx?.indexOf("deleteMany")).toBeGreaterThan(tx!.lastIndexOf("findMany"));
     expect(tx?.indexOf("create")).toBeGreaterThan(tx!.indexOf("deleteMany"));
-    // never deletes a RUNNING row, even defensively
+    // never deletes a RUNNING row, even defensively — and (CORE #310) never the
+    // published, completed assessment, which stays until its replacement completes
     expect(mocks.deleteMany.mock.calls[0][0].where).toEqual({
       engagementId: "eng-1", type: "INTERACTIVE_ASSESSMENT", status: { not: "RUNNING" },
+      NOT: { status: "COMPLETED", publishedAt: { not: null } },
     });
     const { data } = mocks.create.mock.calls[0][0];
     expect(data).toMatchObject({ status: "RUNNING", type: "INTERACTIVE_ASSESSMENT" });
+    // The replacement starts unpublished.
+    expect(data.publishedAt).toBeUndefined();
     expect(typeof data.leaseOwner).toBe("string");
+  });
+});
+
+describe("interactive runner — the published assessment survives until its replacement completes (CORE #310)", () => {
+  async function runBackground(beforeRun?: () => void) {
+    liveInteractive(false);
+    await createInteractiveAssessment("eng-1");
+    mocks.deleteMany.mockClear();
+    mocks.txOps.length = 0;
+    beforeRun?.();
+    await (mocks.after.mock.calls[0][0] as () => Promise<void>)();
+  }
+
+  it("a failed regeneration deletes nothing and never publishes the failed row", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    mocks.updateMany.mockResolvedValue({ count: 1 });
+    mocks.generate.mockRejectedValue(new Error("provider down"));
+    await runBackground();
+    expect(mocks.deleteMany).not.toHaveBeenCalled();
+    const writes = mocks.updateMany.mock.calls.map(([a]) => a as UpdateArgs & { data: Record<string, unknown> });
+    expect(writes.some((w) => w.data.status === "FAILED")).toBe(true);
+    expect(writes.some((w) => "publishedAt" in w.data)).toBe(false);
+  });
+
+  it("on completion, publishes the replacement and removes the old one in one transaction, then its blob", async () => {
+    mocks.updateMany.mockResolvedValue({ count: 1 });
+    await runBackground(() =>
+      mocks.findMany.mockImplementation(async (args: { where?: { id?: unknown } }) =>
+        args?.where?.id ? [{ blobPath: "deliverables/eng-1/old.md" }] : [],
+      ),
+    );
+
+    const swap = mocks.txOps.find((ops) => ops.includes("deleteMany"));
+    expect(swap).toEqual(["updateMany", "findMany", "deleteMany"]);
+    const completed = mocks.updateMany.mock.calls
+      .map(([a]) => a as { where: Record<string, unknown>; data: Record<string, unknown> })
+      .find((a) => a.data.status === "COMPLETED");
+    expect(completed?.where).toMatchObject({ id: "ia-new", status: "RUNNING" });
+    expect(completed?.data).toMatchObject({ publishedBy: "u1", publishedAt: expect.any(Date) });
+    expect(mocks.deleteMany.mock.calls[0][0].where).toEqual({
+      engagementId: "eng-1", type: "INTERACTIVE_ASSESSMENT", id: { not: "ia-new" },
+      status: { notIn: ["QUEUED", "RUNNING"] },
+    });
+    expect(mocks.deleteBlob).toHaveBeenCalledWith("deliverables/eng-1/old.md", "eng-1");
+    expect(mocks.deleteBlob).not.toHaveBeenCalledWith("deliverables/eng-1/ia.md", "eng-1");
+  });
+
+  it("a lost lease at completion leaves the published row and discards only the new blob", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    mocks.updateMany.mockImplementation(async ({ data }: UpdateArgs) => ({ count: data.status === "COMPLETED" ? 0 : 1 }));
+    await runBackground();
+    expect(mocks.deleteMany).not.toHaveBeenCalled();
+    expect(mocks.deleteBlob).toHaveBeenCalledTimes(1);
+    expect(mocks.deleteBlob).toHaveBeenCalledWith("deliverables/eng-1/ia.md", "eng-1");
   });
 });
 

@@ -294,6 +294,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Regenerating the interactive assessment keeps the published one until the
+  replacement completes (CORE #310).** `createInteractiveAssessment` used to
+  delete the published assessment before generating its replacement, so a
+  failed generation (key not decryptable, acknowledgement withdrawn, provider
+  down) left the client with nothing. The replacement is now created
+  unpublished; on COMPLETED one lease-guarded transaction
+  (`completeAndPublishReplacing` in `lib/job-lease.ts`) publishes it and deletes
+  the previous rows, and their blobs are removed after the commit. A failed or
+  lost-lease generation changes nothing published. The client deliverables page
+  and the presentation gate now select the published, completed assessment
+  first.
+
 - **Web: one live discovery job per credential, Cancel, and deliverables that cannot
   spin forever (CORE #164 / CORE T-706, part 2).** Starting discovery takes a per-credential
   advisory lock, expires a dead job (no heartbeat for 3 minutes, or QUEUED for 3

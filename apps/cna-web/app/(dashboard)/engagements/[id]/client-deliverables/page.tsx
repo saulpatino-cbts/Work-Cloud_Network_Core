@@ -57,7 +57,7 @@ export default async function ClientDeliverablesPage({ params }: PageProps) {
       members: { select: { userId: true } },
       deliverables: {
         orderBy: { createdAt: "desc" },
-        select: { id: true, title: true, type: true, content: true, publishedAt: true, createdAt: true },
+        select: { id: true, title: true, type: true, status: true, content: true, publishedAt: true, createdAt: true },
       },
       documents: {
         orderBy: { createdAt: "desc" },
@@ -73,7 +73,11 @@ export default async function ClientDeliverablesPage({ params }: PageProps) {
   // remains separately gated until the Python API supports S3.
   const storageAvailable = isBlobStorageAvailable();
 
-  const interactiveAssessment = engagement.deliverables.find((d) => d.type === "INTERACTIVE_ASSESSMENT");
+  // CORE #310: the published, completed assessment — a replacement that is
+  // still generating (or failed) is unpublished and does not displace it.
+  const interactiveAssessment = engagement.deliverables.find(
+    (d) => d.type === "INTERACTIVE_ASSESSMENT" && d.status === "COMPLETED" && d.publishedAt !== null,
+  );
   const assessments = engagement.deliverables.filter((d) => d.type !== "INTERACTIVE_ASSESSMENT");
   const publishedAssessments = assessments.filter((d) => d.publishedAt !== null);
   const draftAssessments = assessments.filter((d) => d.publishedAt === null);

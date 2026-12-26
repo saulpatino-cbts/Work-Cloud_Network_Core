@@ -14,8 +14,9 @@ import {
 import { sanitizeBackendDetail } from "@/lib/summarize-error";
 import { apiHeaders } from "@/lib/api-client";
 import {
-  DELETE_LIVE_GENERATION_MESSAGE, createDeliverablesExclusive, deletableWhere, discardBlobUnlessReferenced,
-  finishDeliverable, isLiveGeneration, leaseClaimFields, withDeliverableHeartbeat, writeIfOwned,
+  DELETE_LIVE_GENERATION_MESSAGE, completeAndPublishReplacing, createDeliverablesExclusive, deletableWhere,
+  discardBlobUnlessReferenced, finishDeliverable, isLiveGeneration, leaseClaimFields, withDeliverableHeartbeat,
+  writeIfOwned,
 } from "@/lib/job-lease";
 import { FATAL_STEP_ID } from "@/lib/deliverable-failure";
 import { recordAuditEvent } from "@/lib/audit";
@@ -91,6 +92,7 @@ async function runInteractiveAssessmentInBackground(
   deliverableId: string,
   engagementId: string,
   ctx: DeliverableContext,
+  publishedBy: string,
 ): Promise<void> {
   const steps: ProgressUpdate[] = [];
   // CORE #164: lease-guarded writes — see lib/job-lease.ts.
@@ -110,13 +112,23 @@ async function runInteractiveAssessmentInBackground(
       const content = await generateComprehensiveReport(ctx, persistProgress);
       const fileName = `interactive_assessment-${Date.now()}.md`;
       blobPath = await uploadDeliverable(engagementId, fileName, content).catch(() => null);
-      const finished = await finishDeliverable(deliverableId, "COMPLETED", {
-        content, blobPath, progressLog: JSON.stringify(steps),
-      });
-      if (!finished) {
+      // CORE #310: publish this row and remove the one it replaces in one
+      // transaction, only now that the replacement exists. Until here the
+      // previously published assessment stayed live, so a failed generation
+      // leaves the client with what they had.
+      const finished = await completeAndPublishReplacing(
+        deliverableId,
+        { content, blobPath, progressLog: JSON.stringify(steps) },
+        { engagementId, type: INTERACTIVE_TYPE, publishedBy },
+      );
+      if (!finished.ok) {
         // Lease lost (row replaced by a newer generation, deleted or reaped).
         console.warn("[runInteractiveAssessmentInBackground][lease-lost]", deliverableId);
         if (blobPath) await deleteBlob(blobPath, engagementId).catch(() => {});
+      } else {
+        for (const replaced of finished.replacedBlobPaths) {
+          if (replaced !== blobPath) await deleteBlob(replaced, engagementId).catch(() => {});
+        }
       }
     } catch (err) {
       console.error("[runInteractiveAssessmentInBackground][error]", safeErrorFields(err));
@@ -144,8 +156,9 @@ export async function createInteractiveAssessment(
   // Interactive assessment blobs use the configured Azure or S3 backend.
   if (!isBlobStorageAvailable()) return { error: STORAGE_UNAVAILABLE_MESSAGE };
 
-  // The deliverable row below is created with `publishedAt` already set, so this
-  // makes client-visible content in one step — it is a publish, not a draft.
+  // The deliverable row below is created unpublished and becomes the published
+  // assessment, replacing the current one, when generation completes (CORE
+  // #310) — it is a publish, not a draft.
   const gate = await authorizeEngagement(engagementId, "deliverable:publish");
   if (!gate.ok) return { error: denialMessage(gate) };
 
@@ -215,12 +228,21 @@ export async function createInteractiveAssessment(
 
   // CORE #164: one live interactive generation per engagement. Under the
   // per-engagement lock (stale rows reaped first), refuse while one is RUNNING;
-  // otherwise replace the previous (terminal) row with a fresh leased RUNNING
-  // row in the same transaction, so the presentation site stays gated until
-  // this generation finishes and a live run's row is never deleted under it.
+  // otherwise create a fresh leased RUNNING row in the same transaction, so a
+  // live run's row is never deleted under it.
+  //
+  // CORE #310: the replacement is created UNPUBLISHED and the published
+  // assessment is kept; the runner swaps them atomically on COMPLETED. Only
+  // earlier terminal rows that are not the published assessment (a failed or
+  // interrupted attempt) are cleared here.
   const created = await createDeliverablesExclusive(engagementId, [INTERACTIVE_TYPE], async (tx) => {
     await tx.deliverable.deleteMany({
-      where: { engagementId, type: INTERACTIVE_TYPE, status: { not: "RUNNING" } },
+      where: {
+        engagementId,
+        type: INTERACTIVE_TYPE,
+        status: { not: "RUNNING" },
+        NOT: { status: "COMPLETED", publishedAt: { not: null } },
+      },
     });
     return tx.deliverable.create({
       data: {
@@ -229,8 +251,6 @@ export async function createInteractiveAssessment(
         title,
         status: "RUNNING",
         progressLog: "[]",
-        publishedAt: new Date(),
-        publishedBy: gate.userId,
         ...leaseClaimFields(),
       },
     });
@@ -238,7 +258,7 @@ export async function createInteractiveAssessment(
   if (!created.ok) return { error: INTERACTIVE_IN_PROGRESS_MESSAGE };
   const record = created.value;
 
-  after(() => runInteractiveAssessmentInBackground(record.id, engagementId, ctx));
+  after(() => runInteractiveAssessmentInBackground(record.id, engagementId, ctx, gate.userId));
 
   revalidatePath(`/engagements/${engagementId}`);
   return { success: true, deliverableId: record.id };

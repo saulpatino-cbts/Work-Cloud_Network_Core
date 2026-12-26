@@ -18,7 +18,8 @@ name: "200 · Build Container Images"
 # (nothing resolves to it) and Docker Hub garbage-collects it. The tag names, the
 # `latest-build.json` fields and the `cna-image-published` payload are unchanged;
 # the manifest additionally records `digests{}` so the appliances can pin by
-# digest.
+# digest, and, from catalog v2 (CORE #354), `schema_version`, `registries{}` and
+# `evidence{}`.
 #
 # Vulnerability scanning is intentionally NOT in this workflow. Docker Scout's
 # backend features require a Scout-entitled Docker identity, which the keyless
@@ -999,6 +1000,11 @@ jobs:
       # `images{}` keeps the tag form the appliances already read. `digests{}`
       # is additive (same keys, `name@sha256:…` form) so an appliance can pin
       # exactly what was scanned instead of trusting a mutable Docker Hub tag.
+      # Catalog v2 (board CORE #354, .deployment-catalog/latest-build.schema.json)
+      # adds `schema_version`, `registries{}` (Docker Hub is the source; vendor
+      # ECR/ACR appear only once a mirror has copied and re-read each digest)
+      # and `evidence{}`, which every digest here carries: the signed role
+      # annotation, SLSA v0.2 provenance and BuildKit's SPDX SBOM in the index.
       - name: Write build manifest
         id: manifest
         run: |
@@ -1018,6 +1024,7 @@ jobs:
           mkdir -p .deployment-catalog
           cat > .deployment-catalog/latest-build.json <<EOF
           {
+            "schema_version": 2,
             "sha_tag": "${SHA_TAG}",
             "commit": "${RUN_SHA}",
             "built_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
@@ -1033,6 +1040,14 @@ jobs:
               "api":      "${IMAGE}@${DIGEST_API}",
               "web":      "${IMAGE}@${DIGEST_WEB}",
               "migrator": "${IMAGE}@${DIGEST_MIGRATOR}"
+            },
+            "registries": {
+              "dockerhub": "${IMAGE}"
+            },
+            "evidence": {
+              "role_annotation": true,
+              "provenance": "slsaprovenance02",
+              "sbom": "buildkit-spdx"
             }
           }
           EOF

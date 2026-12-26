@@ -65,9 +65,10 @@ IMAGE_KEYS: tuple[str, ...] = resolve_scan_targets.IMAGE_KEYS
 RETIRED_ROLES = frozenset({"worker"})
 
 # `CLAUDE.md` contract item 2, written out: the manifest both appliances read.
-MANIFEST_TOP_LEVEL_KEYS = frozenset(
-    {"sha_tag", "commit", "built_at", "run_id", "images", "digests"}
-)
+# Catalog v1 (no `schema_version`) is what main carried before board CORE #354.
+MANIFEST_V1_KEYS = frozenset({"sha_tag", "commit", "built_at", "run_id", "images", "digests"})
+MANIFEST_TOP_LEVEL_KEYS = MANIFEST_V1_KEYS | {"schema_version", "registries", "evidence"}
+CATALOG_SCHEMA = REPO_ROOT / ".deployment-catalog" / "latest-build.schema.json"
 
 
 def tag_prefix(role: str) -> str:
@@ -158,7 +159,8 @@ class TestTheBuildManifestSchema:
 
     def test_the_committed_manifest_matches_the_same_schema(self) -> None:
         committed = json.loads(COMMITTED_MANIFEST.read_text(encoding="utf-8"))
-        assert set(committed) == MANIFEST_TOP_LEVEL_KEYS
+        # The first main publish after CORE #354 rewrites v1 as v2.
+        assert set(committed) in (MANIFEST_V1_KEYS, MANIFEST_TOP_LEVEL_KEYS)
         # A placeholder manifest before the first publish carries no digests; a
         # real one carries every role. Both are legal, nothing else is.
         for section in ("images", "digests"):
@@ -167,6 +169,18 @@ class TestTheBuildManifestSchema:
                 f"the committed manifest's `{section}` is neither empty nor the "
                 f"full role set: {sorted(keys)}"
             )
+
+    def test_the_written_manifest_is_the_v2_the_schema_describes(self, written: dict) -> None:
+        schema = json.loads(CATALOG_SCHEMA.read_text(encoding="utf-8"))
+        props = schema["properties"]
+        assert set(schema["required"]) == MANIFEST_TOP_LEVEL_KEYS == set(props)
+        assert written["schema_version"] == props["schema_version"]["const"]
+        assert set(schema["$defs"]["roles"]["required"]) == set(IMAGE_KEYS)
+        evidence = props["evidence"]["properties"]
+        assert written["evidence"] == {key: spec["const"] for key, spec in evidence.items()}
+        # Docker Hub is the only registry 200 can vouch for; a vendor registry is
+        # listed by the mirror that copied and re-read its digests, never here.
+        assert set(written["registries"]) == set(props["registries"]["required"]) == {"dockerhub"}
 
     def test_each_role_is_written_under_its_own_tag_prefix(self) -> None:
         heredoc = manifest_heredoc(step_script(BUILD_WORKFLOW, "manifest"))

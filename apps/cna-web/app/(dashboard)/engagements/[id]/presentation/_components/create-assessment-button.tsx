@@ -19,12 +19,12 @@ const FAILED_FALLBACK = "AI generation failed — the full error has been logged
 export function CreateInteractiveAssessmentButton({
   engagementId,
   existing,
-  label = "Create Interactive Assessment",
+  label,
 }: {
   engagementId: string;
   existing?: { id: string; status: string } | null;
-  /** Idle label; "Regenerate" when a published assessment exists (CORE #310). */
-  label?: string;
+  /** Idle label; "Regenerate…" when a published assessment exists (CORE #310). */
+  label: string;
 }) {
   const router = useRouter();
   const wasRunning = existing?.status === "RUNNING" || existing?.status === "QUEUED";

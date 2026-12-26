@@ -138,26 +138,30 @@ describe("createInteractiveAssessment — one live generation per engagement", (
 // removed the published row before generation started.
 type Row = Record<string, unknown> & { id: string };
 
+type Cond = { not?: unknown; in?: unknown[]; notIn?: unknown[]; lt?: Date; gt?: Date };
+
+const OPERATORS: Record<keyof Cond, (value: unknown, operand: never) => boolean> = {
+  not: (value, operand) => value !== operand,
+  in: (value, operand: unknown[]) => operand.includes(value),
+  notIn: (value, operand: unknown[]) => !operand.includes(value),
+  lt: (value, operand: Date) => value instanceof Date && value < operand,
+  gt: (value, operand: Date) => value instanceof Date && value > operand,
+};
+
+function matchesCondition(value: unknown, cond: unknown): boolean {
+  if (cond === null || typeof cond !== "object" || cond instanceof Date) return value === cond;
+  return Object.entries(cond as Cond).every(([op, operand]) =>
+    OPERATORS[op as keyof Cond](value, operand as never),
+  );
+}
+
 function matches(row: Row, where: Record<string, unknown> | undefined): boolean {
-  if (!where) return true;
-  return Object.entries(where).every(([key, cond]) => {
-    if (key === "AND") return (cond as Record<string, unknown>[]).every((w) => matches(row, w));
-    if (key === "OR") return (cond as Record<string, unknown>[]).some((w) => matches(row, w));
-    if (key === "NOT") {
-      const list = Array.isArray(cond) ? cond : [cond];
-      return list.every((w) => !matches(row, w as Record<string, unknown>));
-    }
-    const value = row[key] ?? null;
-    if (cond !== null && typeof cond === "object" && !(cond instanceof Date)) {
-      const c = cond as { not?: unknown; in?: unknown[]; notIn?: unknown[]; lt?: Date; gt?: Date };
-      if ("not" in c && value === c.not) return false;
-      if (c.in && !c.in.includes(value)) return false;
-      if (c.notIn && c.notIn.includes(value)) return false;
-      if (c.lt && !(value instanceof Date && value < c.lt)) return false;
-      if (c.gt && !(value instanceof Date && value > c.gt)) return false;
-      return true;
-    }
-    return value === cond;
+  return Object.entries(where ?? {}).every(([key, cond]) => {
+    const clauses = (Array.isArray(cond) ? cond : [cond]) as Record<string, unknown>[];
+    if (key === "AND") return clauses.every((w) => matches(row, w));
+    if (key === "OR") return clauses.some((w) => matches(row, w));
+    if (key === "NOT") return clauses.every((w) => !matches(row, w));
+    return matchesCondition(row[key] ?? null, cond);
   });
 }
 

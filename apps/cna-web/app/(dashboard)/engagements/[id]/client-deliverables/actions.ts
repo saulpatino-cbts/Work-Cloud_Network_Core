@@ -88,6 +88,31 @@ const INTERACTIVE_IN_PROGRESS_MESSAGE =
 // the row is created up front with status RUNNING and the generation is handed
 // to next/server after(). The button polls getDeliverableProgress().
 
+/**
+ * CORE #310: make a completed replacement the published assessment, then
+ * remove the replaced rows' blobs (after the commit; storage is not
+ * transactional). A lost lease publishes nothing and discards only the new blob.
+ */
+async function publishReplacement(
+  deliverableId: string,
+  engagementId: string,
+  publishedBy: string,
+  data: { content: string; blobPath: string | null; progressLog: string },
+): Promise<void> {
+  const { blobPath } = data;
+  const finished = await completeAndPublishReplacing(
+    deliverableId, data, { engagementId, type: INTERACTIVE_TYPE, publishedBy },
+  );
+  if (!finished.ok) {
+    // Lease lost (row replaced by a newer generation, deleted or reaped).
+    console.warn("[runInteractiveAssessmentInBackground][lease-lost]", deliverableId);
+    if (blobPath) await deleteBlob(blobPath, engagementId).catch(() => {});
+    return;
+  }
+  const stale = finished.replacedBlobPaths.filter((path) => path !== blobPath);
+  await Promise.all(stale.map((path) => deleteBlob(path, engagementId).catch(() => {})));
+}
+
 async function runInteractiveAssessmentInBackground(
   deliverableId: string,
   engagementId: string,
@@ -116,20 +141,9 @@ async function runInteractiveAssessmentInBackground(
       // transaction, only now that the replacement exists. Until here the
       // previously published assessment stayed live, so a failed generation
       // leaves the client with what they had.
-      const finished = await completeAndPublishReplacing(
-        deliverableId,
-        { content, blobPath, progressLog: JSON.stringify(steps) },
-        { engagementId, type: INTERACTIVE_TYPE, publishedBy },
-      );
-      if (!finished.ok) {
-        // Lease lost (row replaced by a newer generation, deleted or reaped).
-        console.warn("[runInteractiveAssessmentInBackground][lease-lost]", deliverableId);
-        if (blobPath) await deleteBlob(blobPath, engagementId).catch(() => {});
-      } else {
-        for (const replaced of finished.replacedBlobPaths) {
-          if (replaced !== blobPath) await deleteBlob(replaced, engagementId).catch(() => {});
-        }
-      }
+      await publishReplacement(deliverableId, engagementId, publishedBy, {
+        content, blobPath, progressLog: JSON.stringify(steps),
+      });
     } catch (err) {
       console.error("[runInteractiveAssessmentInBackground][error]", safeErrorFields(err));
       const msg = err instanceof Error ? err.message : String(err);

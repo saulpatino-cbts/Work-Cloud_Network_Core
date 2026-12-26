@@ -59,7 +59,11 @@ export default async function PresentationLayout({ children, params }: LayoutPro
             : "Create an interactive assessment to enable this presentation site."}
         </p>
         <div className="mt-6">
-          <CreateInteractiveAssessmentButton engagementId={id} existing={existing} />
+          <CreateInteractiveAssessmentButton
+            engagementId={id}
+            existing={existing}
+            label="Create Interactive Assessment"
+          />
         </div>
       </div>
     );

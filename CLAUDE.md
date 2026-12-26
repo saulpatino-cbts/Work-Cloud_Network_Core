@@ -166,7 +166,8 @@ or leave linked board issues open naming them — never leave one side implied.
    write-once DD-019 anchor `.cna-first-delivery.json` in the publish storage
    and exits 3 on any refusal (board CORE #350). The bundle schema
    (`bundle-manifest.json`, `schema_version` 1), the command names and exit
-   status are the contract; `cna/delivery_portal/engagement_bundle.py` and
+   status are the contract; `cna/delivery_portal/engagement_bundle.py`,
+   `bundle_extract.py` and
    `first_delivery.py` are authoritative.
 
 ## AI engine rules

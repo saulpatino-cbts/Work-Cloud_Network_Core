@@ -12,18 +12,20 @@ import pytest
 from click.testing import CliRunner
 
 from cna.cli.main import cli
+from cna.delivery_portal.bundle_extract import extract_bundle
 from cna.delivery_portal.engagement_bundle import (
     BUNDLE_MANIFEST_NAME,
     EXIT_REFUSED,
     BundleError,
-    artifact_name,
+    BundleProvenance,
+    BundleScope,
     create_bundle,
-    extract_bundle,
     sha256_file,
 )
 
 EID = "acme-20261226-0001"
 ENV = "prod"
+SCOPE = BundleScope(EID, ENV)
 
 
 @pytest.fixture
@@ -46,15 +48,15 @@ def engagement(tmp_path) -> Path:
 
 
 def _create(engagement: Path, out: Path):
-    return create_bundle(EID, ENV, engagement, out, build_sha="abc1234", cna_version="0.0.0")
+    return create_bundle(SCOPE, engagement, out, BundleProvenance("0.0.0", "abc1234"))
 
 
 class TestCreate:
     def test_round_trip_extracts_a_publishable_tree(self, engagement, tmp_path):
         bundle = _create(engagement, tmp_path / "out")
-        assert bundle.archive.name == f"{artifact_name(EID, ENV)}.tar.gz"
+        assert bundle.archive.name == f"{SCOPE.artifact_name}.tar.gz"
         dest = tmp_path / "root"
-        manifest = extract_bundle(bundle.archive, EID, ENV, dest, expected_sha256=bundle.sha256)
+        manifest = extract_bundle(bundle.archive, SCOPE, dest, bundle.sha256)
         assert manifest["build_sha"] == "abc1234"
         deliverables = json.loads((dest / EID / "deliverable_manifest.json").read_text())
         for record in deliverables["records"]:
@@ -79,7 +81,7 @@ class TestCreate:
     @pytest.mark.parametrize(("eid", "env"), [("../x", ENV), (EID, "Prod"), (EID, "")])
     def test_bad_identifiers_are_refused(self, eid, env):
         with pytest.raises(BundleError):
-            artifact_name(eid, env)
+            BundleScope(eid, env)
 
 
 def _write_archive(path: Path, members: list[tuple[tarfile.TarInfo, bytes | None]]) -> str:
@@ -146,7 +148,7 @@ class TestExtractRefusals:
         digest = _write_archive(archive, members)
         dest = tmp_path / "root"
         with pytest.raises(BundleError):
-            extract_bundle(archive, EID, ENV, dest, expected_sha256=digest)
+            extract_bundle(archive, SCOPE, dest, digest)
         assert not dest.exists()
 
     @pytest.mark.parametrize(
@@ -167,7 +169,7 @@ class TestExtractRefusals:
             [_file(BUNDLE_MANIFEST_NAME, manifest), *[_file(n, d) for n, d in files.items()]],
         )
         with pytest.raises(BundleError):
-            extract_bundle(archive, EID, env, tmp_path / "r", expected_sha256=digest)
+            extract_bundle(archive, BundleScope(EID, env), tmp_path / "r", digest)
 
     def test_tampered_content_is_refused_and_cleaned_up(self, tmp_path):
         archive = tmp_path / "b.tar.gz"
@@ -181,13 +183,13 @@ class TestExtractRefusals:
         dest = tmp_path / "root"
         dest.mkdir()
         with pytest.raises(BundleError, match="does not match"):
-            extract_bundle(archive, EID, ENV, dest, expected_sha256=digest)
+            extract_bundle(archive, SCOPE, dest, digest)
         assert list(dest.iterdir()) == []
 
     def test_a_digest_other_than_the_attested_one_is_refused(self, engagement, tmp_path):
         bundle = _create(engagement, tmp_path / "out")
         with pytest.raises(BundleError, match="attested"):
-            extract_bundle(bundle.archive, EID, ENV, tmp_path / "r", expected_sha256="0" * 64)
+            extract_bundle(bundle.archive, SCOPE, tmp_path / "r", "0" * 64)
 
     def test_a_non_empty_root_is_refused(self, engagement, tmp_path):
         bundle = _create(engagement, tmp_path / "out")
@@ -195,7 +197,7 @@ class TestExtractRefusals:
         dest.mkdir()
         (dest / "leftover").write_text("x")
         with pytest.raises(BundleError, match="empty"):
-            extract_bundle(bundle.archive, EID, ENV, dest, expected_sha256=bundle.sha256)
+            extract_bundle(bundle.archive, SCOPE, dest, bundle.sha256)
 
 
 class TestCli:

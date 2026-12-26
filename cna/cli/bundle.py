@@ -33,11 +33,18 @@ def create(engagement_id, environment, data_dir, output_dir):
     attests the archive with actions/attest-build-provenance.
     """
     from cna import __version__
-    from cna.delivery_portal.engagement_bundle import EXIT_REFUSED, BundleError, create_bundle
+    from cna.delivery_portal.engagement_bundle import (
+        EXIT_REFUSED,
+        BundleError,
+        BundleProvenance,
+        BundleScope,
+        create_bundle,
+    )
 
     try:
+        scope = BundleScope(engagement_id, environment)
         bundle = create_bundle(
-            engagement_id, environment, data_dir, output_dir, cna_version=__version__
+            scope, data_dir, output_dir, BundleProvenance(cna_version=__version__)
         )
     except BundleError as err:
         click.echo(f"✗ Bundle refused: {err}", err=True)
@@ -72,12 +79,12 @@ def extract(archive, engagement_id, environment, expected_sha256, dest):
     unexpected member, a link or device, a size limit, or any mismatch with
     bundle-manifest.json. Then run `cna publish run --data-dir <dest>`.
     """
-    from cna.delivery_portal.engagement_bundle import EXIT_REFUSED, BundleError, extract_bundle
+    from cna.delivery_portal.bundle_extract import extract_bundle
+    from cna.delivery_portal.engagement_bundle import EXIT_REFUSED, BundleError, BundleScope
 
     try:
-        manifest = extract_bundle(
-            archive, engagement_id, environment, dest, expected_sha256=expected_sha256
-        )
+        scope = BundleScope(engagement_id, environment)
+        manifest = extract_bundle(archive, scope, dest, expected_sha256)
     except BundleError as err:
         click.echo(f"✗ Bundle refused: {err}", err=True)
         sys.exit(EXIT_REFUSED)

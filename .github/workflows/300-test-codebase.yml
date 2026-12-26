@@ -601,6 +601,11 @@ jobs:
         # `migrate deploy` level shows up here, not in production.
         run: sh prisma/migrate.sh
 
+      - name: Removing LOCAL_ADMIN_PASSWORD revokes break-glass (CORE #322)
+        # Seeds a local admin and a session, re-runs the seed with the variable
+        # unset, and fails unless both are revoked.
+        run: bash ../../scripts/ci/check_break_glass_revocation.sh
+
       - name: BYO configuration epoch against real PostgreSQL (CORE #318)
         # The unit suite drives lib/ai-byo-credentials.ts against an in-memory
         # fake; only a real Postgres shows the row locks, ON CONFLICT and

@@ -18,15 +18,13 @@ required_permissions:
   # and fails on drift in either direction. Every action is read-only:
   # discovery never creates, tags or deletes anything in the assessed
   # account. Edit the code, then run the test; do not edit this list alone.
-  aws:
-    - config:DescribeComplianceByConfigRule
-    - guardduty:GetFindings
-    - guardduty:ListDetectors
-    - guardduty:ListFindings
-    - securityhub:GetFindings
-  # The security module has no Azure collector: its only discovery
-  # source is aws_security.py. The Azure network and security posture
-  # reads belong to the network module's azure_discovery.py.
+  # Empty: the module has no collector of its own (CORE #315). The unwired
+  # Security Hub / GuardDuty / Config collector was deleted after the AWS
+  # appliance withdrew its grant (AWS #151). Wire a collector first, settle
+  # its data classification, and only then ask the appliance for the grant.
+  # The AWS and Azure security-posture reads belong to the network module's
+  # aws_discovery.py and azure_discovery.py.
+  aws: []
   azure: []
 ai_recommendations_enabled: true
 framework_mappings:

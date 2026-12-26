@@ -9,6 +9,112 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **The trusted engagement bundle for portal publication (CORE #351).** An
+  appliance's `320` downloaded the bundle from its own run, which never produced
+  one, and nothing proved which workflow made it. The Core now owns the format
+  and both ends:
+  - `cna bundle create --engagement-id --environment --output-dir` writes a
+    deterministic `engagement-bundle-<engagement_id>-<environment>.tar.gz`
+    (gzip `mtime` 0, sorted members, `created_at` from `SOURCE_DATE_EPOCH` or
+    the newest source file, never the wall clock) holding `bundle-manifest.json`
+    (`schema_version` 1, `kind`, `engagement_id`, `environment`, `created_at`,
+    `cna_version`, `build_sha`, and a `path`/`sha256`/`size` list),
+    `<engagement_id>/reports/deliverable_manifest.json` marked
+    `"path_base": "engagement"` with engagement-relative paths, the optional
+    `reports/findings_report.json` and the deliverables. It reads the store's
+    own layout (working-directory-relative record paths included), refuses a
+    deliverable outside the engagement directory, refuses a record naming the
+    access record (a hard-link alias included), and refuses inputs over the
+    limits `extract` enforces. It prints one
+    JSON line with `artifact_name`, `archive`, `sha256` and `file_count`.
+  - `cna bundle extract --archive --engagement-id --environment
+    --expected-sha256 --dest` checks the digest, lists every member before
+    writing, and refuses absolute paths, `..`, backslashes, members outside
+    `<engagement_id>/`, symlinks, hard links, devices, FIFOs, duplicates,
+    unlisted files, oversize archives, and any engagement, environment,
+    schema, size or digest mismatch. It extracts only into an empty root and
+    removes what it wrote on refusal. A missing, truncated or corrupt archive
+    and a member colliding with another on disk are refusals too. Refusals
+    exit 3.
+  - `cna publish run` rebases the record paths of a manifest marked
+    `"path_base": "engagement"`, so it runs unchanged with `--data-dir <dest>`;
+    any other manifest keeps its path format.
+
+  The appliances own the plumbing: one approved producer workflow on
+  `refs/heads/main` that uploads and attests the archive, and a `320` that takes
+  the producer `run_id`, verifies the attestation, then extracts — all before
+  any cloud login (saulpatino-cbts/Work-Cloud_Network_Azure_Appliance#167,
+  saulpatino-cbts/Work-Cloud_Network_AWS_Appliance#225). `CLAUDE.md` records it
+  as contract item 6.
+
+### Changed
+
+- **DD-019 retention runs from a write-once first-delivery date (CORE #350).**
+  `cna publish run` used to anchor the 90-day window on the local access
+  record's `issued_at`, which every republish rewrote and which an appliance
+  `320` run (a fresh artifact) did not carry. The anchor is now
+  `.cna-first-delivery.json` in the publish storage, beside the deliverables
+  (`{"schema_version": 1, "engagement_id", "first_delivered_at"}`), created
+  once with create-if-absent (S3 `If-None-Match: *`; Azure
+  `upload_blob(overwrite=False)`; an S3 409 conflict is retried) and never
+  rewritten. A first delivery records it only after the portal page is
+  uploaded, so a failed publish starts no window, and retention enforcement
+  deletes everything but the marker (and refuses to delete anything while
+  the marker is missing, so a legacy delivery needs a reviewed backfill
+  first). Every publish checks it after signing is
+  prepared and before any upload (and again, with a fresh clock, right before
+  uploading), re-reads it before refusing so a concurrent first delivery is
+  adopted, and exits **3** with a
+  URL-free message when the window has closed, when the marker is unparsable,
+  names another engagement or lies more than five minutes in the future, or
+  when it is missing although the engagement was delivered before (a remote
+  `index.html` or a local access record). The access record and
+  `--record-file` gain `first_delivered_at`. Legacy deliveries use the new
+  `cna publish backfill-first-delivery`: a dry run proposes the earliest
+  trusted `--evidence` instant, refuses missing, unparsable or future evidence,
+  and `--apply` needs `--board-decision` and never overwrites; evidence
+  earlier than an existing marker is refused for a board decision. The API's own
+  publish path already anchored on its earliest, append-only
+  `PortalPublication` row and is unchanged. Appliances: `320` passes the CLI's
+  exit status through (saulpatino-cbts/Work-Cloud_Network_Azure_Appliance#166,
+  saulpatino-cbts/Work-Cloud_Network_AWS_Appliance#225); the publish identity
+  needs read on the marker, which blob read grants on Azure. On AWS it also
+  needs `s3:ListBucket` on the engagement prefix: without it a missing marker
+  reads as 403, which fails closed (exit 3), not as a first delivery. Any
+  storage failure on the marker is a sanitized exit-3 refusal, and the
+  recorded instant is taken after the portal upload, not at link issuance.
+
+### Removed
+
+- **The unwired AWS security-findings collector (CORE #315).**
+  `cna/modules/security/discovery/aws_security.py` (`AWSSecurityDiscovery`:
+  Security Hub, GuardDuty and Config findings) had no caller and never had one.
+  The AWS appliance withdrew the five actions its role script granted for it
+  (saulpatino-cbts/Work-Cloud_Network_AWS_Appliance#151), so the collector, its
+  package and its test are deleted, and `cna/modules/security/module.yaml` now
+  declares no AWS actions. The `security` module keeps its manifest, which other
+  modules depend on. `AWSRegionTopology.security_findings` stays so stored
+  topologies still load; nothing fills it. To collect security findings again,
+  wire a collector first, settle its data classification, and only then ask the
+  appliance for the grant.
+
+### Security
+
+- **Removing `LOCAL_ADMIN_PASSWORD` now revokes break-glass (CORE #322, Azure
+  #38).** `.env.example` already said "blank = feature off", but the migrator's
+  `prisma/seed-local-admin.js` only skipped when the variable was unset. A local
+  admin seeded by an earlier deploy kept its password and its sessions, so
+  removing the secret did not turn the feature off. Now a deploy with the
+  variable unset or blank clears the password hash of every local admin account
+  and deletes their sessions in one transaction, and logs a warning with the
+  counts. Where no local admin was ever seeded nothing changes. To re-enable
+  break-glass, set the secret again and redeploy. The `migrations` CI job
+  checks the revocation against PostgreSQL 16. Appliance action: none for the
+  code. Operators should know that removing the secret and running `210`
+  revokes break-glass.
+
 ### Security
 
 - **The BYO data-egress acknowledgement is bound to a recorded configuration
@@ -294,6 +400,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Regenerating the interactive assessment keeps the published one until the
+  replacement completes (CORE #310).** `createInteractiveAssessment` used to
+  delete the published assessment before generating its replacement, so a
+  failed generation (key not decryptable, acknowledgement withdrawn, provider
+  down) left the client with nothing. The replacement is now created
+  unpublished; on COMPLETED one lease-guarded transaction
+  (`completeAndPublishReplacing` in `lib/job-lease.ts`) publishes it and deletes
+  the previous rows, and their blobs are removed after the commit. A failed or
+  lost-lease generation changes nothing published, and neither does a
+  replacement with failed sections: the orchestrator turns a provider outage
+  into placeholder sections rather than an error, so when a published
+  assessment exists such a replacement is marked FAILED instead
+  (`lib/interactive-assessment-publish.ts`). The client deliverables page
+  and the presentation gate now select the published, completed assessment
+  first, and the client deliverables page offers **Regenerate** next to a
+  published assessment, so regenerating no longer means delete-then-create.
+  It also shows a running or failed first generation instead of "No
+  interactive assessment created".
+
 - **Web: one live discovery job per credential, Cancel, and deliverables that cannot
   spin forever (CORE #164 / CORE T-706, part 2).** Starting discovery takes a per-credential
   advisory lock, expires a dead job (no heartbeat for 3 minutes, or QUEUED for 3
@@ -471,6 +596,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   value still decrypts once the old key is dropped. Same opt-in
   (`CNA_PG_INTEGRATION=1`) and disposable-loopback-database guard as the BYO
   epoch test.
+
+- **The client portal panel flags a link a key switch has invalidated (CORE #308).**
+  Portal tokens are signed only with a key derived from the current
+  `CREDENTIAL_ENCRYPTION_KEY`, so after a switch every outstanding link fails
+  verification while the panel kept saying "Portal live". Each new
+  `PortalAccessToken` row now records `signingKeyId`, a non-secret 16-hex HKDF
+  fingerprint of the signing key (migration `20261226000022`), and the panel
+  shows "Republish needed" when the live link's signer differs from the current
+  key. The fingerprint lives on the token row, not `PortalPublication`: the web
+  tier holds the key and writes the token; the API, which writes the
+  publication row, never sees it. Links issued before this release have no
+  signer record and are not flagged.
 
 - **`cna publish run --expires-at <RFC 3339>` and `--record-file <path>`: one real
   expiry per publication (CORE #317, for AWS #165 / Azure #148).** Before, the CLI

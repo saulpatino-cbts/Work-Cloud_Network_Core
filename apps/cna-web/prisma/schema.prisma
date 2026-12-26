@@ -513,6 +513,11 @@ model PortalAccessToken {
   /// record of each exchange is the `portal.access.use` audit event.
   lastUsedAt   DateTime?
   useCount     Int       @default(0)
+  /// Non-secret fingerprint of the key that signed the token
+  /// (`portalSigningKeyId()` in lib/portal-token.ts). Lets the publish panel
+  /// flag a link a key switch has invalidated (board CORE #308). NULL for
+  /// tokens issued before the column existed: signer unknown.
+  signingKeyId String?
 
   engagement Engagement @relation(fields: [engagementId], references: [id], onDelete: Cascade)
 

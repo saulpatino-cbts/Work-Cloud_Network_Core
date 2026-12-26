@@ -712,8 +712,8 @@ def test_the_permission_guard_notices_a_doctored_manifest():
     Both directions of drift must be reported, because both are what went wrong:
     the old manifests named actions nobody called *and* omitted ones they did.
     """
-    derived = derive_aws_actions(sorted((_MODULE_LAYER / "security").rglob("*.py")))
-    assert derived, "the security module should call at least one AWS operation"
+    derived = derive_aws_actions(sorted((_MODULE_LAYER / "network").rglob("*.py")))
+    assert derived, "the network module should call at least one AWS operation"
     assert compare_permissions(derived, derived) == []
 
     dropped = sorted(derived)[0]

@@ -21,7 +21,9 @@ as one small JSON object (:data:`MARKER_NAME`). ``cna publish run`` owns it:
   never silently replaced by "now"; ``cna publish backfill-first-delivery``
   proposes one from trusted evidence for review.
 * Retention enforcement deletes everything except the marker, so an expired
-  engagement cannot be republished into a fresh window.
+  engagement cannot be republished into a fresh window, and refuses to delete
+  anything while the marker is missing: a legacy delivery's last evidence
+  (its portal page) is never removed before a reviewed backfill exists.
 * On S3 a missing object must read as 404, so the publish identity needs
   ``s3:ListBucket`` on the prefix. Any storage failure (a 403 included) is a
   refusal, never "absent".
@@ -179,9 +181,12 @@ def record_first_delivery(
     anchor = floor_to_second(delivered_at)
     if create_marker(storage, engagement_id, anchor):
         return anchor
-    winner = read_anchor(storage, engagement_id, datetime.now(UTC))
+    now = datetime.now(UTC)
+    winner = read_anchor(storage, engagement_id, now)
     if winner is None:
         raise FirstDeliveryError("first-delivery record vanished during creation")
+    # The winner may be a concurrent backfill whose window has already closed.
+    check_window(engagement_id, winner, now)
     return winner
 
 

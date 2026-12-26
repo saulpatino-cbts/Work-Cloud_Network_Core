@@ -21,7 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `upload_blob(overwrite=False)`; an S3 409 conflict is retried) and never
   rewritten. A first delivery records it only after the portal page is
   uploaded, so a failed publish starts no window, and retention enforcement
-  deletes everything but the marker. Every publish checks it after signing is
+  deletes everything but the marker (and refuses to delete anything while
+  the marker is missing, so a legacy delivery needs a reviewed backfill
+  first). Every publish checks it after signing is
   prepared and before any upload (and again, with a fresh clock, right before
   uploading), re-reads it before refusing so a concurrent first delivery is
   adopted, and exits **3** with a

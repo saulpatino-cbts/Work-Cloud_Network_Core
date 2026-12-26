@@ -708,10 +708,17 @@ class TestCheckFirstDelivery:
         with pytest.raises(FirstDeliveryError, match="different engagement"):
             record_first_delivery(storage, ENGAGEMENT_ID, T0)
 
+    def test_an_expired_race_winner_is_refused(self):
+        # A concurrent backfill recorded a date whose window has already closed.
+        storage = MemoryStorage(appears=marker_body(ENGAGEMENT_ID, T0 - timedelta(days=200)))
+        with pytest.raises(FirstDeliveryError, match="closed"):
+            record_first_delivery(storage, ENGAGEMENT_ID, T0)
+
     def test_a_lost_creation_race_adopts_the_winner(self):
-        winner = T0 - timedelta(seconds=3)
+        now = datetime.now(UTC).replace(microsecond=0)
+        winner = now - timedelta(seconds=3)
         storage = MemoryStorage(appears=marker_body(ENGAGEMENT_ID, winner))
-        assert record_first_delivery(storage, ENGAGEMENT_ID, T0) == winner
+        assert record_first_delivery(storage, ENGAGEMENT_ID, now) == winner
 
 
 class TestProposeBackfill:
@@ -878,7 +885,8 @@ class TestStorageEdges:
     def test_retention_enforcement_keeps_the_marker(self):
         from cna.delivery_portal.retention_engine import RetentionEngine
 
-        deployer = SimpleNamespace(delete_prefix=lambda **kw: kw, delete_blobs=lambda **kw: kw)
+        recorded = marker_body(ENGAGEMENT_ID, T0)
+        deployer = SimpleNamespace(read_object=lambda _name: recorded)
         seen = {}
         deployer.delete_prefix = lambda **kw: seen.setdefault("aws", kw)
         deployer.delete_blobs = lambda **kw: seen.setdefault("azure", kw)

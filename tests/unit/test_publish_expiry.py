@@ -703,6 +703,11 @@ class TestCheckFirstDelivery:
         with pytest.raises(FirstDeliveryError):
             check_first_delivery(storage, ENGAGEMENT_ID, delivered_before=False, now=T0)
 
+    def test_an_untrustworthy_race_winner_is_refused(self):
+        storage = MemoryStorage(appears=marker_body("other-engagement", T0))
+        with pytest.raises(FirstDeliveryError, match="different engagement"):
+            record_first_delivery(storage, ENGAGEMENT_ID, T0)
+
     def test_a_lost_creation_race_adopts_the_winner(self):
         winner = T0 - timedelta(seconds=3)
         storage = MemoryStorage(appears=marker_body(ENGAGEMENT_ID, winner))
@@ -747,6 +752,38 @@ class TestPublishRunFirstDelivery:
             result = _publish(tmp_path, "--cloud", "aws", "--bucket", "bucket")
         assert result.exit_code == 1
         assert f"{ENGAGEMENT_ID}/{MARKER_NAME}" not in client.uploaded
+
+    def test_a_denied_marker_read_is_a_refusal_not_a_first_delivery(self, tmp_path, fake_store):
+        from botocore.exceptions import ClientError
+
+        client = FakeS3Client()
+
+        def denied(**_kwargs):
+            raise ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject")
+
+        client.get_object = denied
+        with patch.object(S3Deployer, "_make_client", return_value=client):
+            result = _publish(tmp_path, "--cloud", "aws", "--bucket", "bucket")
+        assert result.exit_code == EXIT_REFUSED
+        assert "ClientError" in result.output
+        assert client.uploaded == {}
+
+    def test_the_anchor_is_the_instant_after_the_portal_upload(self, tmp_path, fake_store):
+        client = FakeS3Client()
+        real_upload = client.upload_file
+        uploaded_at = {}
+
+        def stamp(filename, bucket, key, **kwargs):
+            real_upload(filename, bucket, key, **kwargs)
+            if key.endswith("index.html"):
+                uploaded_at["t"] = datetime.now(UTC).replace(microsecond=0)
+
+        client.upload_file = stamp
+        with patch.object(S3Deployer, "_make_client", return_value=client):
+            result = _publish(tmp_path, "--cloud", "aws", "--bucket", "bucket")
+        assert result.exit_code == 0, result.output
+        marker = json.loads(client.uploaded[f"{ENGAGEMENT_ID}/{MARKER_NAME}"])
+        assert parse_rfc3339(marker["first_delivered_at"]) >= uploaded_at["t"]
 
     def test_a_dateless_local_access_record_still_counts_as_delivered(self, tmp_path, fake_store):
         fake_store.access_record = {"engagement_id": ENGAGEMENT_ID}

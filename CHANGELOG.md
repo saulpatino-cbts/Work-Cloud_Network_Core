@@ -40,7 +40,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   saulpatino-cbts/Work-Cloud_Network_AWS_Appliance#225); the publish identity
   needs read on the marker, which blob read grants on Azure. On AWS it also
   needs `s3:ListBucket` on the engagement prefix: without it a missing marker
-  reads as 403, which fails closed (exit 3), not as a first delivery.
+  reads as 403, which fails closed (exit 3), not as a first delivery. Any
+  storage failure on the marker is a sanitized exit-3 refusal, and the
+  recorded instant is taken after the portal upload, not at link issuance.
 
 ### Removed
 

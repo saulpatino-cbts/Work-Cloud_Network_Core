@@ -23,7 +23,8 @@ as one small JSON object (:data:`MARKER_NAME`). ``cna publish run`` owns it:
 * Retention enforcement deletes everything except the marker, so an expired
   engagement cannot be republished into a fresh window.
 * On S3 a missing object must read as 404, so the publish identity needs
-  ``s3:ListBucket`` on the prefix; a 403 fails closed.
+  ``s3:ListBucket`` on the prefix. Any storage failure (a 403 included) is a
+  refusal, never "absent".
 
 Refusal messages carry no URL, so an appliance's ``320`` can print them as-is
 and fail closed on the non-zero exit status.
@@ -32,11 +33,14 @@ and fail closed on the non-zero exit status.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Protocol
+from typing import Protocol, TypeVar
 
 from cna.delivery_portal.access_manager import InvalidExpiryError, floor_to_second, parse_rfc3339
+
+_T = TypeVar("_T")
 
 #: The marker object, stored next to the deliverables (S3 prefix / Azure container).
 MARKER_NAME = ".cna-first-delivery.json"
@@ -109,9 +113,34 @@ def check_window(engagement_id: str, anchor: datetime, now: datetime | None = No
         )
 
 
-def _read_anchor(storage: AnchorStorage, engagement_id: str, now: datetime) -> datetime | None:
-    body = storage.read_object(MARKER_NAME)
+def _storage(call: Callable[..., _T], *args: object) -> _T:
+    """Run one storage call; any provider failure becomes a sanitized refusal.
+
+    A denied or failed read is never taken as "absent": that would start a
+    fresh window. Only the exception class is reported, never its message,
+    which can carry a signed URL.
+    """
+    try:
+        return call(*args)
+    except FirstDeliveryError:
+        raise
+    except Exception as err:  # noqa: BLE001 - every SDK failure must fail closed
+        raise FirstDeliveryError(
+            f"the first-delivery record could not be accessed ({type(err).__name__}); "
+            "check the publish identity's read, list and write permissions"
+        ) from None
+
+
+def read_anchor(storage: AnchorStorage, engagement_id: str, now: datetime) -> datetime | None:
+    body = _storage(storage.read_object, MARKER_NAME)
     return None if body is None else parse_marker(engagement_id, body, now)
+
+
+def create_marker(storage: AnchorStorage, engagement_id: str, anchor: datetime) -> bool:
+    """Create the marker if absent; False when one already exists."""
+    return _storage(
+        storage.create_object_if_absent, MARKER_NAME, marker_body(engagement_id, anchor)
+    )
 
 
 def check_first_delivery(
@@ -128,10 +157,10 @@ def check_first_delivery(
     Refuses before any upload; writes nothing.
     """
     now = (now or datetime.now(UTC)).astimezone(UTC)
-    anchor = _read_anchor(storage, engagement_id, now)
-    if anchor is None and (delivered_before or storage.object_exists(PORTAL_PAGE_NAME)):
+    anchor = read_anchor(storage, engagement_id, now)
+    if anchor is None and (delivered_before or _storage(storage.object_exists, PORTAL_PAGE_NAME)):
         # Another publish may have recorded its anchor after our first read.
-        anchor = _read_anchor(storage, engagement_id, now)
+        anchor = read_anchor(storage, engagement_id, now)
         if anchor is None:
             raise FirstDeliveryError(
                 f"Engagement {engagement_id} was delivered before but has no first-delivery "
@@ -148,9 +177,9 @@ def record_first_delivery(
 ) -> datetime:
     """Record the anchor after a first delivery; a lost race adopts the winner."""
     anchor = floor_to_second(delivered_at)
-    if storage.create_object_if_absent(MARKER_NAME, marker_body(engagement_id, anchor)):
+    if create_marker(storage, engagement_id, anchor):
         return anchor
-    winner = _read_anchor(storage, engagement_id, datetime.now(UTC))
+    winner = read_anchor(storage, engagement_id, datetime.now(UTC))
     if winner is None:
         raise FirstDeliveryError("first-delivery record vanished during creation")
     return winner

@@ -263,7 +263,7 @@ def run(  # noqa: PLR0913, PLR0915
 
     # Only a delivered portal starts the window: record the anchor now.
     access_record.first_delivered_at = _record_retention(
-        anchor_storage, engagement_id, anchor, issued_at
+        anchor_storage, engagement_id, anchor, datetime.now(UTC)
     )
 
     # Store access record (metadata only, no URL)
@@ -329,7 +329,9 @@ def _check_retention(storage, engagement_id: str, delivered_before: bool) -> dat
 
 
 def _record_retention(storage, engagement_id: str, anchor, delivered_at: datetime) -> str:
+    """Record a first delivery's anchor; ``delivered_at`` is taken after the portal upload."""
     from cna.delivery_portal.first_delivery import (
+        EXIT_REFUSED,
         FirstDeliveryError,
         format_instant,
         record_first_delivery,
@@ -341,7 +343,7 @@ def _record_retention(storage, engagement_id: str, anchor, delivered_at: datetim
         except FirstDeliveryError as err:
             # The portal exists; the next publish will require a reviewed backfill.
             click.echo(f"✗ Retention: the first-delivery record was not written: {err}", err=True)
-            sys.exit(1)
+            sys.exit(EXIT_REFUSED)
     return format_instant(anchor)
 
 
@@ -397,12 +399,11 @@ def backfill_first_delivery(evidence, board_decision, apply, **target):
     from cna.core.persistence import EngagementStore
     from cna.delivery_portal.first_delivery import (
         EXIT_REFUSED,
-        MARKER_NAME,
         FirstDeliveryError,
+        create_marker,
         format_instant,
-        marker_body,
-        parse_marker,
         propose_backfill,
+        read_anchor,
     )
 
     if apply and not board_decision:
@@ -416,10 +417,10 @@ def backfill_first_delivery(evidence, board_decision, apply, **target):
         items.append(local)
     deployer = _anchor_storage(target)
 
+    created = False
     try:
-        existing = deployer.read_object(MARKER_NAME)
-        if existing is not None:
-            anchor = parse_marker(engagement_id, existing, datetime.now(UTC))
+        anchor = read_anchor(deployer, engagement_id, datetime.now(UTC))
+        if anchor is not None:
             if items and propose_backfill(items).proposed < anchor:
                 raise FirstDeliveryError(
                     "evidence predates the recorded first delivery; resolve on the board"
@@ -427,6 +428,8 @@ def backfill_first_delivery(evidence, board_decision, apply, **target):
             click.echo(f"✓ First delivery already recorded: {format_instant(anchor)}. Unchanged.")
             return
         proposal = propose_backfill(items)
+        if apply:
+            created = create_marker(deployer, engagement_id, proposal.proposed)
     except FirstDeliveryError as err:
         click.echo(f"✗ Backfill refused: {err}", err=True)
         sys.exit(EXIT_REFUSED)
@@ -438,7 +441,7 @@ def backfill_first_delivery(evidence, board_decision, apply, **target):
             "   Dry run. Review, record the decision on the board, then re-run with --apply."
         )
         return
-    if deployer.create_object_if_absent(MARKER_NAME, marker_body(engagement_id, proposal.proposed)):
+    if created:
         click.echo(f"✅ Recorded (board decision: {board_decision}).")
     else:
         click.echo("✗ A first-delivery record appeared meanwhile; nothing written.", err=True)

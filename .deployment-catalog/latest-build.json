@@ -1,18 +1,28 @@
 {
-  "sha_tag": "sha-09bb692",
-  "commit": "09bb692894b78b43e5572923c536c1ed444da5af",
-  "built_at": "2026-12-26T21:12:36Z",
-  "run_id": "52008778410",
+  "schema_version": 2,
+  "sha_tag": "sha-a212e59",
+  "commit": "a212e59cc9e5f5edb6455bdca26e7898ff5da1ed",
+  "built_at": "2026-12-26T21:27:05Z",
+  "run_id": "52010197405",
   "images": {
-    "cli":      "docker.io/hybridcloudworks/cna:sha-09bb692",
-    "api":      "docker.io/hybridcloudworks/cna:api-sha-09bb692",
-    "web":      "docker.io/hybridcloudworks/cna:web-sha-09bb692",
-    "migrator": "docker.io/hybridcloudworks/cna:migrator-sha-09bb692"
+    "cli":      "docker.io/hybridcloudworks/cna:sha-a212e59",
+    "api":      "docker.io/hybridcloudworks/cna:api-sha-a212e59",
+    "web":      "docker.io/hybridcloudworks/cna:web-sha-a212e59",
+    "migrator": "docker.io/hybridcloudworks/cna:migrator-sha-a212e59"
   },
   "digests": {
-    "cli":      "docker.io/hybridcloudworks/cna@sha256:ae8c5961861c4f6999b42bab09373c1fae7239e3d33e2b8c2ed5adf7f32b87ad",
-    "api":      "docker.io/hybridcloudworks/cna@sha256:d933224bee2360846cbb9ce61f1400e5732e3abcd7a7f68564d3e9e38c662527",
-    "web":      "docker.io/hybridcloudworks/cna@sha256:887f4bc37acc72ea31284053cf9ee1c6af2813547024a7747742ed870d189f15",
-    "migrator": "docker.io/hybridcloudworks/cna@sha256:cbc4cf33a004fe355667813f06bf83c2252d8fb57880a2365a6a9180dc0faaa0"
+    "cli":      "docker.io/hybridcloudworks/cna@sha256:1988b70e34267ad20e00effdb84be62f72b890c209c265a5adc540c09cefa748",
+    "api":      "docker.io/hybridcloudworks/cna@sha256:c843fbcd07a566a7f903fea67f29a631f7609ddbd6127906854cd02a7395412c",
+    "web":      "docker.io/hybridcloudworks/cna@sha256:201c56f75dd88c11bd04adde6c0bfba017e4f78b3334d6ec4e164ed5364a0640",
+    "migrator": "docker.io/hybridcloudworks/cna@sha256:972ed71cbacf208dbddbdfaf8ab45a0c898ced55f962320c1f5dd2ff7043bdda"
+  },
+  "registries": {
+    "dockerhub": "docker.io/hybridcloudworks/cna"
+  },
+  "evidence": {
+    "role_annotation": true,
+    "provenance": "slsaprovenance02",
+    "sbom": "buildkit-spdx",
+    "signature_storage": "oci-referrers"
   }
 }

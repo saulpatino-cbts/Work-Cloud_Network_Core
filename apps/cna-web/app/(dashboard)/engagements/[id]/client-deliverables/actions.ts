@@ -14,10 +14,11 @@ import {
 import { sanitizeBackendDetail } from "@/lib/summarize-error";
 import { apiHeaders } from "@/lib/api-client";
 import {
-  DELETE_LIVE_GENERATION_MESSAGE, completeAndPublishReplacing, createDeliverablesExclusive, deletableWhere,
+  DELETE_LIVE_GENERATION_MESSAGE, createDeliverablesExclusive, deletableWhere,
   discardBlobUnlessReferenced, finishDeliverable, isLiveGeneration, leaseClaimFields, withDeliverableHeartbeat,
   writeIfOwned,
 } from "@/lib/job-lease";
+import { keptPublishedOverIncompleteReplacement, publishReplacement } from "@/lib/interactive-assessment-publish";
 import { FATAL_STEP_ID } from "@/lib/deliverable-failure";
 import { recordAuditEvent } from "@/lib/audit";
 import { checkRateLimit } from "@/lib/rate-limit";
@@ -88,31 +89,6 @@ const INTERACTIVE_IN_PROGRESS_MESSAGE =
 // the row is created up front with status RUNNING and the generation is handed
 // to next/server after(). The button polls getDeliverableProgress().
 
-/**
- * CORE #310: make a completed replacement the published assessment, then
- * remove the replaced rows' blobs (after the commit; storage is not
- * transactional). A lost lease publishes nothing and discards only the new blob.
- */
-async function publishReplacement(
-  deliverableId: string,
-  engagementId: string,
-  publishedBy: string,
-  data: { content: string; blobPath: string | null; progressLog: string },
-): Promise<void> {
-  const { blobPath } = data;
-  const finished = await completeAndPublishReplacing(
-    deliverableId, data, { engagementId, type: INTERACTIVE_TYPE, publishedBy },
-  );
-  if (!finished.ok) {
-    // Lease lost (row replaced by a newer generation, deleted or reaped).
-    console.warn("[runInteractiveAssessmentInBackground][lease-lost]", deliverableId);
-    if (blobPath) await deleteBlob(blobPath, engagementId).catch(() => {});
-    return;
-  }
-  const stale = finished.replacedBlobPaths.filter((path) => path !== blobPath);
-  await Promise.all(stale.map((path) => deleteBlob(path, engagementId).catch(() => {})));
-}
-
 async function runInteractiveAssessmentInBackground(
   deliverableId: string,
   engagementId: string,
@@ -135,6 +111,7 @@ async function runInteractiveAssessmentInBackground(
     let blobPath: string | null = null;
     try {
       const content = await generateComprehensiveReport(ctx, persistProgress);
+      if (await keptPublishedOverIncompleteReplacement(deliverableId, engagementId, steps)) return;
       const fileName = `interactive_assessment-${Date.now()}.md`;
       blobPath = await uploadDeliverable(engagementId, fileName, content).catch(() => null);
       // CORE #310: publish this row and remove the one it replaces in one

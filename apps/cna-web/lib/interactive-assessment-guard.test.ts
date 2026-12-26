@@ -180,6 +180,7 @@ describe("regeneration keeps the published assessment until its replacement comp
     ];
     type Args = { where?: Record<string, unknown>; data?: Record<string, unknown> };
     mocks.findMany.mockImplementation(async ({ where }: Args) => table.filter((r) => matches(r, where)));
+    mocks.findFirst.mockImplementation(async ({ where }: Args) => table.find((r) => matches(r, where)) ?? null);
     mocks.create.mockImplementation(async ({ data }: Args) => {
       const row = { id: "ia-new", publishedAt: null, blobPath: null, updatedAt: new Date(), ...data } as Row;
       table.push(row);
@@ -216,6 +217,24 @@ describe("regeneration keeps the published assessment until its replacement comp
     });
     expect(table.find((r) => r.id === "ia-new")).toMatchObject({ status: "FAILED", publishedAt: null });
     expect(mocks.deleteBlob).not.toHaveBeenCalledWith(PUBLISHED_BLOB, "eng-1");
+  });
+
+  it("a provider outage the orchestrator turns into placeholders does not displace it", async () => {
+    // generateComprehensiveReport resolves with placeholder sections when every
+    // AI call fails; its progress callback is the only signal (CORE #310 review).
+    mocks.generate.mockImplementation(async (_ctx: unknown, onProgress: (u: object) => Promise<void>) => {
+      await onProgress({ stepId: "s1", label: "Identity", status: "failed" });
+      await onProgress({ stepId: "executive", label: "Executive Summary", status: "failed" });
+      return "# placeholders";
+    });
+    await regenerate();
+    expect(table.find((r) => r.id === "ia-published")).toMatchObject({
+      status: "COMPLETED", publishedAt: expect.any(Date), blobPath: PUBLISHED_BLOB,
+    });
+    expect(table.find((r) => r.id === "ia-new")).toMatchObject({ status: "FAILED", publishedAt: null });
+    expect(String(table.find((r) => r.id === "ia-new")!.progressLog)).toContain("2 section(s) failed");
+    expect(mocks.upload).not.toHaveBeenCalled();
+    expect(mocks.deleteBlob).not.toHaveBeenCalled();
   });
 
   it("a completed regeneration replaces it in one transaction, then removes the old blob", async () => {

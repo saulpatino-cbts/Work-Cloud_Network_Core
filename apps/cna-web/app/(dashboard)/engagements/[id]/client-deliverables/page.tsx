@@ -5,7 +5,10 @@ import Link from "next/link";
 import { deleteDeliverableFromPortal, deleteDocument } from "./actions";
 import { ConfirmSubmitButton } from "@/components/ui/confirm-submit-button";
 import { PortalPublishPanel } from "./portal-publish-panel";
-import { CreateInteractiveAssessmentButton } from "../presentation/_components/create-assessment-button";
+import {
+  InteractiveAssessmentEmptyState,
+  RegenerateInteractiveAssessment,
+} from "./interactive-assessment-status";
 import { isBlobStorageAvailable, isPortalPublishingAvailable } from "@/lib/storage";
 
 interface PageProps {
@@ -205,50 +208,18 @@ export default async function ClientDeliverablesPage({ params }: PageProps) {
             </div>
           </div>
         ) : (
-          <div className="glass flex items-center justify-between gap-4 p-5">
-            <div>
-              <p className="font-medium text-navy-400 dark:text-navy-300">No interactive assessment created</p>
-              <p className="mt-0.5 text-sm text-navy-500">
-                {storageAvailable
-                  ? "Generate one to enable the presentation site and share it with clients."
-                  : "Not available on this appliance — the interactive assessment needs file storage, which is not configured for this deployment yet."}
-              </p>
-            </div>
-            {storageAvailable && (
-              <Link
-                href={`/engagements/${id}/presentation`}
-                className="flex shrink-0 items-center gap-1.5 rounded-lg border border-teal-700/50 px-4 py-2 text-sm font-semibold text-teal-700 dark:text-teal-400 transition-colors hover:bg-teal-50 dark:hover:bg-teal-900/20"
-              >
-                Create →
-              </Link>
-            )}
-          </div>
+          <InteractiveAssessmentEmptyState
+            engagementId={id}
+            storageAvailable={storageAvailable}
+            unpublished={interactiveReplacement}
+          />
         )}
-        {/* CORE #310: regenerating keeps the published assessment live until the
-            replacement completes, so offer it here instead of delete-then-create. */}
         {interactiveAssessment && storageAvailable && (
-          <div className="glass flex flex-col gap-2 p-4">
-            <p className="text-xs text-navy-500">
-              Regenerating keeps the published assessment live until the new one finishes; a
-              failed generation leaves it unchanged.
-            </p>
-            {interactiveReplacement?.status === "FAILED" && (
-              <p role="alert" className="text-xs text-red-600 dark:text-red-400">
-                The last regeneration failed; the published assessment above is unchanged.
-                Regenerate to try again.
-              </p>
-            )}
-            <CreateInteractiveAssessmentButton
-              key={interactiveAssessment.id}
-              engagementId={id}
-              existing={
-                interactiveReplacement
-                  ? { id: interactiveReplacement.id, status: interactiveReplacement.status }
-                  : null
-              }
-              label="Regenerate interactive assessment"
-            />
-          </div>
+          <RegenerateInteractiveAssessment
+            engagementId={id}
+            publishedId={interactiveAssessment.id}
+            unpublished={interactiveReplacement}
+          />
         )}
       </section>
 

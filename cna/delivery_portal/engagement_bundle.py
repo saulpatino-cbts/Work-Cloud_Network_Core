@@ -232,6 +232,7 @@ def _collect_members(scope: BundleScope, eng_dir: Path) -> _Members:
     manifest_path = eng_dir / DELIVERABLE_MANIFEST_NAME
     if not manifest_path.is_file():
         raise BundleError("no deliverable manifest; run `cna report generate` first")
+    _relative_inside(manifest_path, eng_dir)  # refuses a symlinked reports/ outside
     deliverables = json.loads(manifest_path.read_text("utf-8"))
     if deliverables.get("engagement_id") != scope.engagement_id:
         raise BundleError("the deliverable manifest names a different engagement")
@@ -253,8 +254,12 @@ def _collect_members(scope: BundleScope, eng_dir: Path) -> _Members:
     bundled = {**deliverables, PATH_BASE_KEY: PATH_BASE_ENGAGEMENT, "records": rewritten}
     members.files[f"{prefix}/{DELIVERABLE_MANIFEST_NAME}"] = _json_bytes(bundled)
     findings = eng_dir / FINDINGS_REPORT_NAME
-    if findings.is_file() and not findings.is_symlink():
-        members.add(f"{prefix}/{FINDINGS_REPORT_NAME}", findings)
+    if findings.exists() or findings.is_symlink():
+        # The same containment and access-record checks every deliverable gets.
+        _relative_inside(findings, eng_dir)
+        if _is_access_record(findings, eng_dir):
+            raise BundleError("the findings report is the access record")
+        members.add(f"{prefix}/{FINDINGS_REPORT_NAME}", findings.resolve())
     return members
 
 

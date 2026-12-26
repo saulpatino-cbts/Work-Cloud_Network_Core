@@ -129,6 +129,23 @@ class TestCreate:
         with pytest.raises(BundleError, match="different engagement"):
             _create(engagement, tmp_path / "out")
 
+    @pytest.mark.parametrize("alias", ["symlinked-reports-dir", "hardlinked-access-record"])
+    def test_the_findings_report_gets_the_deliverable_checks(self, engagement, tmp_path, alias):
+        eng = engagement / EID
+        findings = eng / "reports" / "findings_report.json"
+        if alias == "hardlinked-access-record":
+            findings.unlink()
+            os.link(eng / "access_record.json", findings)
+        else:
+            outside = tmp_path / "outside-reports"
+            (eng / "reports").rename(outside)
+            try:
+                (eng / "reports").symlink_to(outside, target_is_directory=True)
+            except OSError:
+                pytest.skip("creating symlinks needs a privilege this host lacks")
+        with pytest.raises(BundleError):
+            _create(engagement, tmp_path / "out")
+
     def test_creation_applies_the_extraction_limits(self, engagement, tmp_path, monkeypatch):
         monkeypatch.setattr(engagement_bundle, "MAX_MEMBERS", 3)
         with pytest.raises(BundleError, match="limits"):

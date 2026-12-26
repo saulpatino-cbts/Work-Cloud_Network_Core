@@ -179,6 +179,22 @@ or leave linked board issues open naming them — never leave one side implied.
    not repositories: the count was once documented as four (each appliance
    counted once), and the AWS appliance's `320` pin then sat unnoticed in a
    job's `env` and drifted a release behind while every guard stayed green.
+6. **Portal publication inputs (`320`).** The engagement bundle is
+   `engagement-bundle-<engagement_id>-<environment>.tar.gz` from `cna bundle
+   create`, run by one approved producer workflow on `refs/heads/main` in each
+   appliance, uploaded as the artifact of that name and attested with
+   `actions/attest-build-provenance`. `320` takes the producer `run_id`,
+   downloads only from that run, runs `gh attestation verify --signer-workflow
+   … --source-ref refs/heads/main`, then `cna bundle extract --expected-sha256`
+   before any cloud login (board CORE #351). `cna publish run` then reads the
+   write-once DD-019 anchor `.cna-first-delivery.json` in the publish storage
+   and exits 3 on any refusal (board CORE #350). The bundle schema
+   (`bundle-manifest.json`, `schema_version` 1; the deliverable manifest at
+   `<engagement_id>/reports/deliverable_manifest.json`, marked
+   `"path_base": "engagement"`), the command names and exit status are the
+   contract; `cna/delivery_portal/engagement_bundle.py`,
+   `bundle_extract.py` and
+   `first_delivery.py` are authoritative.
 
 ## AI engine rules
 

@@ -205,6 +205,16 @@ RUN chown -R nextjs:nodejs ./node_modules/.prisma ./node_modules/@prisma
 COPY --from=builder /app/lib/crypto.ts /app/lib/credential-reencrypt.ts ./credential-tools/lib/
 COPY --from=builder /app/scripts/reencrypt-credentials.mjs ./credential-tools/scripts/
 
+# Legacy provider error text scrub (CORE #324), a one-off data job the owner
+# schedules after a database backup, with the web container's env:
+#   node provider-text-tools/scripts/scrub-legacy-provider-text.mjs           (dry run)
+#   node provider-text-tools/scripts/scrub-legacy-provider-text.mjs --apply   (rewrite)
+# It rewrites stored legacy text with exactly the redaction the pages already
+# apply, so it ships those very modules: the scrub module's runtime import
+# closure, pinned by lib/legacy-provider-text-scrub.test.ts. Root-owned.
+COPY --from=builder /app/lib/legacy-provider-text-scrub.ts /app/lib/legacy-provider-text-values.ts /app/lib/discovery-block.ts /app/lib/discovery-job-display.ts /app/lib/summarize-error.ts /app/lib/aws-refusal-messages.ts /app/lib/aws-auth-mode.ts /app/lib/azure-discovery-permissions.ts ./provider-text-tools/lib/
+COPY --from=builder /app/scripts/scrub-legacy-provider-text.mjs ./provider-text-tools/scripts/
+
 # Commit the image was built from (200-build-images passes github.sha). The web
 # tier compares it with the newest published build (Admin → Updates); empty
 # for local builds, which report the running build as unknown.

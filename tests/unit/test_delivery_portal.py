@@ -32,6 +32,7 @@ from cna.delivery_portal.access_manager import (
     AccessManager,
     AccessRecord,
 )
+from cna.delivery_portal.first_delivery import MARKER_NAME, FirstDeliveryError, marker_body
 from cna.delivery_portal.portal_generator import PortalEntry, PortalGenerator
 from cna.delivery_portal.retention_engine import RetentionEngine, RetentionExpiredError
 from cna.report_engine.deliverable_manifest import DeliverableManifest, DeliverableRecord
@@ -304,15 +305,31 @@ class TestRetentionEngine:
         expiry = RetentionEngine.retention_expiry(delivery)
         assert expiry == datetime(2026, 4, 1, tzinfo=UTC)
 
+    @staticmethod
+    def _recorded(engagement_id="test-001"):
+        deployer = MagicMock()
+        delivered = datetime.now(UTC) - timedelta(days=120)
+        deployer.read_object.return_value = marker_body(engagement_id, delivered)
+        return deployer
+
     def test_enforce_calls_s3_delete(self):
-        mock_deployer = MagicMock()
+        mock_deployer = self._recorded()
         RetentionEngine.enforce("test-001", mock_deployer, cloud="aws")
-        mock_deployer.delete_prefix.assert_called_once_with(prefix="test-001")
+        mock_deployer.delete_prefix.assert_called_once_with(
+            prefix="test-001", keep=frozenset({MARKER_NAME})
+        )
 
     def test_enforce_calls_azure_delete(self):
-        mock_deployer = MagicMock()
+        mock_deployer = self._recorded()
         RetentionEngine.enforce("test-001", mock_deployer, cloud="azure")
-        mock_deployer.delete_container.assert_called_once()
+        mock_deployer.delete_blobs.assert_called_once_with(keep=frozenset({MARKER_NAME}))
+
+    def test_enforce_refuses_a_legacy_delivery_without_a_marker(self):
+        mock_deployer = MagicMock()
+        mock_deployer.read_object.return_value = None
+        with pytest.raises(FirstDeliveryError, match="backfill"):
+            RetentionEngine.enforce("test-001", mock_deployer, cloud="aws")
+        mock_deployer.delete_prefix.assert_not_called()
 
 
 # ---------------------------------------------------------------- Deployer content-type mapping

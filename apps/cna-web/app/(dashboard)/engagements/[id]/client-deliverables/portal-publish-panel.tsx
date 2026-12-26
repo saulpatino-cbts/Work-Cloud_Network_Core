@@ -9,6 +9,32 @@ interface LatestPublication {
   deliverableCount: number;
 }
 
+/** One line on the latest publication: live, expired, or invalidated by a key switch (CORE #308). */
+function PublicationStatus({
+  publication,
+  isLive,
+  republishNeeded,
+}: {
+  publication: LatestPublication;
+  isLive: boolean;
+  republishNeeded: boolean;
+}) {
+  const expires = new Date(publication.expiresAt).toLocaleString();
+  let message: string;
+  if (isLive && republishNeeded) {
+    message =
+      "Republish needed — the portal link was signed with a key this appliance no longer uses, " +
+      "so it no longer opens. Re-publish to issue a new link.";
+  } else if (isLive) {
+    message =
+      `Portal live — ${publication.deliverableCount} deliverable(s), expires ${expires}. ` +
+      "Re-publish to issue a fresh link.";
+  } else {
+    message = `Last portal link expired ${expires}. Re-publish to issue a new one.`;
+  }
+  return <p className="mt-2 text-xs text-navy-500">{message}</p>;
+}
+
 export function PortalPublishPanel({
   engagementId,
   storageAvailable,
@@ -89,26 +115,11 @@ export function PortalPublishPanel({
             once — copy it now. Publishing again withdraws the previous link.
           </p>
           {latestPublication && !result?.portalUrl && (
-            <p className="mt-2 text-xs text-navy-500">
-              {isLive && republishNeeded ? (
-                <>
-                  Republish needed — the portal link was signed with a key this appliance
-                  no longer uses, so it no longer opens. Re-publish to issue a new link.
-                </>
-              ) : isLive ? (
-                <>
-                  Portal live — {latestPublication.deliverableCount} deliverable(s), expires{" "}
-                  {new Date(latestPublication.expiresAt).toLocaleString()}. Re-publish to issue
-                  a fresh link.
-                </>
-              ) : (
-                <>
-                  Last portal link expired{" "}
-                  {new Date(latestPublication.expiresAt).toLocaleString()}. Re-publish to issue
-                  a new one.
-                </>
-              )}
-            </p>
+            <PublicationStatus
+              publication={latestPublication}
+              isLive={isLive}
+              republishNeeded={republishNeeded}
+            />
           )}
         </div>
         {/* CR-CORE-01 / AWS-F-04: the portal upload needs the appliance's object

@@ -239,6 +239,7 @@ export default async function ClientDeliverablesPage({ params }: PageProps) {
               </p>
             )}
             <CreateInteractiveAssessmentButton
+              key={interactiveAssessment.id}
               engagementId={id}
               existing={
                 interactiveReplacement

@@ -76,6 +76,8 @@ export function CreateInteractiveAssessmentButton({
   async function handleClick() {
     setError(null);
     setSteps([]);
+    // Drop a finished run's id so polling waits for the new one (CORE #310).
+    setDeliverableId(null);
     setIsRunning(true);
     const result = await createInteractiveAssessment(engagementId);
     if (result.error || !result.deliverableId) {

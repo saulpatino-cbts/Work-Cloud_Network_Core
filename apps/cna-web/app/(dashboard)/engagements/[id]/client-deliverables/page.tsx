@@ -5,6 +5,10 @@ import Link from "next/link";
 import { deleteDeliverableFromPortal, deleteDocument } from "./actions";
 import { ConfirmSubmitButton } from "@/components/ui/confirm-submit-button";
 import { PortalPublishPanel } from "./portal-publish-panel";
+import {
+  InteractiveAssessmentEmptyState,
+  RegenerateInteractiveAssessment,
+} from "./interactive-assessment-status";
 import { isBlobStorageAvailable, isPortalPublishingAvailable } from "@/lib/storage";
 import { portalLinkStatus } from "@/lib/portal-token";
 
@@ -58,7 +62,7 @@ export default async function ClientDeliverablesPage({ params }: PageProps) {
       members: { select: { userId: true } },
       deliverables: {
         orderBy: { createdAt: "desc" },
-        select: { id: true, title: true, type: true, content: true, publishedAt: true, createdAt: true },
+        select: { id: true, title: true, type: true, status: true, content: true, publishedAt: true, createdAt: true },
       },
       documents: {
         orderBy: { createdAt: "desc" },
@@ -74,7 +78,16 @@ export default async function ClientDeliverablesPage({ params }: PageProps) {
   // remains separately gated until the Python API supports S3.
   const storageAvailable = isBlobStorageAvailable();
 
-  const interactiveAssessment = engagement.deliverables.find((d) => d.type === "INTERACTIVE_ASSESSMENT");
+  // CORE #310: the published, completed assessment — a replacement that is
+  // still generating (or failed) is unpublished and does not displace it.
+  const interactiveAssessment = engagement.deliverables.find(
+    (d) => d.type === "INTERACTIVE_ASSESSMENT" && d.status === "COMPLETED" && d.publishedAt !== null,
+  );
+  // The newest unpublished interactive row: a replacement generating (the
+  // Regenerate control polls it) or one that failed (the page flags it).
+  const interactiveReplacement = engagement.deliverables.find(
+    (d) => d.type === "INTERACTIVE_ASSESSMENT" && d.publishedAt === null,
+  );
   const assessments = engagement.deliverables.filter((d) => d.type !== "INTERACTIVE_ASSESSMENT");
   const publishedAssessments = assessments.filter((d) => d.publishedAt !== null);
   const draftAssessments = assessments.filter((d) => d.publishedAt === null);
@@ -220,24 +233,18 @@ export default async function ClientDeliverablesPage({ params }: PageProps) {
             </div>
           </div>
         ) : (
-          <div className="glass flex items-center justify-between gap-4 p-5">
-            <div>
-              <p className="font-medium text-navy-400 dark:text-navy-300">No interactive assessment created</p>
-              <p className="mt-0.5 text-sm text-navy-500">
-                {storageAvailable
-                  ? "Generate one to enable the presentation site and share it with clients."
-                  : "Not available on this appliance — the interactive assessment needs file storage, which is not configured for this deployment yet."}
-              </p>
-            </div>
-            {storageAvailable && (
-              <Link
-                href={`/engagements/${id}/presentation`}
-                className="flex shrink-0 items-center gap-1.5 rounded-lg border border-teal-700/50 px-4 py-2 text-sm font-semibold text-teal-700 dark:text-teal-400 transition-colors hover:bg-teal-50 dark:hover:bg-teal-900/20"
-              >
-                Create →
-              </Link>
-            )}
-          </div>
+          <InteractiveAssessmentEmptyState
+            engagementId={id}
+            storageAvailable={storageAvailable}
+            unpublished={interactiveReplacement}
+          />
+        )}
+        {interactiveAssessment && storageAvailable && (
+          <RegenerateInteractiveAssessment
+            engagementId={id}
+            publishedId={interactiveAssessment.id}
+            unpublished={interactiveReplacement}
+          />
         )}
       </section>
 

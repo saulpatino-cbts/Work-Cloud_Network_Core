@@ -194,6 +194,44 @@ export async function completeDeliverableWithEngagement(
 }
 
 /**
+ * Complete a replacement generation and make it the published one, in ONE
+ * transaction (CORE #310): the guarded COMPLETED write also sets `publishedAt`
+ * and `publishedBy`, and every other terminal row of the same type for the
+ * engagement — the previously published one included — is deleted. If this
+ * process no longer owns the row, nothing changes and the published row stays.
+ * Returns the blob paths of the deleted rows, which the caller removes after
+ * the commit (storage is not transactional).
+ */
+export async function completeAndPublishReplacing(
+  id: string,
+  data: Omit<Prisma.DeliverableUpdateManyMutationInput, "status" | "publishedAt" | "publishedBy">,
+  target: { engagementId: string; type: DeliverableType; publishedBy: string },
+): Promise<{ ok: true; replacedBlobPaths: string[] } | { ok: false }> {
+  try {
+    const replacedBlobPaths = await prisma.$transaction(async (tx) => {
+      const res = await tx.deliverable.updateMany({
+        where: ownedWhere(id),
+        data: { ...data, status: "COMPLETED", publishedAt: new Date(), publishedBy: target.publishedBy },
+      });
+      if (res.count !== 1) throw new LeaseLostError(id);
+      const replaced: Prisma.DeliverableWhereInput = {
+        engagementId: target.engagementId,
+        type: target.type,
+        id: { not: id },
+        status: { notIn: IN_FLIGHT_STATUSES },
+      };
+      const rows = await tx.deliverable.findMany({ where: replaced, select: { blobPath: true } });
+      await tx.deliverable.deleteMany({ where: replaced });
+      return rows.flatMap((row) => (row.blobPath ? [row.blobPath] : []));
+    });
+    return { ok: true, replacedBlobPaths };
+  } catch (err) {
+    if (err instanceof LeaseLostError) return { ok: false };
+    throw err;
+  }
+}
+
+/**
  * After a write that may have failed half-way (it threw), delete the uploaded
  * blob unless the row actually references it — a rolled-back completion leaves
  * it orphaned, while an ambiguous commit that did land must keep it.

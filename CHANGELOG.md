@@ -9,6 +9,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **The trusted engagement bundle for portal publication (CORE #351).** An
+  appliance's `320` downloaded the bundle from its own run, which never produced
+  one, and nothing proved which workflow made it. The Core now owns the format
+  and both ends:
+  - `cna bundle create --engagement-id --environment --output-dir` writes a
+    deterministic `engagement-bundle-<engagement_id>-<environment>.tar.gz`
+    (gzip `mtime` 0, sorted members) holding `bundle-manifest.json`
+    (`schema_version` 1, `kind`, `engagement_id`, `environment`, `created_at`,
+    `cna_version`, `build_sha`, and a `path`/`sha256`/`size` list), the
+    deliverable manifest with engagement-relative paths, the optional findings
+    report and the deliverables. It refuses a deliverable outside the
+    engagement directory and never bundles the access record. It prints one
+    JSON line with `artifact_name`, `archive`, `sha256` and `file_count`.
+  - `cna bundle extract --archive --engagement-id --environment
+    --expected-sha256 --dest` checks the digest, lists every member before
+    writing, and refuses absolute paths, `..`, backslashes, members outside
+    `<engagement_id>/`, symlinks, hard links, devices, FIFOs, duplicates,
+    unlisted files, oversize archives, and any engagement, environment,
+    schema, size or digest mismatch. It extracts only into an empty root and
+    removes what it wrote on refusal. Refusals exit 3.
+  - `cna publish run` resolves engagement-relative record paths, so it runs
+    unchanged with `--data-dir <dest>`.
+
+  The appliances own the plumbing: one approved producer workflow on
+  `refs/heads/main` that uploads and attests the archive, and a `320` that takes
+  the producer `run_id`, verifies the attestation, then extracts — all before
+  any cloud login (saulpatino-cbts/Work-Cloud_Network_Azure_Appliance#167,
+  saulpatino-cbts/Work-Cloud_Network_AWS_Appliance#225). `CLAUDE.md` records it
+  as contract item 6.
+
 ### Removed
 
 - **The unwired AWS security-findings collector (CORE #315).**

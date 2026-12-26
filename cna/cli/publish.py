@@ -128,6 +128,11 @@ def run(  # noqa: PLR0913, PLR0915
     click.echo("▶ Loading deliverable manifest...")
     try:
         manifest_data = store.load_deliverable_manifest(engagement_id)
+        # A bundle (board CORE #351) records paths relative to the engagement
+        # directory so it can be extracted anywhere; resolve them here.
+        for record in manifest_data["records"]:
+            if not Path(record["path"]).is_absolute():
+                record["path"] = str(store.engagement_dir(engagement_id) / record["path"])
         manifest = DeliverableManifest(
             engagement_id=engagement_id,
             records=manifest_data["records"],

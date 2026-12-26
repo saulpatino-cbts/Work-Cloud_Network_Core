@@ -4,13 +4,23 @@
   "title": "CNA build catalog (latest-build.json), schema_version 2",
   "description": "Written by 200-build-images.yml on main after every image is built, pushed by digest, signed (with the signed role annotation) and attested. Contract item 2 in CLAUDE.md; board CORE #354. Version 1 is this document without schema_version, registries and evidence; every v1 key keeps its meaning. The catalog is data, never a trust root: consumers verify every reference against their own pinned signing identity.",
   "type": "object",
-  "required": ["schema_version", "sha_tag", "commit", "built_at", "run_id", "images", "digests", "registries", "evidence"],
+  "required": [
+    "schema_version",
+    "sha_tag",
+    "commit",
+    "built_at",
+    "run_id",
+    "images",
+    "digests",
+    "registries",
+    "evidence"
+  ],
   "additionalProperties": false,
   "$defs": {
-    "roles": {
-      "type": "object",
-      "required": ["cli", "api", "web", "migrator"],
-      "additionalProperties": false
+    "digest": {
+      "type": "string",
+      "description": "The authoritative Docker Hub pull for one role.",
+      "pattern": "^docker\\.io/[a-z0-9._-]+/cna@sha256:[0-9a-f]{64}$"
     },
     "repository": {
       "type": "string",
@@ -19,41 +29,129 @@
     }
   },
   "properties": {
-    "schema_version": {"const": 2},
-    "sha_tag": {"type": "string", "pattern": "^sha-[0-9a-f]{7}$"},
-    "commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
-    "built_at": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"},
-    "run_id": {"type": "string", "pattern": "^[0-9]+$"},
+    "schema_version": {
+      "const": 2
+    },
+    "sha_tag": {
+      "type": "string",
+      "pattern": "^sha-[0-9a-f]{7}$"
+    },
+    "commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "built_at": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+    },
+    "run_id": {
+      "type": "string",
+      "pattern": "^[0-9]+$"
+    },
     "images": {
-      "$ref": "#/$defs/roles",
-      "description": "Immutable Docker Hub tag per role: cna:sha-<7> (cli) and cna:<role>-sha-<7>. For people and the web tier's image-update check; never the pull.",
-      "patternProperties": {"": {"type": "string", "pattern": "^docker\\.io/[a-z0-9._-]+/cna:([a-z]+-)?sha-[0-9a-f]{7}$"}}
+      "type": "object",
+      "description": "Immutable Docker Hub tag per role, each under its own prefix: cna:sha-<7> (cli) and cna:<role>-sha-<7>. For people and the web tier's image-update check; never the pull.",
+      "required": [
+        "cli",
+        "api",
+        "web",
+        "migrator"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "cli": {
+          "type": "string",
+          "pattern": "^docker\\.io/[a-z0-9._-]+/cna:sha-[0-9a-f]{7}$"
+        },
+        "api": {
+          "type": "string",
+          "pattern": "^docker\\.io/[a-z0-9._-]+/cna:api-sha-[0-9a-f]{7}$"
+        },
+        "web": {
+          "type": "string",
+          "pattern": "^docker\\.io/[a-z0-9._-]+/cna:web-sha-[0-9a-f]{7}$"
+        },
+        "migrator": {
+          "type": "string",
+          "pattern": "^docker\\.io/[a-z0-9._-]+/cna:migrator-sha-[0-9a-f]{7}$"
+        }
+      }
     },
     "digests": {
-      "$ref": "#/$defs/roles",
+      "type": "object",
       "description": "The authoritative pull per role on Docker Hub. The sha256 part is the role's registry-independent identity: every registry in registries{} serves the same digest.",
-      "patternProperties": {"": {"type": "string", "pattern": "^docker\\.io/[a-z0-9._-]+/cna@sha256:[0-9a-f]{64}$"}}
+      "required": [
+        "cli",
+        "api",
+        "web",
+        "migrator"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "cli": {
+          "$ref": "#/$defs/digest"
+        },
+        "api": {
+          "$ref": "#/$defs/digest"
+        },
+        "web": {
+          "$ref": "#/$defs/digest"
+        },
+        "migrator": {
+          "$ref": "#/$defs/digest"
+        }
+      }
     },
     "registries": {
       "type": "object",
-      "description": "Repositories serving every digest of this build, keyed by registry. dockerhub is the source and always present. ecr and acr appear only after a mirror has copied each digest byte-for-byte with its signature, attestation and SBOM, and re-read each destination digest. A consumer pulls <registries.<key>>@<sha256 of digests.<role>> and compares the digest it resolves, never assuming it.",
-      "required": ["dockerhub"],
+      "description": "Repositories serving every digest of this build, keyed by registry. dockerhub is the source and always present. ecr and acr appear only after a mirror has copied each digest byte-for-byte together with its OCI referrers (signature, attestation) and any legacy cosign tags, and re-read each destination digest. A consumer pulls <registries.<key>>@<sha256 of digests.<role>> and compares the digest it resolves, never assuming it.",
+      "required": [
+        "dockerhub"
+      ],
       "additionalProperties": false,
       "properties": {
-        "dockerhub": {"$ref": "#/$defs/repository", "pattern": "^docker\\.io/[a-z0-9._-]+/cna$"},
-        "ecr": {"$ref": "#/$defs/repository", "pattern": "^[0-9]{12}\\.dkr\\.ecr\\.[a-z0-9-]+\\.amazonaws\\.com/[a-z0-9._/-]+$"},
-        "acr": {"$ref": "#/$defs/repository", "pattern": "^[a-z0-9]{5,50}\\.azurecr\\.io/[a-z0-9._/-]+$"}
+        "dockerhub": {
+          "$ref": "#/$defs/repository",
+          "pattern": "^docker\\.io/[a-z0-9._-]+/cna$"
+        },
+        "ecr": {
+          "$ref": "#/$defs/repository",
+          "pattern": "^[0-9]{12}\\.dkr\\.ecr\\.[a-z0-9-]+\\.amazonaws\\.com/[a-z0-9._/-]+$"
+        },
+        "acr": {
+          "$ref": "#/$defs/repository",
+          "description": "Includes the optional domain-name-label hash suffix of a DNL-protected registry (name-hash.azurecr.io).",
+          "pattern": "^[a-z0-9]{5,50}(-[a-z0-9]{1,16})?\\.azurecr\\.io/[a-z0-9._/-]+$"
+        }
       }
     },
     "evidence": {
       "type": "object",
       "description": "What every digest in this build carries, so a consumer can require it from schema_version 2 on and still roll back to v1 digests under its own documented rule.",
-      "required": ["role_annotation", "provenance", "sbom"],
+      "required": [
+        "role_annotation",
+        "provenance",
+        "sbom",
+        "signature_storage"
+      ],
       "additionalProperties": false,
       "properties": {
-        "role_annotation": {"const": true, "description": "cosign sign -a role=<role> on every digest (CORE #207)."},
-        "provenance": {"const": "slsaprovenance02", "description": "BuildKit SLSA v0.2 provenance, cosign-attested."},
-        "sbom": {"const": "buildkit-spdx", "description": "BuildKit SPDX SBOM attestation inside the signed image index; it moves with the digest."}
+        "role_annotation": {
+          "const": true,
+          "description": "cosign sign -a role=<role> on every digest (CORE #207)."
+        },
+        "provenance": {
+          "const": "slsaprovenance02",
+          "description": "BuildKit SLSA v0.2 provenance, cosign-attested."
+        },
+        "sbom": {
+          "const": "buildkit-spdx",
+          "description": "BuildKit SPDX SBOM attestation inside the signed image index; it moves with the digest."
+        },
+        "signature_storage": {
+          "const": "oci-referrers",
+          "description": "The pinned cosign (v3) stores the signature and the attestation as Sigstore bundles attached as OCI 1.1 referrers of the digest: through the Referrers API, or the referrers-tag fallback (sha256-<hex> index) on a registry without it. A mirror copies them with the digest and never re-signs."
+        }
       }
     }
   }

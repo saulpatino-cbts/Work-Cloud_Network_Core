@@ -1004,7 +1004,8 @@ jobs:
       # adds `schema_version`, `registries{}` (Docker Hub is the source; vendor
       # ECR/ACR appear only once a mirror has copied and re-read each digest)
       # and `evidence{}`, which every digest here carries: the signed role
-      # annotation, SLSA v0.2 provenance and BuildKit's SPDX SBOM in the index.
+      # annotation, SLSA v0.2 provenance and BuildKit's SPDX SBOM in the index,
+      # with the signature and attestation stored as OCI referrers (cosign v3).
       - name: Write build manifest
         id: manifest
         run: |
@@ -1047,7 +1048,8 @@ jobs:
             "evidence": {
               "role_annotation": true,
               "provenance": "slsaprovenance02",
-              "sbom": "buildkit-spdx"
+              "sbom": "buildkit-spdx",
+              "signature_storage": "oci-referrers"
             }
           }
           EOF

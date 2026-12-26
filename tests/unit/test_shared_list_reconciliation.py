@@ -175,12 +175,76 @@ class TestTheBuildManifestSchema:
         props = schema["properties"]
         assert set(schema["required"]) == MANIFEST_TOP_LEVEL_KEYS == set(props)
         assert written["schema_version"] == props["schema_version"]["const"]
-        assert set(schema["$defs"]["roles"]["required"]) == set(IMAGE_KEYS)
+        for section in ("images", "digests"):
+            assert set(props[section]["required"]) == set(props[section]["properties"])
+            assert set(props[section]["required"]) == set(IMAGE_KEYS)
         evidence = props["evidence"]["properties"]
         assert written["evidence"] == {key: spec["const"] for key, spec in evidence.items()}
         # Docker Hub is the only registry 200 can vouch for; a vendor registry is
         # listed by the mirror that copied and re-read its digests, never here.
         assert set(written["registries"]) == set(props["registries"]["required"]) == {"dockerhub"}
+
+    @staticmethod
+    def _validator():
+        from jsonschema import Draft202012Validator
+
+        schema = json.loads(CATALOG_SCHEMA.read_text(encoding="utf-8"))
+        Draft202012Validator.check_schema(schema)
+        return Draft202012Validator(schema)
+
+    @staticmethod
+    def _representative(_written: dict) -> dict:
+        """The emitted heredoc with the shell's runtime values filled in."""
+        text = manifest_heredoc(step_script(BUILD_WORKFLOW, "manifest"))
+        digest = "sha256:" + "a" * 64
+        for name, value in {
+            "${IMAGE}": "docker.io/synthetic/cna",
+            "${SHA_TAG}": "sha-0123abc",
+            "${RUN_SHA}": "0123abc" + "0" * 33,
+            "$(date -u +%Y-%m-%dT%H:%M:%SZ)": "2026-12-26T12:00:00Z",
+            "${{ github.run_id }}": "123456789",
+            "${DIGEST_CLI}": digest,
+            "${DIGEST_API}": digest,
+            "${DIGEST_WEB}": digest,
+            "${DIGEST_MIGRATOR}": digest,
+        }.items():
+            text = text.replace(name, value)
+        assert "$" not in text, "the heredoc gained an expansion this test does not fill"
+        return json.loads(text)
+
+    def test_the_emitted_manifest_validates_against_the_schema(self, written: dict) -> None:
+        document = self._representative(written)
+        errors = [e.message for e in self._validator().iter_errors(document)]
+        assert errors == []
+
+    @pytest.mark.parametrize(
+        ("mutate", "why"),
+        [
+            (lambda m: m["images"].__setitem__("web", m["images"]["api"]), "another role's tag"),
+            (lambda m: m["images"].__setitem__("api", m["images"]["cli"]), "the CLI's tag"),
+            (lambda m: m["digests"].pop("migrator"), "a missing role"),
+            (lambda m: m["digests"].__setitem__("extra", m["digests"]["cli"]), "an extra role"),
+            (lambda m: m["digests"].__setitem__("cli", m["images"]["cli"]), "a tag as a digest"),
+            (lambda m: m["evidence"].pop("signature_storage"), "no signature storage"),
+            (lambda m: m["registries"].__setitem__("acr", "Bad.azurecr.io/cna"), "a bad ACR"),
+        ],
+        ids=lambda v: v if isinstance(v, str) else "",
+    )
+    def test_the_schema_refuses(self, written: dict, mutate, why) -> None:
+        document = self._representative(written)
+        mutate(document)
+        assert list(self._validator().iter_errors(document)), why
+
+    @pytest.mark.parametrize(
+        "acr",
+        ["contosoregistry.azurecr.io/cna", "contosoregistry-abc123.azurecr.io/cna"],
+        ids=["plain", "dnl-protected"],
+    )
+    def test_the_schema_accepts_vendor_registries(self, written: dict, acr: str) -> None:
+        document = self._representative(written)
+        document["registries"]["acr"] = acr
+        document["registries"]["ecr"] = "123456789012.dkr.ecr.us-east-1.amazonaws.com/cna"
+        assert [e.message for e in self._validator().iter_errors(document)] == []
 
     def test_each_role_is_written_under_its_own_tag_prefix(self) -> None:
         heredoc = manifest_heredoc(step_script(BUILD_WORKFLOW, "manifest"))

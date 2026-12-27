@@ -43,9 +43,10 @@ opt-in, because an appliance that demanded it could not roll back to an older di
 
 The build commit is enforced the same way, with `-a commit=<sha>` (CORE #361):
 200-build-images signs `commit=<GITHUB_SHA>`, the commit the `*-sha-<7>` tag and the
-manifest `commit` also name, so a pass proves the digest was built from that commit
-rather than trusting the tag. Digests published before CORE #361 carry no commit
-annotation and fail here when a commit is given, with the same detective-only effect.
+manifest `commit` also name, so a pass proves the digest was signed as built from
+the commit given (this script does not compare it with any tag). Digests published
+before CORE #361 carry no commit annotation and fail here when a commit is given,
+with the same detective-only effect.
 
 cosign 3 accepts exactly one proof of signing time per verification: an RFC 3161
 signed timestamp (`--use-signed-timestamps`) or Rekor's integrated timestamp (the

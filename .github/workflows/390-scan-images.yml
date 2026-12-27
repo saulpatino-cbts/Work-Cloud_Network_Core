@@ -229,10 +229,12 @@ jobs:
       # published, so that detects rather than gates.
       #
       # IMAGE_COMMIT is the manifest's 40-hex `commit`, which 200 signs on every
-      # digest as `commit=<sha>` (CORE #361). Passing it proves the digest was built
-      # from the commit its `*-sha-<7>` tag names, not merely labelled so. Digests
-      # published before #361 carry no commit annotation and fail here, likewise
-      # detective only.
+      # digest as `commit=<sha>` (CORE #361). Passing it proves the digest was
+      # signed as built from the manifest's commit. It does not read the manifest's
+      # `sha_tag` or `images{}` tags, so a manifest pairing that digest and commit
+      # with a different tag would still pass; the appliances bind tag to commit
+      # themselves (AWS #238, Azure #193). Digests published before #361 carry no
+      # commit annotation and fail here, likewise detective only.
       - name: Verify signature, role and provenance
         run: python3 scripts/ci/verify_published_image.py "$IMAGE_REF" "$IMAGE_KEY" "$IMAGE_COMMIT"
 

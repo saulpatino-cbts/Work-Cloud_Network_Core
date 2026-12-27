@@ -37,14 +37,15 @@ import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "crypto"
  * incident rollback to an older digest could not read any credential saved
  * since the upgrade, turning the rollback into an outage. So:
  *
- *   Phase 1 (this release): CIPHERTEXT_WRITE_FORMAT = "legacy". encrypt()
+ *   Phase 1 (#306): CIPHERTEXT_WRITE_FORMAT = "legacy". encrypt()
  *     writes `iv:tag:ct` under the current key. This preserves cloud format
  *     compatibility; pre-#346 readers still cannot read BYO-key ciphertext.
  *     The re-encrypt job moves values from a previous key to the current key
  *     and leaves values the current key already opens untouched.
- *   Phase 2 (core issue #304; a later release, once the oldest
- *     rollback-reachable digest reads v2): flip the constant to "v2". encrypt() then writes v2, and the job
- *     also converts current-key legacy values.
+ *   Phase 2 (this release, core issue #304): CIPHERTEXT_WRITE_FORMAT = "v2".
+ *     Both appliances' 210/220 rollback floor refuses any digest older than
+ *     the #306 reader (9aab3d5), so every rollback target reads v2. encrypt()
+ *     writes v2, and the job also converts current-key legacy values.
  *
  * The constant is code, not configuration, on purpose: which format is safe to
  * write depends on which images can be rolled back to, which is a release
@@ -63,9 +64,9 @@ const BASE64_PATTERN =
 export type CiphertextWriteFormat = "legacy" | "v2";
 /**
  * Format encrypt() writes. See TWO-PHASE ROLLOUT above before changing it.
- * Phase 2 (switch to "v2") is tracked as core issue #304.
+ * Phase 2 (core issue #304): v2.
  */
-export const CIPHERTEXT_WRITE_FORMAT: CiphertextWriteFormat = "legacy";
+export const CIPHERTEXT_WRITE_FORMAT: CiphertextWriteFormat = "v2";
 
 export const CIPHERTEXT_VERSION = "v2";
 /** HKDF `info` label for the key id; changing it orphans every v2 value. */
@@ -224,7 +225,7 @@ function seal(format: CiphertextWriteFormat, plaintext: string, current: KeyEntr
 
 /**
  * Encrypt a plaintext string with AES-256-GCM under the current key, in
- * CIPHERTEXT_WRITE_FORMAT (Phase 1: legacy "ivB64:tagB64:ciphertextB64").
+ * CIPHERTEXT_WRITE_FORMAT (Phase 2: "v2:<kid>:ivB64:tagB64:ciphertextB64").
  */
 export function encrypt(plaintext: string): string {
   return encryptAs(CIPHERTEXT_WRITE_FORMAT, plaintext);

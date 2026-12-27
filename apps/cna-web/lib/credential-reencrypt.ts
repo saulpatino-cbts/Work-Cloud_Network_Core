@@ -8,10 +8,10 @@ import type { Prisma, PrismaClient } from "@prisma/client";
  * Rotates stored credentials under the current key of their own domain.
  * The cutover command (CORE #346) selects only BYO rows and opens pre-cutover
  * ciphertext with the cloud keyring. Which values count is decided by
- * lib/crypto.ts: in Phase 1 of the two-phase rollout
- * (CIPHERTEXT_WRITE_FORMAT = "legacy") it moves values from a previous key to
- * the current key and leaves current-key values untouched, so it never writes
- * a format a rollback image cannot read. Runner: scripts/reencrypt-credentials.mjs,
+ * lib/crypto.ts: in Phase 2 of the two-phase rollout (core #304,
+ * CIPHERTEXT_WRITE_FORMAT = "v2") it moves values from a previous key to the
+ * current key and converts current-key legacy values to v2; current-key v2
+ * values are left untouched. Runner: scripts/reencrypt-credentials.mjs,
  * shipped in the web image (see the Dockerfile runner stage and .env.example).
  *
  * - Dry run by default: counts what would change and proves every nonempty

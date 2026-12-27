@@ -192,11 +192,10 @@ describe("credential re-encrypt job", () => {
     expect(report.fields.map((f) => f.rewritten)).toEqual([1, 1, 1]);
     expect(reportExitCode(report)).toBe(0);
 
-    // Phase 1: every value is now legacy-format under the new key — readable by
-    // a pre-keyring image holding NEW_KEY — and the old key can be dropped.
+    // Phase 2: every value is now v2 under the new key id, and the old key can be dropped.
     setKeys(NEW_KEY);
     for (const value of [creds[0].spSecretEnc!, creds[1].awsSecretEnc!, settings[0].value]) {
-      expect(value.split(":")).toHaveLength(3);
+      expect(value.split(":").slice(0, 2)).toEqual(["v2", crypto.currentKeyId()]);
       expect(crypto.needsReencryption(value)).toBe(false);
     }
     expect(crypto.decrypt(creds[0].spSecretEnc!)).toBe("azure-sp-secret-fixture");
@@ -318,12 +317,12 @@ describe("credential re-encrypt job", () => {
     expect(db.cloudCredential.findMany).not.toHaveBeenCalled();
   });
 
-  it("Phase 1: leaves values the current key already opens byte-for-byte untouched", async () => {
+  it("Phase 2: converts current-key legacy values to v2 and leaves current-key v2 untouched", async () => {
     setKeys(NEW_KEY);
-    const currentLegacy = crypto.encrypt("already-current");
-    const currentV2 = crypto.encryptAs("v2", "already-current-v2");
+    const currentLegacy = crypto.encryptAs("legacy", "already-current");
+    const currentV2 = crypto.encrypt("already-current-v2");
     setKeys(OLD_KEY);
-    const previousLegacy = crypto.encrypt("under-previous-key");
+    const previousLegacy = crypto.encryptAs("legacy", "under-previous-key");
     const creds: CredRow[] = [
       { id: "a", spSecretEnc: currentLegacy, awsSecretEnc: null, updatedAt: T0 },
       { id: "b", spSecretEnc: currentV2, awsSecretEnc: null, updatedAt: T0 },
@@ -332,12 +331,13 @@ describe("credential re-encrypt job", () => {
     setKeys(NEW_KEY, OLD_KEY);
     const db = fakeDb(creds, []);
     const report = await reencryptStoredCredentials(db as unknown as ReencryptDb, cipher, { apply: true });
-    expect(report.fields[0]).toMatchObject({ scanned: 3, current: 2, stale: 1, rewritten: 1 });
-    expect(creds[0].spSecretEnc).toBe(currentLegacy);
+    expect(report.fields[0]).toMatchObject({ scanned: 3, current: 1, stale: 2, rewritten: 2 });
     expect(creds[1].spSecretEnc).toBe(currentV2);
-    expect(creds[2].spSecretEnc).not.toBe(previousLegacy);
-    expect(creds[2].spSecretEnc!.split(":")).toHaveLength(3);
-    expect(db.cloudCredential.updateMany).toHaveBeenCalledTimes(1);
+    for (const [row, plaintext] of [[creds[0], "already-current"], [creds[2], "under-previous-key"]] as const) {
+      expect(row.spSecretEnc!.split(":").slice(0, 2)).toEqual(["v2", crypto.currentKeyId()]);
+      expect(crypto.decrypt(row.spSecretEnc!)).toBe(plaintext);
+    }
+    expect(db.cloudCredential.updateMany).toHaveBeenCalledTimes(2);
   });
 
   it("pages through rows by keyset", async () => {
@@ -353,7 +353,7 @@ describe("credential re-encrypt job", () => {
     creds.forEach((c, i) => expect(crypto.decrypt(c.spSecretEnc!)).toBe(`s${i}`));
     // A key nobody configured cannot open what the job wrote.
     setKeys(STRANGER_KEY);
-    expect(() => crypto.decrypt(creds[0].spSecretEnc!)).toThrow("Ciphertext is tampered or the key is wrong");
+    expect(() => crypto.decrypt(creds[0].spSecretEnc!)).toThrow("is not in the keyring");
   });
 
   it("keeps scanning when the last row of a batch is deleted between batches", async () => {

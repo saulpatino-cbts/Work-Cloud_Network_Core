@@ -124,6 +124,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Stored credentials are written as v2 ciphertext (CORE #304, Phase 2).**
+  Both tiers now write `v2:<kid>:<iv>:<tag>:<ct>`, binding the key id into the
+  GCM tag. Legacy values stay readable, and the re-encrypt job now also converts
+  current-key legacy values; run it (dry run, then `--apply`, then a dry run
+  with `stale=0 failed=0`) once every replica runs this release. Safe because
+  both appliances' 210/220 rollback floor now refuses any digest older than the
+  #306 v2 reader (`9aab3d5`; AWS #229, Azure #186). A rollback below this
+  release is still possible down to that floor; nothing older can be deployed.
+
 - **Separate BYO provider keys from cloud credentials (CORE #346).** Web and
   API use the dedicated BYO keyring; the API no longer needs the cloud keyring.
   Existing BYO rows require a quiesced re-encrypt before the new release serves

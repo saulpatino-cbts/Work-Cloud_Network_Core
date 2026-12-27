@@ -122,16 +122,16 @@ def test_python_vector_is_what_node_decrypts(keyring):
     assert decrypt(PYTHON_V2_BLOB) == PYTHON_PLAINTEXT
 
 
-def test_phase_one_writes_legacy_readable_by_pre_keyring_release(fixture_key):
-    assert CIPHERTEXT_WRITE_FORMAT == "legacy"
+def test_phase_two_writes_v2_and_converts_current_key_legacy(fixture_key):
+    assert CIPHERTEXT_WRITE_FORMAT == "v2"
     blob = encrypt("hello, appliance")
-    assert len(blob.split(":")) == 3
+    assert blob.split(":")[:2] == ["v2", FIXTURE_KEY_ID]
     assert decrypt(blob) == "hello, appliance"
-    assert _pre_keyring_decrypt(blob) == "hello, appliance"
-    assert _pre_keyring_decrypt(NODE_LEGACY_BLOB) == NODE_PLAINTEXT
-    # Values the current key opens are left alone in Phase 1.
     assert not needs_reencryption(blob)
-    assert not needs_reencryption(NODE_LEGACY_BLOB)
+    # Legacy stays readable, and the re-encrypt job now converts it.
+    assert decrypt(NODE_LEGACY_BLOB) == NODE_PLAINTEXT
+    assert needs_reencryption(NODE_LEGACY_BLOB)
+    assert _pre_keyring_decrypt(encrypt_as("legacy", "x")) == "x"
 
 
 def test_v2_writer_for_phase_two(fixture_key):

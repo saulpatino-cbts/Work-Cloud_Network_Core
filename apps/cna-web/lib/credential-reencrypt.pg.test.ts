@@ -38,6 +38,9 @@ const ENV_KEYS = [
   "CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS",
   "CNA_BYO_KEY_ENCRYPTION_KEY",
   "CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS",
+  "CNA_AI_MODE",
+  "CNA_BYO_AI_PROVIDERS",
+  "CNA_AI_CONFIG_EPOCH",
 ] as const;
 const BYO_KEY = "ai.byo.anthropic.apiKey";
 const SECOND_BYO_KEY = "ai.byo.openai.apiKey";
@@ -212,6 +215,10 @@ describe.skipIf(!PG_ENABLED)("credential re-encrypt job against PostgreSQL (CORE
   it("serializes BYO cutover behind the epoch writer and verifies completion without the cloud ring", async () => {
     const { azure, byo } = await seedUnderOldKey();
     const providers = ["anthropic", "openai"];
+    process.env.CNA_AI_MODE = "byo-api";
+    process.env.CNA_BYO_AI_PROVIDERS = JSON.stringify(providers);
+    delete process.env.CNA_AI_CONFIG_EPOCH;
+    const { getByoDataEgressAck } = await import("./ai-byo-credentials");
     const ackKey = reencrypt.BYO_DATA_EGRESS_ACK_SETTING_KEY;
     const epochKey = reencrypt.BYO_CONFIG_EPOCH_KEY;
     const read = (key: string) => prisma.appSetting.findUniqueOrThrow({ where: { key } });
@@ -220,12 +227,20 @@ describe.skipIf(!PG_ENABLED)("credential re-encrypt job against PostgreSQL (CORE
     const epoch = randomUUID();
     const version = (first: string, second: string) =>
       reencrypt.ackCredentialVersion(providers, new Map([[BYO_KEY, first], [SECOND_BYO_KEY, second]]));
-    const ack = { providers, credentialVersion: version(legacy, v2), configEpoch: epoch };
+    const ack = {
+      actorId: randomUUID(),
+      actorEmail: null,
+      acknowledgedAt: new Date().toISOString(),
+      providers,
+      credentialVersion: version(legacy, v2),
+      configEpoch: epoch,
+    };
     await prisma.appSetting.createMany({ data: [
       { key: SECOND_BYO_KEY, value: v2 },
       { key: epochKey, value: JSON.stringify({ epoch, providers, deployEpoch: null }) },
       { key: ackKey, value: JSON.stringify(ack) },
     ] });
+    expect(await getByoDataEgressAck()).toEqual(ack);
     const cloudBefore = await prisma.cloudCredential.findUniqueOrThrow({ where: { id: azure.id } });
     const byoKey = randomBytes(32).toString("base64");
     process.env.CNA_BYO_KEY_ENCRYPTION_KEY = byoKey;
@@ -285,9 +300,11 @@ describe.skipIf(!PG_ENABLED)("credential re-encrypt job against PostgreSQL (CORE
       [BYO_KEY, SECOND_BYO_KEY, ackKey, epochKey].map(read),
     );
     expect(first.updatedAt).toEqual(byo.updatedAt);
-    expect(JSON.parse(rebound.value)).toEqual({
+    const expectedAck = {
       ...ack, credentialVersion: version(first.value, second.value), configEpoch: nextEpoch,
-    });
+    };
+    expect(JSON.parse(rebound.value)).toEqual(expectedAck);
+    expect(await getByoDataEgressAck()).toEqual(expectedAck);
     expect(JSON.parse(epochAfter.value).epoch).toBe(nextEpoch);
     expect(await prisma.cloudCredential.findUniqueOrThrow({ where: { id: azure.id } })).toEqual(cloudBefore);
     expect((await run()).fields[0]).toMatchObject({ current: 2, stale: 0, rewritten: 0 });

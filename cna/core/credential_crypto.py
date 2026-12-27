@@ -274,8 +274,6 @@ def encrypt(plaintext: str) -> str:
 
 
 __all__ = [
-    "BYO_KEY_ENV",
-    "BYO_PREVIOUS_KEYS_ENV",
     "CIPHERTEXT_VERSION",
     "CIPHERTEXT_WRITE_FORMAT",
     "KEY_ENV",
@@ -284,10 +282,11 @@ __all__ = [
     "CredentialCryptoError",
     "current_key_id",
     "decrypt",
-    "decrypt_byo",
     "encrypt",
     "encrypt_as",
     "key_id",
     "needs_reencryption",
     "needs_reencryption_for",
 ]
+
+__all__ += ["BYO_KEY_ENV", "BYO_PREVIOUS_KEYS_ENV", "decrypt_byo"]

@@ -153,6 +153,13 @@ or leave linked board issues open naming them — never leave one side implied.
    `cosign attest` has no `-a` flag, so `sign` is the only carrier; the
    attestation cannot assert the role. The core's own `390-scan-images`
    re-verifies with `cosign verify -a role=<manifest key>`, which fails closed.
+   Since CORE #361 `200` also signs `-a commit=<full core sha>` (the commit the
+   `*-sha-<7>` tag and the catalog `commit` name), and `390` re-verifies it with
+   `-a commit=<manifest commit>`, so an appliance can bind its schema-floor check
+   to the signed commit instead of the tag. Like the role, an appliance requires
+   the commit only behind an opt-in variable (`REQUIRE_SIGNED_IMAGE_COMMIT`,
+   default off; AWS #238, Azure #193) until every rollback-reachable digest
+   carries the annotation, because pre-#361 digests have none.
    **Requiring the role in an appliance is a separate, opt-in phase.** Every
    digest published before CORE #207 carries no annotation, so an appliance that
    demanded one could not deploy or roll back to any of them — an unprovable

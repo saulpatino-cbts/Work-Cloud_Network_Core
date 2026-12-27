@@ -124,6 +124,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Every published digest is signed with its build commit (CORE #361).**
+  `scripts/ci/sign_image.sh` now signs `cosign sign -a role=<role> -a
+  commit=<GITHUB_SHA>`, so the commit the `*-sha-<7>` tag and the catalog
+  `commit` name becomes signed material, as the role did in CORE #207.
+  `390-scan-images` re-verifies it with `-a commit=<manifest commit>`
+  (`verify_published_image.py` takes the commit as an optional third argument
+  and names a commit mismatch as such). This closes, on the core side, the gap
+  the appliances' `check_rollback_schema_floor.py` documents: it read the floor
+  commit from the tag, which the signature does not bind. Digests published
+  before this change carry no commit annotation. The appliances' side is pending,
+  tracked in saulpatino-cbts/Work-Cloud_Network_AWS_Appliance#238 and
+  saulpatino-cbts/Work-Cloud_Network_Azure_Appliance#193: until those land and
+  `REQUIRE_SIGNED_IMAGE_COMMIT` is turned on, the floor check still reads the tag.
+
 - **Stored credentials are written as v2 ciphertext (CORE #304, Phase 2).**
   Both tiers now write `v2:<kid>:<iv>:<tag>:<ct>`, binding the key id into the
   GCM tag. Legacy values stay readable, and the re-encrypt job now also converts

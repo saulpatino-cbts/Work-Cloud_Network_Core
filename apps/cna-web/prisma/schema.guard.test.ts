@@ -1,10 +1,25 @@
 import { readFileSync, readdirSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({ accountCreate: vi.fn() }));
-vi.mock("@/lib/prisma", () => ({ prisma: { account: { create: mocks.accountCreate } } }));
+const mocks = vi.hoisted(() => ({
+  accountCreate: vi.fn(),
+  accountFindUnique: vi.fn(),
+  userFindUnique: vi.fn(),
+  sessionCreate: vi.fn(),
+  sessionFindUnique: vi.fn(),
+  transaction: vi.fn(),
+}));
+vi.mock("@/lib/prisma", () => ({
+  prisma: {
+    account: { create: mocks.accountCreate, findUnique: mocks.accountFindUnique },
+    user: { findUnique: mocks.userFindUnique },
+    session: { create: mocks.sessionCreate, findUnique: mocks.sessionFindUnique },
+    $transaction: mocks.transaction,
+  },
+}));
 // `@auth/prisma-adapter` stays REAL — it is the thing under test, and the
 // point is what the wrapper hands the adapter's own `prisma.account.create`.
 // Only Auth.js's framework entry points are faked, because importing them
@@ -75,6 +90,7 @@ describe("Account has no OAuth token columns", () => {
   it("strips the tokens out of what linkAccount hands Prisma", async () => {
     const { tokenlessPrismaAdapter } = await import("../lib/auth");
     mocks.accountCreate.mockReset().mockResolvedValue({});
+    mocks.userFindUnique.mockResolvedValue({ isLocalAdmin: false });
 
     await tokenlessPrismaAdapter().linkAccount!({
       userId: "user-a",
@@ -139,6 +155,76 @@ describe("Account has no OAuth token columns", () => {
       expect(auth).toContain(`"${field}"`);
     }
   });
+});
+
+describe("local admin adapter isolation", () => {
+  const entra = { id: "entra-a", email: "entra@example.test", isLocalAdmin: false };
+  const local = { id: "local-a", email: "local-admin@cna.local", isLocalAdmin: true, role: "ADMIN" };
+  const account = { provider: "microsoft-entra-id", providerAccountId: "fixture" };
+
+  it("refuses local OAuth resolution, linking, and session creation without writes", async () => {
+    const { tokenlessPrismaAdapter } = await import("../lib/auth");
+    const adapter = tokenlessPrismaAdapter();
+    mocks.accountCreate.mockClear();
+    mocks.sessionCreate.mockClear();
+    mocks.accountFindUnique.mockResolvedValue({ user: local });
+    mocks.userFindUnique.mockResolvedValue(local);
+    await expect(adapter.getUserByAccount!(account)).rejects.toThrow("cannot use OAuth");
+    await expect(adapter.getUserByEmail!(local.email)).rejects.toThrow("cannot use OAuth");
+    await expect(adapter.linkAccount!({ ...account, type: "oidc", userId: local.id })).rejects.toThrow("Invalid OAuth account owner");
+    await expect(adapter.createSession!({
+      userId: local.id, sessionToken: "fixture-session", expires: new Date(),
+    })).rejects.toThrow("Invalid OAuth account owner");
+    expect(mocks.accountCreate).not.toHaveBeenCalled();
+    expect(mocks.sessionCreate).not.toHaveBeenCalled();
+  });
+
+  it("preserves Entra lookup, session issuance, and session resolution", async () => {
+    const { tokenlessPrismaAdapter } = await import("../lib/auth");
+    const adapter = tokenlessPrismaAdapter();
+    const session = { userId: entra.id, sessionToken: "fixture-sso-session", expires: new Date() };
+    mocks.accountFindUnique.mockResolvedValue({ user: entra });
+    mocks.userFindUnique.mockResolvedValue(entra);
+    mocks.sessionCreate.mockResolvedValue(session);
+    mocks.sessionFindUnique.mockResolvedValue({ ...session, user: entra });
+    mocks.transaction.mockClear();
+    await expect(adapter.getUserByAccount!(account)).resolves.toEqual(entra);
+    await expect(adapter.getUserByEmail!(entra.email)).resolves.toEqual(entra);
+    await expect(adapter.createSession!(session)).resolves.toEqual(session);
+    await expect(adapter.getSessionAndUser!(session.sessionToken)).resolves.toEqual({ session, user: entra });
+    expect(mocks.transaction).not.toHaveBeenCalled();
+  });
+
+  it.each(["marker", "null-hash", "deleted", "linked", "enabled"] as const)(
+    "rechecks local sessions under the lifecycle lock (%s)",
+    async (state) => {
+      const { tokenlessPrismaAdapter } = await import("../lib/auth");
+      const adapter = tokenlessPrismaAdapter();
+      const session = { userId: local.id, sessionToken: "fixture-local-session", expires: new Date() };
+      const user = { ...local, passwordHash: randomBytes(32).toString("hex") };
+      const lock = vi.fn();
+      const marker = vi.fn().mockResolvedValue(state === "marker" ? { key: "auth.local-admin.disabled" } : null);
+      const read = vi.fn().mockImplementation(({ where }) => {
+        expect(where).toMatchObject({
+          sessionToken: session.sessionToken,
+          user: { isLocalAdmin: true, passwordHash: { not: null }, accounts: { none: {} } },
+        });
+        if (state === "deleted" || state === "linked") return null;
+        return { ...session, user: state === "null-hash" ? { ...user, passwordHash: null } : user };
+      });
+      mocks.sessionFindUnique.mockResolvedValue({ ...session, user });
+      mocks.transaction.mockImplementation((callback) => callback({
+        $executeRaw: lock,
+        appSetting: { findUnique: marker },
+        session: { findUnique: read },
+      }));
+      await expect(adapter.getSessionAndUser!(session.sessionToken))
+        .resolves.toEqual(state === "enabled" ? { session, user: local } : null);
+      expect(lock).toHaveBeenCalledBefore(marker);
+      if (state === "marker") expect(read).not.toHaveBeenCalled();
+      else expect(marker).toHaveBeenCalledBefore(read);
+    },
+  );
 });
 
 describe("AuditEvent", () => {

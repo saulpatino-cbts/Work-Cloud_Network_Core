@@ -4,6 +4,12 @@ import MicrosoftEntraID from "next-auth/providers/microsoft-entra-id";
 import { PrismaAdapter } from "@auth/prisma-adapter";
 import { prisma } from "@/lib/prisma";
 import { UserRole } from "@prisma/client";
+import type { User } from "@prisma/client";
+import {
+  LOCAL_ADMIN_DISABLED_KEY,
+  LOCAL_ADMIN_EMAIL,
+  lockLocalAdminLifecycle,
+} from "@/prisma/local-admin-lifecycle";
 
 /**
  * The OAuth token fields this application refuses to store (DATA-009 /
@@ -15,6 +21,45 @@ export const UNSTORED_ACCOUNT_TOKEN_FIELDS = [
   "access_token",
   "id_token",
 ] as const;
+
+async function getSessionAndUser(sessionToken: string) {
+  const where = { sessionToken };
+  const include = { user: true } as const;
+  const row = await prisma.session.findUnique({ where, include });
+  if (!row) return null;
+  if (!row.user.isLocalAdmin) {
+    const { user, ...session } = row;
+    return { user, session };
+  }
+
+  // Re-read the local session under the same lock as revoke/re-enable;
+  // never accept a stale read taken before deletion, even after re-enable.
+  return prisma.$transaction(async (tx) => {
+    await lockLocalAdminLifecycle(tx);
+    const disabled = await tx.appSetting.findUnique({
+      where: { key: LOCAL_ADMIN_DISABLED_KEY },
+      select: { key: true },
+    });
+    if (disabled) return null;
+    const active = await tx.session.findUnique({
+      where: {
+        ...where,
+        user: {
+          email: LOCAL_ADMIN_EMAIL,
+          isLocalAdmin: true,
+          role: "ADMIN",
+          passwordHash: { not: null },
+          accounts: { none: {} },
+        },
+      },
+      include,
+    });
+    if (!active) return null;
+    const { user, ...session } = active;
+    const { passwordHash, ...identity } = user;
+    return passwordHash ? { user: identity, session } : null;
+  }, { isolationLevel: "ReadCommitted" });
+}
 
 /**
  * `PrismaAdapter`, with the OAuth bearer tokens stripped before they are
@@ -41,14 +86,43 @@ export const UNSTORED_ACCOUNT_TOKEN_FIELDS = [
  */
 export function tokenlessPrismaAdapter(): Adapter {
   const adapter = PrismaAdapter(prisma);
+  // Throw rather than return null for a local identity: OAuth must stop, not
+  // fall back to another account lookup or attempt automatic provisioning.
+  function onlyOAuthUser(user: User | null) {
+    if (user?.isLocalAdmin) throw new Error("Local admin cannot use OAuth.");
+    return user;
+  }
+  async function requireOAuthUser(id: string) {
+    const user = await prisma.user.findUnique({ where: { id }, select: { isLocalAdmin: true } });
+    if (!user || user.isLocalAdmin) throw new Error("Invalid OAuth account owner.");
+  }
+
   return {
     ...adapter,
-    linkAccount: (account) => {
+    async getUserByAccount(provider_providerAccountId) {
+      const account = await prisma.account.findUnique({
+        where: { provider_providerAccountId },
+        include: { user: true },
+      });
+      return onlyOAuthUser(account?.user ?? null);
+    },
+    async getUserByEmail(email) {
+      return onlyOAuthUser(await prisma.user.findUnique({ where: { email } }));
+    },
+    async linkAccount(account) {
+      await requireOAuthUser(account.userId);
       const stripped: Record<string, unknown> = { ...account };
       for (const field of UNSTORED_ACCOUNT_TOKEN_FIELDS) delete stripped[field];
 
-      return adapter.linkAccount?.(stripped as AdapterAccount);
+      return (await adapter.linkAccount!(stripped as AdapterAccount)) ?? null;
     },
+    async createSession(data) {
+      // Auth.js mints OAuth sessions here; the local password route writes
+      // its own session after checking the credential under the lifecycle lock.
+      await requireOAuthUser(data.userId);
+      return adapter.createSession!(data);
+    },
+    getSessionAndUser,
   };
 }
 

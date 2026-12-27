@@ -124,6 +124,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Break-glass stays revoked after a redeploy (CORE #341).** The migrator
+  records revocation in the same transaction as credential and session removal.
+  Restoring a revoked login requires a separate, audited migrator command with
+  an approved change reference; setting the secret on a regular deploy no longer
+  restores access.
+
 - **A one-off job removes legacy provider error text from stored rows (CORE
   #324 item 3).** Runs before CORE #312 / #316 stored raw provider exception
   text (account ids, ARNs, request ids) in `DiscoveryJob.errorMessage`,
@@ -153,8 +159,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   removing the secret did not turn the feature off. Now a deploy with the
   variable unset or blank clears the password hash of every local admin account
   and deletes their sessions in one transaction, and logs a warning with the
-  counts. Where no local admin was ever seeded nothing changes. To re-enable
-  break-glass, set the secret again and redeploy. The `migrations` CI job
+  counts. Where no local admin was ever seeded nothing changes. CORE #341
+  supersedes the original secret-and-redeploy re-enable behavior. The `migrations` CI job
   checks the revocation against PostgreSQL 16. Appliance action: none for the
   code. Operators should know that removing the secret and running `210`
   revokes break-glass.

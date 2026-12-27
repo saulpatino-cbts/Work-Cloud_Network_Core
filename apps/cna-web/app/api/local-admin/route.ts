@@ -2,6 +2,11 @@ import { NextRequest, NextResponse } from "next/server";
 import { randomBytes } from "crypto";
 import { prisma } from "@/lib/prisma";
 import { verifyLocalAdminPassword } from "@/lib/local-admin";
+import {
+  LOCAL_ADMIN_DISABLED_KEY,
+  LOCAL_ADMIN_EMAIL,
+  lockLocalAdminLifecycle,
+} from "@/prisma/local-admin-lifecycle";
 import { checkRateLimit, consumeRateLimitNotice, resetRateLimit } from "@/lib/rate-limit";
 import {
   LOCAL_ADMIN_RATE_LIMIT_ACTION,
@@ -19,6 +24,27 @@ import {
 const SESSION_COOKIE_NAME =
   process.env.NODE_ENV === "production" ? "__Secure-authjs.session-token" : "authjs.session-token";
 const SESSION_DURATION_MS = 4 * 60 * 60 * 1000; // 4h — shorter-lived than a normal SSO session
+
+function createLocalAdminSession(password: string, sessionToken: string, expires: Date) {
+  // Use the migrator's lock so a login either commits before revocation
+  // (and is deleted by it) or sees the revoked state and creates no session.
+  return prisma.$transaction(async (tx) => {
+    await lockLocalAdminLifecycle(tx);
+    const disabled = await tx.appSetting.findUnique({
+      where: { key: LOCAL_ADMIN_DISABLED_KEY },
+      select: { key: true },
+    });
+    if (disabled) return null;
+    const user = await tx.user.findFirst({
+      where: { email: LOCAL_ADMIN_EMAIL, isLocalAdmin: true, role: "ADMIN", accounts: { none: {} } },
+      select: { id: true, passwordHash: true },
+    });
+    if (!user?.passwordHash || !verifyLocalAdminPassword(password, user.passwordHash)) return null;
+
+    await tx.session.create({ data: { sessionToken, userId: user.id, expires } });
+    return user.id;
+  }, { isolationLevel: "ReadCommitted" });
+}
 
 export async function POST(req: NextRequest) {
   // Key the limiter on the address this appliance's own edge derived from the
@@ -82,11 +108,12 @@ export async function POST(req: NextRequest) {
   const body = await req.json().catch(() => null);
   const password = typeof body?.password === "string" ? body.password : "";
 
-  const user = await prisma.user.findFirst({ where: { isLocalAdmin: true } });
-
+  const sessionToken = randomBytes(32).toString("hex");
+  const expires = new Date(Date.now() + SESSION_DURATION_MS);
+  const userId = password ? await createLocalAdminSession(password, sessionToken, expires) : null;
   // Generic failure for both "no local admin configured" and "wrong password" —
   // never reveal which one, to avoid leaking whether the feature is even enabled.
-  if (!user?.passwordHash || !password || !verifyLocalAdminPassword(password, user.passwordHash)) {
+  if (!userId) {
     console.warn("[local-admin] failed login attempt", {
       client,
       trustedEdge: plan.trusted,
@@ -100,17 +127,10 @@ export async function POST(req: NextRequest) {
   // emergency allowance. This runs only after the password was verified.
   await resetRateLimit(plan.key, LOCAL_ADMIN_RATE_LIMIT_ACTION);
 
-  const sessionToken = randomBytes(32).toString("hex");
-  const expires = new Date(Date.now() + SESSION_DURATION_MS);
-
-  await prisma.session.create({
-    data: { sessionToken, userId: user.id, expires },
-  });
-
   console.warn("[local-admin] successful login — break-glass account in use", {
     client,
     trustedEdge: plan.trusted,
-    userId: user.id,
+    userId,
     timestamp: new Date().toISOString(),
   });
 

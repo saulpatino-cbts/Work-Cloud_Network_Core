@@ -99,8 +99,10 @@ PREFIX_PATTERN = re.compile(
 # Closed on purpose: a role this script would accept but sign_image.sh would refuse
 # could never verify, and a typo must fail here rather than in an appliance.
 ROLES = ("cli", "api", "web", "migrator")
-# The signed build commit (CORE #361): a full lowercase SHA-1, as sign_image.sh signs it.
-COMMIT_PATTERN = re.compile(r"^[0-9a-f]{40}$")
+# The annotations a signature may be required to carry, in signing order: the role
+# (CORE #207) and, optionally, the build commit as a full lowercase SHA-1 (CORE #361),
+# exactly as sign_image.sh signs them. Anything else is a usage error.
+ANNOTATIONS_PATTERN = re.compile(rf"^role=({'|'.join(ROLES)})(,commit=[0-9a-f]{{40}})?$")
 PROVENANCE_TYPE = "slsaprovenance02"
 PROVENANCE_PREDICATE = "https://slsa.dev/provenance/v0.2"
 TIMESTAMP_FLAG = "--use-signed-timestamps"
@@ -233,64 +235,65 @@ def verify(
     issuer: str,
     builder_prefix: str,
     runner: Runner = subprocess.run,
-    commit: str | None = None,
 ) -> str:
-    """Run every check; return the verified builder id. Raises VerifyError."""
+    """Run every check with the role annotation only; return the verified builder id."""
+    return verify_annotated(ref, {"role": role}, (identity, issuer, builder_prefix), runner)
+
+
+def verify_annotated(
+    ref: str,
+    annotations: Mapping[str, str],
+    policy: tuple[str, str, str],
+    runner: Runner = subprocess.run,
+) -> str:
+    """Run every check, requiring each signed annotation; return the builder id.
+
+    `annotations` holds `role` (required) and optionally `commit` (CORE #361);
+    `policy` is `(identity, issuer, builder_prefix)`. Raises VerifyError.
+    """
+    identity, issuer, builder_prefix = policy
     match = REF_PATTERN.fullmatch(ref)
     if not match:
         raise UsageError(f"expected docker.io/<namespace>/cna@sha256:<64 hex>, got {ref!r}")
-    if role not in ROLES:
-        raise UsageError(f"expected a role of {', '.join(ROLES)}, got {role!r}")
-    if commit is not None and not COMMIT_PATTERN.fullmatch(commit):
-        raise UsageError(f"expected a 40-hex lowercase commit, got {commit!r}")
+    pairs = [f"{key}={value}" for key, value in annotations.items()]
+    if not ANNOTATIONS_PATTERN.fullmatch(",".join(pairs)):
+        raise UsageError(
+            f"expected a role of {', '.join(ROLES)} and optionally a 40-hex lowercase "
+            f"commit, got {dict(annotations)!r}"
+        )
     digest = match.group(1)
     identity_args = ["--certificate-identity", identity, "--certificate-oidc-issuer", issuer]
-    role_args = ["-a", f"role={role}"]
-    commit_args = ["-a", f"commit={commit}"] if commit else []
+    annotation_args = [arg for pair in pairs for arg in ("-a", pair)]
+    described = ", ".join(pairs)
 
-    print(f"verifying signature on {ref} as role {role}" + (f", commit {commit}" if commit else ""))
+    print(f"verifying signature on {ref} with {described}")
     # `-a role=<role>` (and `-a commit=<sha>`) are the checks: cosign itself rejects a
     # payload whose annotation is absent or different, so this does not depend on the
     # shape or key casing of `--output json`. Dropping either would silently restore
     # the gap CORE #207 (role) or CORE #361 (commit) closed.
     try:
         stdout = cosign_with_either_timestamp(
-            runner,
-            ["verify", *identity_args, *role_args, *commit_args, "--output", "json", ref],
+            runner, ["verify", *identity_args, *annotation_args, "--output", "json", ref]
         )
     except VerifyError as annotated_failure:
         # Attribute the failure before reporting it. `cosign_with_either_timestamp`
         # retries under both signing-time policies, so its message blames the
         # timestamp, which for the expected causes here — a digest published before
         # CORE #207 or #361, a role transposition, or a digest built from another
-        # commit — points an operator at Rekor instead of at the annotation. Extra
-        # calls, on the failure path only.
+        # commit — points an operator at Rekor instead of at the annotations. One
+        # extra call, on the failure path only.
         try:
             cosign_with_either_timestamp(
                 runner, ["verify", *identity_args, "--output", "json", ref]
             )
         except VerifyError:
             raise annotated_failure from None
-        if commit_args:
-            try:
-                cosign_with_either_timestamp(
-                    runner, ["verify", *identity_args, *role_args, "--output", "json", ref]
-                )
-            except VerifyError:
-                pass
-            else:
-                raise VerifyError(
-                    f"{ref} is signed by the expected identity as role {role!r} but not "
-                    f"for commit {commit}: the signature carries no matching `commit` "
-                    "annotation. Either the digest was published before CORE #361 (no "
-                    "annotation at all) or it was built from another commit, so the "
-                    f"manifest's commit does not describe it. cosign said:\n{annotated_failure}"
-                ) from None
         raise VerifyError(
-            f"{ref} is signed by the expected identity but not as role {role!r}: the "
-            "signature carries no matching `role` annotation. Either the digest was "
-            "published before CORE #207 (no annotation at all) or it is the image of "
-            f"another role. cosign said:\n{annotated_failure}"
+            f"{ref} is signed by the expected identity but not with {described}: the "
+            "signature carries no matching annotation. Either the digest was published "
+            "before CORE #207 (no role annotation) or CORE #361 (no commit annotation), "
+            "it is the image of another role, or it was built from another commit. "
+            f"cosign said:\n{annotated_failure}"
         ) from None
     check_signatures(stdout, digest)
 
@@ -331,8 +334,8 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
                 f"<{'|'.join(ROLES)}> [<40-hex commit>]"
             )
         identity, issuer, prefix = read_settings(environment)
-        commit = args[2] if len(args) == 3 else None
-        builder_id = verify(args[0], args[1], identity, issuer, prefix, commit=commit)
+        annotations = dict(zip(("role", "commit"), args[1:], strict=False))
+        builder_id = verify_annotated(args[0], annotations, (identity, issuer, prefix))
     except UsageError as exc:
         print(f"::error::{escape_data(str(exc))}")
         return 2
@@ -340,9 +343,8 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
         print(f"::error title=Image signature or provenance not verified::{escape_data(str(exc))}")
         return 1
     print(
-        f"signature, role {args[1]}"
-        + (f", commit {args[2]}" if len(args) == 3 else "")
-        + f" and provenance verified - identity {identity}, builder {builder_id}"
+        f"signature with annotations {annotations} and provenance verified - "
+        f"identity {identity}, builder {builder_id}"
     )
     return 0
 

@@ -546,6 +546,29 @@ class TestTheVerifierFailsClosedOnTheCommit:
 
         assert "commit" not in str(outcome).split("cosign said:")[0], outcome
 
+    def test_a_failed_role_only_retry_is_not_read_as_a_role_mismatch(self):
+        # The digest is signed as the right role for another commit, but the role-only
+        # retry fails for an unrelated reason (a timeout or registry error).
+        fake = AnnotationAwareCosign("api", signed_commit=self.OTHER)
+        real_call = fake.__call__
+
+        def flaky(cmd, **kwargs):
+            pairs = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-a"]
+            if pairs == ["role=api"]:
+                fake.calls.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 1, "", "error: registry timeout")
+            return real_call(cmd, **kwargs)
+
+        with pytest.raises(verify_published_image.VerifyError) as error:
+            verify_published_image.verify_annotated(
+                DIGEST_REF, annotations("api", COMMIT), (IDENTITY, ISSUER, PREFIX), flaky
+            )
+
+        message = str(error.value)
+        assert "not as role" not in message, message
+        assert "role-only verification failed too" in message
+        assert "registry timeout" in message and "invalid or missing annotation" in message
+
     def test_without_a_commit_no_commit_annotation_is_demanded(self):
         outcome, fake = self.run(None, None)
 

@@ -108,6 +108,11 @@ ANNOTATION_PATTERNS = {
 }
 # The pattern an unknown annotation key is checked against: nothing matches it.
 NEVER_MATCHES = re.compile(r"(?!)")
+# cosign's error when a required `-a` pair is absent or different ("no matching
+# claims: invalid or missing annotation in claim",
+# https://docs.sigstore.dev/cosign/verifying/verify/). Only this text confirms a
+# mismatch; any other failure of a retry may be a timeout or a registry error.
+ANNOTATION_MISMATCH = "invalid or missing annotation"
 PROVENANCE_TYPE = "slsaprovenance02"
 PROVENANCE_PREDICATE = "https://slsa.dev/provenance/v0.2"
 TIMESTAMP_FLAG = "--use-signed-timestamps"
@@ -244,12 +249,13 @@ def valid_annotations(annotations: Mapping[str, str]) -> bool:
     )
 
 
-def verifies(runner: Runner, args: Sequence[str]) -> bool:
+def verify_error(runner: Runner, args: Sequence[str]) -> VerifyError | None:
+    """The failure of one cosign verification, or None when it passed."""
     try:
         cosign_with_either_timestamp(runner, args)
-    except VerifyError:
-        return False
-    return True
+    except VerifyError as failure:
+        return failure
+    return None
 
 
 def attribute_failure(
@@ -266,25 +272,41 @@ def attribute_failure(
     published before CORE #207 or #361, a role transposition, a digest built from
     another commit) points an operator at Rekor instead of at the annotation. These
     extra calls run on the failure path only. When even the unannotated verify fails,
-    the original failure stands: the digest is not ours, a more serious finding.
+    the original failure stands: the digest is not ours, a more serious finding. A
+    retry that fails cannot tell a mismatch from a registry or timeout error, so its
+    error is reported next to the original unless cosign's own message confirms an
+    annotation mismatch.
     """
-    if not verifies(runner, ["verify", *identity_args, "--output", "json", ref]):
+    if verify_error(runner, ["verify", *identity_args, "--output", "json", ref]):
         return failure
     role = annotations["role"]
-    role_only = ["verify", *identity_args, "-a", f"role={role}", "--output", "json", ref]
-    if "commit" in annotations and verifies(runner, role_only):
-        return VerifyError(
-            f"{ref} is signed by the expected identity as role {role!r} but not for "
-            f"commit {annotations['commit']}: the signature carries no matching `commit` "
-            "annotation. Either the digest was published before CORE #361 (no annotation "
-            "at all) or it was built from another commit, so the manifest's commit does "
-            f"not describe it. cosign said:\n{failure}"
-        )
-    return VerifyError(
+    role_mismatch = VerifyError(
         f"{ref} is signed by the expected identity but not as role {role!r}: the "
         "signature carries no matching `role` annotation. Either the digest was "
         "published before CORE #207 (no annotation at all) or it is the image of "
         f"another role. cosign said:\n{failure}"
+    )
+    if "commit" not in annotations:
+        return role_mismatch
+    commit = annotations["commit"]
+    role_only = ["verify", *identity_args, "-a", f"role={role}", "--output", "json", ref]
+    role_failure = verify_error(runner, role_only)
+    if role_failure and ANNOTATION_MISMATCH in str(role_failure):
+        return role_mismatch
+    if role_failure:
+        return VerifyError(
+            f"{ref} is signed by the expected identity but not with role {role!r} and "
+            f"commit {commit}, and a role-only verification failed too: either the role "
+            "does not match (published before CORE #207, or another role's image) or that "
+            f"retry itself failed. cosign said:\n{failure}\n--- role-only verification:\n"
+            f"{role_failure}"
+        )
+    return VerifyError(
+        f"{ref} is signed by the expected identity as role {role!r} but not for commit "
+        f"{commit}: the signature carries no matching `commit` annotation. Either the "
+        "digest was published before CORE #361 (no annotation at all) or it was built "
+        f"from another commit, so the manifest's commit does not describe it. cosign "
+        f"said:\n{failure}"
     )
 
 

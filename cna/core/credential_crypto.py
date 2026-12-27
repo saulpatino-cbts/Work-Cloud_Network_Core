@@ -26,10 +26,10 @@ Legacy values are tried against the current key, then each previous key in
 order.
 
 Two-phase rollout: :data:`CIPHERTEXT_WRITE_FORMAT` mirrors the constant in
-``lib/crypto.ts``. Phase 1 writes legacy to preserve cloud credential format
-compatibility; Phase 2 (core issue #304, a
-later release once the oldest rollback-reachable digest reads v2) flips both
-constants to ``"v2"``. :func:`encrypt_as` keeps the v2 writer exercised by tests.
+``lib/crypto.ts``. Phase 1 (#306) wrote legacy to preserve rollback
+compatibility; Phase 2 (core issue #304, this release) writes ``"v2"`` now that
+both appliances' rollback floor refuses digests older than the #306 reader.
+:func:`encrypt_as` keeps both writers exercised by tests.
 
 The one wrinkle is tag placement: Node emits the tag separately, while
 ``cryptography``'s AESGCM expects ``ciphertext || tag`` — the split/concat below
@@ -56,8 +56,8 @@ BYO_KEY_ENV = "CNA_BYO_KEY_ENCRYPTION_KEY"
 BYO_PREVIOUS_KEYS_ENV = "CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS"
 CiphertextWriteFormat = Literal["legacy", "v2"]
 # Format encrypt() writes — keep equal to CIPHERTEXT_WRITE_FORMAT in lib/crypto.ts.
-# Phase 2 (switch to "v2") is tracked as core issue #304.
-CIPHERTEXT_WRITE_FORMAT: CiphertextWriteFormat = "legacy"
+# Phase 2 (core issue #304): v2.
+CIPHERTEXT_WRITE_FORMAT: CiphertextWriteFormat = "v2"
 CIPHERTEXT_VERSION = "v2"
 # HKDF info label for the key id; changing it orphans every v2 value.
 KEY_ID_LABEL = "cna:credential-encryption-key-id:v1"

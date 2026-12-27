@@ -161,7 +161,7 @@ describe.skipIf(!PG_ENABLED)("credential re-encrypt job against PostgreSQL (CORE
       select: { id: true, updatedAt: true },
     });
     const byo = await prisma.appSetting.create({
-      data: { key: BYO_KEY, value: cryptoLib.encrypt(plain.byo), updatedBy: "pg-test" },
+      data: { key: BYO_KEY, value: cryptoLib.encryptAs("legacy", plain.byo), updatedBy: "pg-test" },
       select: { updatedAt: true },
     });
     // Make the guard's timestamp distinguishable from any write made below.

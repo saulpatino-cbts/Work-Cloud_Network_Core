@@ -79,7 +79,7 @@ describe("crypto (AES-256-GCM keyring)", () => {
     expect(byoCipher.decrypt(PYTHON_V2_BLOB)).toBe(PYTHON_PLAINTEXT);
     expect(byoCipher.needsReencryption(NODE_LEGACY_BLOB)).toBe(true);
     const written = byoCipher.encrypt("new-byo");
-    expect(written.split(":")).toHaveLength(3);
+    expect(written.split(":")).toHaveLength(5);
     vi.stubEnv("CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS", "");
     expect(byoCipher.decrypt(written)).toBe("new-byo");
   });
@@ -92,25 +92,25 @@ describe("crypto (AES-256-GCM keyring)", () => {
     expect(decrypt(b)).toBe("same");
   });
 
-  it("Phase 1: encrypt() writes the legacy form a pre-keyring release can read", () => {
-    expect(CIPHERTEXT_WRITE_FORMAT).toBe("legacy");
-    const ct = encrypt("rollback-safe");
-    expect(ct.split(":")).toHaveLength(3);
-    expect(preKeyringDecrypt(ct)).toBe("rollback-safe");
-    expect(decrypt(ct)).toBe("rollback-safe");
+  it("Phase 2: encrypt() writes v2 under the current key id; legacy stays readable", () => {
+    expect(CIPHERTEXT_WRITE_FORMAT).toBe("v2");
+    const ct = encrypt("rollback-floor");
+    const parts = ct.split(":");
+    expect(parts).toHaveLength(5);
+    expect(parts.slice(0, 2)).toEqual(["v2", currentKeyId()]);
+    expect(decrypt(ct)).toBe("rollback-floor");
+    expect(preKeyringDecrypt(encryptAs("legacy", "x"))).toBe("x");
     keyring(FIXTURE_KEY_B64);
-    expect(preKeyringDecrypt(NODE_LEGACY_BLOB)).toBe(NODE_PLAINTEXT);
+    expect(decrypt(NODE_LEGACY_BLOB)).toBe(NODE_PLAINTEXT);
   });
 
-  it("Phase 1: values the current key opens are never flagged for rewrite", () => {
+  it("Phase 2: current-key legacy values are flagged for conversion; current v2 is not", () => {
     keyring(FIXTURE_KEY_B64, FIXTURE_KEY_2_B64);
-    expect(needsReencryption(NODE_LEGACY_BLOB)).toBe(false);
+    expect(needsReencryption(NODE_LEGACY_BLOB)).toBe(true);
     expect(needsReencryption(encrypt("fresh"))).toBe(false);
     expect(needsReencryption(NODE_V2_BLOB)).toBe(false);
     expect(needsReencryption(PYTHON_V2_BLOB)).toBe(true);
-    // Phase 2 would convert current-key legacy values too.
-    expect(needsReencryptionFor("v2", NODE_LEGACY_BLOB)).toBe(true);
-    expect(needsReencryptionFor("v2", NODE_V2_BLOB)).toBe(false);
+    expect(needsReencryptionFor("legacy", NODE_LEGACY_BLOB)).toBe(false);
   });
 
   it("Phase 2 writer: encryptAs('v2') writes v2:<kid>:iv:tag:ciphertext under the current key id", () => {

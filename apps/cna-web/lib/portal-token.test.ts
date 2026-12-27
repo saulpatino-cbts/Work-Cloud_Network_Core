@@ -65,7 +65,7 @@ describe("portal token signing key", () => {
     const root = Buffer.from(TEST_KEY, "base64");
     expect(portalTokenKey().equals(root)).toBe(false);
     // And the credential path still works with the same root, unaffected.
-    expect(encrypt("probe").split(":")).toHaveLength(3);
+    expect(encrypt("probe").split(":")).toHaveLength(5);
   });
 
   it("refuses to sign without a usable key rather than falling back", () => {

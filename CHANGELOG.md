@@ -124,6 +124,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Stored credentials are written as v2 ciphertext (CORE #304, Phase 2).**
+  Both tiers now write `v2:<kid>:<iv>:<tag>:<ct>`, binding the key id into the
+  GCM tag. Legacy values stay readable, and the re-encrypt job now also converts
+  current-key legacy values; run it (dry run, then `--apply`, then a dry run
+  with `stale=0 failed=0`) once every replica runs this release. Safe because
+  both appliances' 210/220 rollback floor now refuses any digest older than the
+  #306 v2 reader (`9aab3d5`; AWS #229, Azure #186). A rollback below this
+  release is still possible down to that floor; nothing older can be deployed.
+
 - **Separate BYO provider keys from cloud credentials (CORE #346).** Web and
   API use the dedicated BYO keyring; the API no longer needs the cloud keyring.
   Existing BYO rows require a quiesced re-encrypt before the new release serves
@@ -398,12 +407,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   swapped or stripped header fails the tag. Decrypt selects the key by `kid` (an
   unknown one is named, the keyring never is); legacy `iv:tag:ct` values still
   decrypt, trying the current key and then each retired one, so nothing already
-  stored breaks on upgrade. **Two-phase rollout:** this release (Phase 1,
-  `CIPHERTEXT_WRITE_FORMAT = "legacy"` in both tiers) still writes the legacy form
-  under the current key, so an incident rollback to an older image reads every
-  value; a later release (Phase 2, tracked as core #304) flips the constant to
-  `v2` once the oldest rollback-reachable image reads v2. The v2 writer is
-  implemented and tested now. Rolling the image back during a rotation is
+  stored breaks on upgrade. **Two-phase rollout:** Phase 1 (this entry,
+  `CIPHERTEXT_WRITE_FORMAT = "legacy"` in both tiers) wrote the legacy form
+  under the current key, so an incident rollback to an older image could read
+  every value. Phase 2 (core #304, the v2 entry above) now writes `v2`; both
+  appliances' rollback floor refuses any image older than this reader
+  (`9aab3d5`). Rolling the image back during a rotation is
   unsupported (an older image reads only `CREDENTIAL_ENCRYPTION_KEY`). To revert
   safely, and only if the old key is not suspected compromised (if it may be,
   finish re-encryption under the new key instead): first withdraw every
@@ -420,8 +429,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `scripts/reencrypt-credentials.mjs` in a checkout) is a dry run by default and
   rewrites with `--apply`. It covers every encrypted store, declared once in
   `ENCRYPTED_FIELDS` and pinned to the schema and to every caller of `encrypt()` by
-  tests. In Phase 1 it moves only values the current key cannot open (those under
-  a retired key) and leaves current-key values byte-for-byte untouched. It pages by
+  tests. In Phase 1 it moved only values the current key could not open
+  (those under a retired key); since Phase 2 it also converts current-key legacy
+  values to v2 and leaves current-key v2 values byte-for-byte untouched. It pages by
   keyset, so a row deleted mid-run cannot end the scan early. It is idempotent,
   writes row by row only where the stored value AND the row's `updatedAt` are still
   the ones it read (any concurrent save to the row, even one to the other secret
@@ -441,8 +451,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   must be republished; the Client deliverables panel still labels a publication
   from before the switch "Portal live" until it expires (it does not yet record
   the signing key). Node and Python vectors are pinned in both directions, and
-  tests pin that what `encrypt()` writes is readable by the pre-keyring decrypt
-  logic. The web image smoke test in `300-test-codebase.yml` runs the job's `--help`
+  tests pin that what `encrypt_as("legacy", ...)` writes is readable by the
+  pre-keyring decrypt logic. The web image smoke test in `300-test-codebase.yml` runs the job's `--help`
   so the image path is exercised, and asserts the job exits 2 (refused) when
   `CREDENTIAL_ENCRYPTION_KEY` is empty. At server start (Node runtime only) the web
   app logs one keyring line: an info line naming the current key id, or an error

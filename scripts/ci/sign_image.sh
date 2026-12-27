@@ -43,7 +43,8 @@
 #   "Annotations made in the original signature (`cosign sign -a foo=bar`) are
 #   present under the `Optional` section of the payload" and, for verify, "every
 #   specified key-value pair must exist and match in the verified payload"
-#   (error `no matching claims: invalid or missing annotation in claim`)
+#   (documented error `no matching claims: invalid or missing annotation in claim`;
+#   the pinned v3.1.6 claim verifier says `missing or incorrect annotation`)
 #     https://docs.sigstore.dev/cosign/verifying/verify/
 #   `cosign attest` has NO `-a` flag, so `sign` is the only route for this pair
 #     https://github.com/sigstore/cosign/blob/main/doc/cosign_attest.md

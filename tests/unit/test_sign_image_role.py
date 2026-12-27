@@ -352,9 +352,10 @@ class AnnotationAwareCosign:
 
     Documented behaviour (https://docs.sigstore.dev/cosign/verifying/verify/,
     re-verified 2026-12-12): "every specified key-value pair must exist and match in
-    the verified payload", failing with `no matching claims: invalid or missing
-    annotation in claim`. `signed_role=None` stands for a digest published before
-    CORE #207, which carries no annotation at all.
+    the verified payload". The pinned cosign (v3.1.6, pkg/cosign/verifiers.go) fails
+    with `missing or incorrect annotation`, which this fake prints; the documentation
+    quotes `invalid or missing annotation in claim`. `signed_role=None` stands for a
+    digest published before CORE #207, which carries no annotation at all.
     """
 
     def __init__(
@@ -377,7 +378,7 @@ class AnnotationAwareCosign:
                     cmd,
                     1,
                     "",
-                    "error: no matching claims:\ninvalid or missing annotation in claim",
+                    "error: no matching signatures:\nmissing or incorrect annotation",
                 )
         if cmd[1] == "verify":
             payload = [{"critical": {"image": {"docker-manifest-digest": "sha256:" + "ab" * 32}}}]
@@ -421,7 +422,7 @@ class TestTheVerifierFailsClosedOnTheRole:
         assert isinstance(outcome, verify_published_image.VerifyError), (
             "a web digest verified as `cli` — the exact gap CORE #207 closes"
         )
-        assert "invalid or missing annotation" in str(outcome)
+        assert "missing or incorrect annotation" in str(outcome)
 
     def test_a_digest_published_before_the_change_is_rejected(self):
         outcome, _ = run_verify(None, "cli")
@@ -567,7 +568,7 @@ class TestTheVerifierFailsClosedOnTheCommit:
         message = str(error.value)
         assert "not as role" not in message, message
         assert "role-only verification failed too" in message
-        assert "registry timeout" in message and "invalid or missing annotation" in message
+        assert "registry timeout" in message and "missing or incorrect annotation" in message
 
     def test_without_a_commit_no_commit_annotation_is_demanded(self):
         outcome, fake = self.run(None, None)
@@ -585,6 +586,19 @@ class TestTheVerifierFailsClosedOnTheCommit:
             )
 
         assert fake.calls == []
+
+
+@pytest.mark.parametrize(
+    ("message", "mismatch"),
+    [
+        ("error: no matching signatures:\nmissing or incorrect annotation", True),
+        ("error: no matching claims:\ninvalid or missing annotation in claim", True),
+        ("error: GET https://index.docker.io/v2/: context deadline exceeded", False),
+    ],
+    ids=["pinned-v3.1.6", "documented", "registry-timeout"],
+)
+def test_only_cosigns_annotation_errors_confirm_a_mismatch(message, mismatch):
+    assert bool(verify_published_image.ANNOTATION_MISMATCH.search(message)) is mismatch
 
 
 def test_the_shell_used_here_is_a_real_one():

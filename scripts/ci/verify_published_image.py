@@ -108,11 +108,12 @@ ANNOTATION_PATTERNS = {
 }
 # The pattern an unknown annotation key is checked against: nothing matches it.
 NEVER_MATCHES = re.compile(r"(?!)")
-# cosign's error when a required `-a` pair is absent or different ("no matching
-# claims: invalid or missing annotation in claim",
-# https://docs.sigstore.dev/cosign/verifying/verify/). Only this text confirms a
-# mismatch; any other failure of a retry may be a timeout or a registry error.
-ANNOTATION_MISMATCH = "invalid or missing annotation"
+# cosign's error when a required `-a` pair is absent or different. The pinned release
+# (COSIGN_VERSION v3.1.6) returns "missing or incorrect annotation" from its claim
+# verifiers (pkg/cosign/verifiers.go); the documentation quotes "invalid or missing
+# annotation in claim" (https://docs.sigstore.dev/cosign/verifying/verify/). Either
+# confirms a mismatch; any other failure of a retry may be a timeout or a registry error.
+ANNOTATION_MISMATCH = re.compile(r"(missing or incorrect|invalid or missing) annotation")
 PROVENANCE_TYPE = "slsaprovenance02"
 PROVENANCE_PREDICATE = "https://slsa.dev/provenance/v0.2"
 TIMESTAMP_FLAG = "--use-signed-timestamps"
@@ -291,7 +292,7 @@ def attribute_failure(
     commit = annotations["commit"]
     role_only = ["verify", *identity_args, "-a", f"role={role}", "--output", "json", ref]
     role_failure = verify_error(runner, role_only)
-    if role_failure and ANNOTATION_MISMATCH in str(role_failure):
+    if role_failure and ANNOTATION_MISMATCH.search(str(role_failure)):
         return role_mismatch
     if role_failure:
         return VerifyError(

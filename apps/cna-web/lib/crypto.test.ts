@@ -2,6 +2,7 @@ import { createDecipheriv, randomBytes } from "crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
+  byoCipher,
   CIPHERTEXT_WRITE_FORMAT,
   currentKeyId,
   decrypt,
@@ -61,6 +62,26 @@ describe("crypto (AES-256-GCM keyring)", () => {
     const ct = encrypt(plaintext);
     expect(ct).not.toContain(plaintext);
     expect(decrypt(ct)).toBe(plaintext);
+  });
+
+  it("uses BYO previous keys for reads only and never falls back to cloud keys", () => {
+    keyring(FIXTURE_KEY_B64);
+    vi.stubEnv("CNA_BYO_KEY_ENCRYPTION_KEY", undefined);
+    vi.stubEnv("CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS", "");
+    expect(() => byoCipher.decrypt(NODE_LEGACY_BLOB)).toThrow("CNA_BYO_KEY_ENCRYPTION_KEY is not set");
+    vi.stubEnv("CNA_BYO_KEY_ENCRYPTION_KEY", FIXTURE_KEY_2_B64);
+    expect(() => byoCipher.decrypt(NODE_LEGACY_BLOB)).toThrow("tampered");
+    // Explicitly configure synthetic previous BYO material with no cloud key.
+    vi.stubEnv("CREDENTIAL_ENCRYPTION_KEY", undefined);
+    vi.stubEnv("CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS", FIXTURE_KEY_B64);
+    expect(byoCipher.decrypt(NODE_LEGACY_BLOB)).toBe(NODE_PLAINTEXT);
+    expect(byoCipher.decrypt(NODE_V2_BLOB)).toBe(NODE_PLAINTEXT);
+    expect(byoCipher.decrypt(PYTHON_V2_BLOB)).toBe(PYTHON_PLAINTEXT);
+    expect(byoCipher.needsReencryption(NODE_LEGACY_BLOB)).toBe(true);
+    const written = byoCipher.encrypt("new-byo");
+    expect(written.split(":")).toHaveLength(3);
+    vi.stubEnv("CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS", "");
+    expect(byoCipher.decrypt(written)).toBe("new-byo");
   });
 
   it("produces a unique IV per call (ciphertext differs for same input)", () => {

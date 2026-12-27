@@ -124,6 +124,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Separate BYO provider keys from cloud credentials (CORE #346).** Web and
+  API use the dedicated BYO keyring; the API no longer needs the cloud keyring.
+  Existing BYO rows require a quiesced re-encrypt before the new release serves
+  traffic. See the runtime inventory for the cutover and rollback constraints.
+
 - **Break-glass stays revoked after a redeploy (CORE #341).** The migrator
   records revocation in the same transaction as credential and session removal.
   Restoring a revoked login requires a separate, audited migrator command with

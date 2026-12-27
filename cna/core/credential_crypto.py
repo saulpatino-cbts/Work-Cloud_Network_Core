@@ -7,11 +7,12 @@ byte-compatible with ``lib/crypto.ts``: same env vars, same wire formats, same
 algorithm parameters. ``tests/unit/test_credential_crypto.py`` and
 ``lib/crypto.test.ts`` pin that with shared Node- and Python-generated vectors.
 
-Keyring (CORE #165, DATA-006): ``CREDENTIAL_ENCRYPTION_KEY`` is the current key
-(every new value is encrypted with it); ``CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS``
-is an optional comma-separated list of decrypt-only keys (retired, or staged before a switch). Every key is
-base64 decoding to exactly 32 bytes; a malformed, empty or duplicate entry fails
-closed, and no error message ever contains a key.
+Cloud credentials (CORE #165) use ``CREDENTIAL_ENCRYPTION_KEY`` and
+``CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS``. Chat (CORE #346) uses only
+``CNA_BYO_KEY_ENCRYPTION_KEY`` and ``CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS``.
+The previous-key lists are optional and comma-separated; their keys only
+decrypt. Every key is base64 decoding to exactly 32 bytes; a malformed, empty
+or duplicate entry fails closed, and no error message ever contains a key.
 
 Wire formats (both always read)::
 
@@ -25,8 +26,8 @@ Legacy values are tried against the current key, then each previous key in
 order.
 
 Two-phase rollout: :data:`CIPHERTEXT_WRITE_FORMAT` mirrors the constant in
-``lib/crypto.ts``. Phase 1 (this release) writes legacy so an incident rollback
-to a pre-keyring image can still read every value; Phase 2 (core issue #304, a
+``lib/crypto.ts``. Phase 1 writes legacy to preserve cloud credential format
+compatibility; Phase 2 (core issue #304, a
 later release once the oldest rollback-reachable digest reads v2) flips both
 constants to ``"v2"``. :func:`encrypt_as` keeps the v2 writer exercised by tests.
 
@@ -51,6 +52,8 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 KEY_ENV = "CREDENTIAL_ENCRYPTION_KEY"
 PREVIOUS_KEYS_ENV = "CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS"
+BYO_KEY_ENV = "CNA_BYO_KEY_ENCRYPTION_KEY"
+BYO_PREVIOUS_KEYS_ENV = "CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS"
 CiphertextWriteFormat = Literal["legacy", "v2"]
 # Format encrypt() writes — keep equal to CIPHERTEXT_WRITE_FORMAT in lib/crypto.ts.
 # Phase 2 (switch to "v2") is tracked as core issue #304.
@@ -113,18 +116,29 @@ def _parse_key(raw: str, name: str) -> bytes:
 
 
 def _keyring() -> tuple[_KeyEntry, tuple[_KeyEntry, ...]]:
-    raw = os.environ.get(KEY_ENV, "").strip()
+    return _parse_keyring(
+        os.environ.get(KEY_ENV, ""),
+        os.environ.get(PREVIOUS_KEYS_ENV, ""),
+        KEY_ENV,
+        PREVIOUS_KEYS_ENV,
+    )
+
+
+def _parse_keyring(
+    current_raw: str, previous_raw: str, current_name: str, previous_name: str
+) -> tuple[_KeyEntry, tuple[_KeyEntry, ...]]:
+    raw = current_raw.strip()
     if not raw:
-        raise CredentialCryptoError(f"{KEY_ENV} is not set")
-    current_key = _parse_key(raw, KEY_ENV)
+        raise CredentialCryptoError(f"{current_name} is not set")
+    current_key = _parse_key(raw, current_name)
     current = _KeyEntry(key_id(current_key), current_key)
 
-    previous_raw = os.environ.get(PREVIOUS_KEYS_ENV, "").strip()
+    retired = previous_raw.strip()
     seen = {current.kid}
     previous: list[_KeyEntry] = []
-    if previous_raw:
-        for index, entry in enumerate(previous_raw.split(_PREVIOUS_KEYS_SEPARATOR), start=1):
-            name = f"{PREVIOUS_KEYS_ENV} entry {index}"
+    if retired:
+        for index, entry in enumerate(retired.split(_PREVIOUS_KEYS_SEPARATOR), start=1):
+            name = f"{previous_name} entry {index}"
             trimmed = entry.strip()
             if not trimmed:
                 raise CredentialCryptoError(f"{name} is empty")
@@ -166,8 +180,29 @@ def _header(kid: str) -> bytes:
 
 def decrypt(blob: str) -> str:
     """Decrypt a v2 or legacy value produced by lib/crypto.ts or :func:`encrypt`."""
-    kid, iv, tag, data = _parse(blob)
-    current, previous = _keyring()
+    return _decrypt_with(_parse(blob), _keyring())
+
+
+def decrypt_byo(blob: str) -> str:
+    """Open an AI provider credential using only the BYO keyring (CORE #346)."""
+    parsed = _parse(blob)
+    return _decrypt_with(
+        parsed,
+        _parse_keyring(
+            os.environ.get(BYO_KEY_ENV, ""),
+            os.environ.get(BYO_PREVIOUS_KEYS_ENV, ""),
+            BYO_KEY_ENV,
+            BYO_PREVIOUS_KEYS_ENV,
+        ),
+    )
+
+
+def _decrypt_with(
+    parsed: tuple[str | None, bytes, bytes, bytes],
+    keyring: tuple[_KeyEntry, tuple[_KeyEntry, ...]],
+) -> str:
+    kid, iv, tag, data = parsed
+    current, previous = keyring
     entries = (current, *previous)
     if kid is not None:
         entry = next((e for e in entries if e.kid == kid), None)
@@ -253,3 +288,5 @@ __all__ = [
     "needs_reencryption",
     "needs_reencryption_for",
 ]
+
+__all__ += ["BYO_KEY_ENV", "BYO_PREVIOUS_KEYS_ENV", "decrypt_byo"]

@@ -220,29 +220,21 @@ Removing a key deletes its stored key and hint, but keeps its model override and
 the provider credential, cancel in-flight calls, or erase database backups. Provider revocation
 and backup retention remain client-owned operations.
 
-Replacing a provider API key and rotating `CREDENTIAL_ENCRYPTION_KEY` are different operations.
-For a provider-key replacement, use the authorized admin UI and the client's approved provider
-revocation procedure; never paste credentials into deployment inputs. **Do not replace the
-encryption key in place:** values written under the old key become unreadable. Rotate with the
-rolling sequence in the `.env.example` runbook, web and api together: first deploy the new key as
-decrypt-only in `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` and wait until every web and api replica runs it; then make it
-`CREDENTIAL_ENCRYPTION_KEY` with the old key added to previous (keep any earlier decrypt-only key still protecting rows); stop and drain every old-key replica and
-one-off container; run `node credential-tools/scripts/reencrypt-credentials.mjs` (dry run, counts
-only) and then with `--apply` as a one-off container on the web image; and remove the old key only
-once a later re-run exits 0 with `stale=0` and `failed=0` on every field. Rolling the image back
-during a rotation is unsupported: an older image reads only `CREDENTIAL_ENCRYPTION_KEY`, so finish
-or revert the rotation first. Before reverting, withdraw every unexpired portal link issued before
-the switch (restoring the old key would make them valid again); if the old key may be compromised,
-never revert — finish re-encryption under the new key. To revert, swap the keys (old key back as
-`CREDENTIAL_ENCRYPTION_KEY`, new key into `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS`, web and api
-together), deploy, wait until no replica still has the new key current, re-run `--apply` until the dry run exits 0 with `stale=0` and `failed=0`, and
-only then roll the image back; links issued under the new key are then invalid and must be
-reissued. Outside a rotation,
-rollback stays safe because this release still writes the legacy ciphertext form older images read;
-a later release (core #304) switches writes to the key-id-tagged `v2` form. Rotation also invalidates
-outstanding client-portal links, which must be reissued. Keep every key in the client's recovery vault while any backup may
-still hold values encrypted under it, and restore a matching database/keyring pair when recovering.
-Verify recovery in an isolated client-owned non-production environment without exposing secrets.
+Use the authorized admin UI and the client's approved revocation procedure to replace a provider
+API key. To rotate the encryption key protecting those stored values, use the independent
+`CNA_BYO_KEY_ENCRYPTION_KEY` and `CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS` in both web and API.
+**Never inject the cloud-credential keyring into the API or give its identity access to those
+secrets.** Follow the [runtime keyring runbooks](.env.example): check for overlap in a trusted
+web job, preload the new BYO key decrypt-only, then promote it, drain all old writers, and re-encrypt
+with `--byo --apply`. Remove previous keys only after the BYO-only `--verify` succeeds.
+
+If existing BYO rows were encrypted under the cloud key, back up PostgreSQL and stop all BYO
+readers and writers before the one-off `--migrate-byo --apply --quiesced` job. Resume service
+only after a BYO-only `--verify` succeeds. **Do not roll images back by themselves after the
+cutover:** the legacy ciphertext format does not make different keyrings interoperable. Keep the
+keys needed for backups in the recovery vault and rehearse restoration with a matching database,
+image and keyring in an isolated non-production environment. Cloud-key rotation is separate and
+can invalidate outstanding portal links; use its own runbook in the runtime inventory.
 
 For installation verification, confirm health/readiness, authentication and authorization,
 the running immutable image digests, signer/provenance checks, scan date/policy, and an approved

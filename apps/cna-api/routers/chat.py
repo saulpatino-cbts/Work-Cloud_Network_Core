@@ -10,7 +10,7 @@ The active AI engine follows the same AppSetting 'ai.activeEngine' switch
 the web tier uses (apps/cna-web/lib/ai-engine.ts). In bring-your-own mode
 (CNA_AI_MODE=byo-api) the admin-entered Anthropic/OpenAI keys are read from
 the same table (ai.byo.<provider>.apiKey, AES-256-GCM blobs written by
-lib/crypto.ts) and decrypted here with cna.core.credential_crypto. Keys never
+lib/crypto.ts) and decrypted here using only the dedicated BYO keyring. Keys never
 leave this process and are never logged.
 """
 
@@ -47,7 +47,8 @@ from cna.ai_engine.chat_agent import (
 )
 from cna.api_errors import sanitize_downstream_error
 from cna.api_status import Outcome, status_for
-from cna.core.credential_crypto import CredentialCryptoError, decrypt
+from cna.core.credential_crypto import CredentialCryptoError
+from cna.core.credential_crypto import decrypt_byo as decrypt
 
 logger = logging.getLogger("cna-api.chat")
 
@@ -965,8 +966,7 @@ def _load_byo_credentials(
     settings: dict[str, str],
     byo_providers: tuple[str, ...],
 ) -> tuple[dict[str, str | None], dict[str, str | None]]:
-    """Decrypt the admin-entered BYO keys — only in byo-api mode, so a saas
-    appliance never needs CREDENTIAL_ENCRYPTION_KEY in the API container.
+    """Decrypt the admin-entered keys only in byo-api mode, using the BYO ring.
     Refuses before any decrypt until the data-egress acknowledgement exists
     and is bound to the stored configuration epoch (CORE #318).
 

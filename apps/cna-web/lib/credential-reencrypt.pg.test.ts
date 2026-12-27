@@ -1,4 +1,6 @@
+import { spawnSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
+import { join } from "node:path";
 
 import type { PrismaClient } from "@prisma/client";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -31,8 +33,17 @@ const PG_FLAG = process.env.CNA_PG_INTEGRATION === "1";
 const PG_TARGET_PROBLEM = PG_FLAG ? pgIntegrationTargetProblem(process.env.DATABASE_URL) : null;
 const PG_ENABLED = PG_FLAG && PG_TARGET_PROBLEM === null;
 
-const ENV_KEYS = ["CREDENTIAL_ENCRYPTION_KEY", "CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS"] as const;
+const ENV_KEYS = [
+  "CREDENTIAL_ENCRYPTION_KEY",
+  "CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS",
+  "CNA_BYO_KEY_ENCRYPTION_KEY",
+  "CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS",
+  "CNA_AI_MODE",
+  "CNA_BYO_AI_PROVIDERS",
+  "CNA_AI_CONFIG_EPOCH",
+] as const;
 const BYO_KEY = "ai.byo.anthropic.apiKey";
+const SECOND_BYO_KEY = "ai.byo.openai.apiKey";
 const LONG = 120_000;
 
 type Row = Record<string, unknown>;
@@ -199,6 +210,111 @@ describe.skipIf(!PG_ENABLED)("credential re-encrypt job against PostgreSQL (CORE
   afterAll(async () => {
     if (!prisma) return;
     await prisma.$disconnect();
+  }, LONG);
+
+  it("serializes BYO cutover behind the epoch writer and verifies completion without the cloud ring", async () => {
+    const { azure, byo } = await seedUnderOldKey();
+    const providers = ["anthropic", "openai"];
+    process.env.CNA_AI_MODE = "byo-api";
+    process.env.CNA_BYO_AI_PROVIDERS = JSON.stringify(providers);
+    delete process.env.CNA_AI_CONFIG_EPOCH;
+    const { getByoDataEgressAck } = await import("./ai-byo-credentials");
+    const ackKey = reencrypt.BYO_DATA_EGRESS_ACK_SETTING_KEY;
+    const epochKey = reencrypt.BYO_CONFIG_EPOCH_KEY;
+    const read = (key: string) => prisma.appSetting.findUniqueOrThrow({ where: { key } });
+    const legacy = (await read(BYO_KEY)).value;
+    const v2 = cryptoLib.encryptAs("v2", plain.byo);
+    const epoch = randomUUID();
+    const version = (first: string, second: string) =>
+      reencrypt.ackCredentialVersion(providers, new Map([[BYO_KEY, first], [SECOND_BYO_KEY, second]]));
+    const ack = {
+      actorId: randomUUID(),
+      actorEmail: null,
+      acknowledgedAt: new Date().toISOString(),
+      providers,
+      credentialVersion: version(legacy, v2),
+      configEpoch: epoch,
+    };
+    await prisma.appSetting.createMany({ data: [
+      { key: SECOND_BYO_KEY, value: v2 },
+      { key: epochKey, value: JSON.stringify({ epoch, providers, deployEpoch: null }) },
+      { key: ackKey, value: JSON.stringify(ack) },
+    ] });
+    expect(await getByoDataEgressAck()).toEqual(ack);
+    const cloudBefore = await prisma.cloudCredential.findUniqueOrThrow({ where: { id: azure.id } });
+    const byoKey = randomBytes(32).toString("base64");
+    process.env.CNA_BYO_KEY_ENCRYPTION_KEY = byoKey;
+    delete process.env.CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS;
+    setKeyring(newKey, oldKey);
+
+    const verify = (current: string, previous = "") =>
+      spawnSync(process.execPath, [join(__dirname, "../scripts/reencrypt-credentials.mjs"), "--verify"], {
+        encoding: "utf8",
+        timeout: 15_000,
+        env: {
+          ...process.env,
+          CREDENTIAL_ENCRYPTION_KEY: "",
+          CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS: "",
+          CNA_BYO_KEY_ENCRYPTION_KEY: current,
+          CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS: previous,
+        },
+      });
+    const before = verify(byoKey);
+    expect(before.status, before.stderr).toBe(1);
+    expect(before.stdout).toContain("failed=2");
+
+    const epochWriterReady = Promise.withResolvers<void>();
+    const nextEpoch = randomUUID();
+    const fields = reencrypt.ENCRYPTED_FIELDS.filter((f) => f.domain === "byo");
+    const run = () => reencrypt.reencryptStoredCredentials(
+      prisma, cryptoLib.createByoMigrationCipher(), { fields, apply: true },
+    );
+    const [, applied] = await Promise.all([
+      reencrypt.runByoCredentialTransaction(prisma, async (tx) => {
+        const [{ pid }] = await tx.$queryRaw<Array<{ pid: number }>>`SELECT pg_backend_pid() AS pid`;
+        epochWriterReady.resolve();
+        // No row locks are held yet. The waiting cutover must be blocked on
+        // the common advisory lock, not on a key or acknowledgement row.
+        await expect.poll(async () => {
+          const [{ waiting }] = await tx.$queryRaw<Array<{ waiting: boolean }>>`
+            SELECT EXISTS (SELECT 1 FROM pg_locks
+              WHERE locktype = 'advisory' AND NOT granted
+                AND ${pid}::int = ANY(pg_blocking_pids(pid))) AS waiting`;
+          return waiting;
+        }, { timeout: 2_000 }).toBe(true);
+        await tx.appSetting.update({ where: { key: epochKey }, data: {
+          value: JSON.stringify({ epoch: nextEpoch, providers, deployEpoch: null }),
+        } });
+        await tx.appSetting.update({ where: { key: ackKey }, data: {
+          value: JSON.stringify({ ...ack, configEpoch: nextEpoch }),
+        } });
+      }).catch((error: unknown) => {
+        epochWriterReady.reject(error);
+        throw error;
+      }),
+      epochWriterReady.promise.then(run),
+    ]);
+
+    expect(applied.fields[0]).toMatchObject({ rewritten: 2, failed: 0, conflicts: 0 });
+    const [first, second, rebound, epochAfter] = await Promise.all(
+      [BYO_KEY, SECOND_BYO_KEY, ackKey, epochKey].map(read),
+    );
+    expect(first.updatedAt).toEqual(byo.updatedAt);
+    const expectedAck = {
+      ...ack, credentialVersion: version(first.value, second.value), configEpoch: nextEpoch,
+    };
+    expect(JSON.parse(rebound.value)).toEqual(expectedAck);
+    expect(await getByoDataEgressAck()).toEqual(expectedAck);
+    expect(JSON.parse(epochAfter.value).epoch).toBe(nextEpoch);
+    expect(await prisma.cloudCredential.findUniqueOrThrow({ where: { id: azure.id } })).toEqual(cloudBefore);
+    expect((await run()).fields[0]).toMatchObject({ current: 2, stale: 0, rewritten: 0 });
+    const complete = verify(byoKey);
+    expect(complete.status, complete.stderr).toBe(0);
+    expect(complete.stdout).toContain("current=2 stale=0");
+    const stale = verify(randomBytes(32).toString("base64"), byoKey);
+    expect(stale.status, stale.stderr).toBe(1);
+    expect(stale.stdout).toContain("stale=2 rewritten=0");
+    expect(await read(BYO_KEY)).toEqual(first);
   }, LONG);
 
   it(

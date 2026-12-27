@@ -178,11 +178,22 @@ class TestTheWorkflowsPassTheRightRole:
 
     def test_the_scan_workflow_requires_the_manifest_key_as_the_role(self):
         step = step_named(SCAN_WORKFLOW, "scan", "Verify signature")
-        assert 'verify_published_image.py "$IMAGE_REF" "$IMAGE_KEY"' in step["run"], (
-            "390 must re-verify with the role the manifest lists the digest under; "
-            "verifying without it leaves the gap open on the detection side too"
+        assert (
+            'verify_published_image.py "$IMAGE_REF" "$IMAGE_KEY" "$IMAGE_COMMIT"' in step["run"]
+        ), (
+            "390 must re-verify with the role the manifest lists the digest under and "
+            "the manifest commit; verifying without them leaves the gap open on the "
+            "detection side too"
         )
-        assert workflow(SCAN_WORKFLOW)["jobs"]["scan"]["env"]["IMAGE_KEY"] == "${{ matrix.key }}"
+        scan = workflow(SCAN_WORKFLOW)["jobs"]
+        assert scan["scan"]["env"]["IMAGE_KEY"] == "${{ matrix.key }}"
+        assert scan["scan"]["env"]["IMAGE_COMMIT"] == "${{ needs.targets.outputs.commit }}"
+        assert scan["targets"]["outputs"]["commit"] == "${{ steps.resolve.outputs.commit }}"
+
+    def test_the_signing_script_signs_the_build_commit(self):
+        script = SIGN_SCRIPT.read_text(encoding="utf-8")
+        assert re.search(r'cosign sign --yes -a role="\$ROLE" -a commit="\$COMMIT"', script)
+        assert 'COMMIT="$GITHUB_SHA"' in script
 
 
 # ── Structural: the verifier ─────────────────────────────────────────────────
@@ -211,6 +222,7 @@ RUN_ID = "4242"
 SERVER = "https://github.com"
 REPOSITORY = "acme/core"
 BUILDER_ID = f"{SERVER}/{REPOSITORY}/actions/runs/{RUN_ID}/attempts/1"
+COMMIT = "0123456789abcdef0123456789abcdef01234567"
 
 FAKE_COSIGN = """#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "$ARGV_LOG"
@@ -236,7 +248,9 @@ def fake_bin(tmp_path: Path) -> Path:
     return bin_dir
 
 
-def run_sign(tmp_path: Path, *args: str) -> tuple[subprocess.CompletedProcess, list[str]]:
+def run_sign(
+    tmp_path: Path, *args: str, env: dict[str, str] | None = None
+) -> tuple[subprocess.CompletedProcess, list[str]]:
     bash = assert_bash_available()
     if shutil.which("jq") is None:
         # jq is absent on a typical Windows checkout. Under CI it is present, and a
@@ -246,20 +260,22 @@ def run_sign(tmp_path: Path, *args: str) -> tuple[subprocess.CompletedProcess, l
         pytest.skip("jq is required (this is an error under CI)")
     log = tmp_path / "argv.log"
     log.write_text("", encoding="utf-8", newline="\n")
-    env = {
+    run_env = {
         **{k: v for k, v in os.environ.items() if k not in {"ARGV_LOG"}},
         "PATH": f"{fake_bin(tmp_path)}{os.pathsep}{os.environ.get('PATH', '')}",
         "ARGV_LOG": str(log),
         "GITHUB_SERVER_URL": SERVER,
         "GITHUB_REPOSITORY": REPOSITORY,
         "GITHUB_RUN_ID": RUN_ID,
+        "GITHUB_SHA": COMMIT,
+        **(env or {}),
     }
     result = subprocess.run(
         [bash, str(SIGN_SCRIPT), *args],
         capture_output=True,
         text=True,
         timeout=120,
-        env=env,
+        env=run_env,
         cwd=str(REPO_ROOT),
     )
     return result, log.read_text(encoding="utf-8").splitlines()
@@ -272,7 +288,7 @@ class TestSignImageActuallyEnforcesTheRole:
 
         assert result.returncode == 0, result.stdout + result.stderr
         sign_calls = [line for line in argv if line.startswith("sign ")]
-        assert sign_calls == [f"sign --yes -a role=api {DIGEST_REF}"], argv
+        assert sign_calls == [f"sign --yes -a role=api -a commit={COMMIT} {DIGEST_REF}"], argv
 
     def test_the_attestation_carries_no_annotation(self, tmp_path):
         _, argv = run_sign(tmp_path, DIGEST_REF, "web")
@@ -309,7 +325,20 @@ class TestSignImageActuallyEnforcesTheRole:
         result, argv = run_sign(tmp_path, DIGEST_REF, role)
 
         assert result.returncode == 0, result.stdout + result.stderr
-        assert f"sign --yes -a role={role} {DIGEST_REF}" in argv
+        assert f"sign --yes -a role={role} -a commit={COMMIT} {DIGEST_REF}" in argv
+
+    @pytest.mark.parametrize(
+        "commit",
+        ["", "abc1234", COMMIT.upper(), COMMIT + "0", f" {COMMIT}", "g" * 40],
+        ids=["empty", "short", "uppercase", "41-hex", "padded", "not-hex"],
+    )
+    def test_it_refuses_to_sign_a_commit_that_is_not_a_full_sha(self, tmp_path, commit):
+        # CORE #361: the commit is signed material; a malformed one would publish a
+        # signature that no appliance's `-a commit=<sha>` can ever match.
+        result, argv = run_sign(tmp_path, DIGEST_REF, "api", env={"GITHUB_SHA": commit})
+
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert argv == [], f"cosign ran with commit {commit!r}: {argv}"
 
 
 # ── Behavioural: the verifier builds and depends on the flag ─────────────────
@@ -328,8 +357,11 @@ class AnnotationAwareCosign:
     CORE #207, which carries no annotation at all.
     """
 
-    def __init__(self, signed_role: str | None, *, fail_all: bool = False):
+    def __init__(
+        self, signed_role: str | None, *, fail_all: bool = False, signed_commit: str | None = None
+    ):
         self.signed_role = signed_role
+        self.signed_commit = signed_commit
         self.fail_all = fail_all
         self.calls: list[list[str]] = []
 
@@ -338,8 +370,9 @@ class AnnotationAwareCosign:
         if self.fail_all:
             return subprocess.CompletedProcess(cmd, 1, "", "error: no matching signatures")
         wanted = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-a"]
+        signed = {f"role={self.signed_role}", f"commit={self.signed_commit}"}
         for pair in wanted:
-            if pair != f"role={self.signed_role}":
+            if pair not in signed:
                 return subprocess.CompletedProcess(
                     cmd,
                     1,
@@ -429,6 +462,69 @@ class TestTheVerifierFailsClosedOnTheRole:
 
         with pytest.raises(verify_published_image.UsageError):
             verify_published_image.verify(DIGEST_REF, role, IDENTITY, ISSUER, PREFIX, runner=fake)
+
+        assert fake.calls == []
+
+
+class TestTheVerifierFailsClosedOnTheCommit:
+    """CORE #361: `-a commit=<sha>` binds the digest to the commit its tag names."""
+
+    OTHER = "f" * 40
+
+    def run(self, signed_commit, asked_commit, role="api"):
+        fake = AnnotationAwareCosign(role, signed_commit=signed_commit)
+        try:
+            return verify_published_image.verify(
+                DIGEST_REF, role, IDENTITY, ISSUER, PREFIX, runner=fake, commit=asked_commit
+            ), fake
+        except verify_published_image.VerifyError as exc:
+            return exc, fake
+
+    def test_a_digest_signed_for_the_commit_passes_and_cosign_is_asked_for_it(self):
+        outcome, fake = self.run(COMMIT, COMMIT)
+
+        assert outcome == PREFIX + "42/attempts/1", outcome
+        pairs = [fake.calls[0][i + 1] for i, a in enumerate(fake.calls[0]) if a == "-a"]
+        assert pairs == ["role=api", f"commit={COMMIT}"]
+        attest_call = next(c for c in fake.calls if c[1] == "verify-attestation")
+        assert "-a" not in attest_call
+
+    def test_a_digest_built_from_another_commit_is_rejected_as_a_commit_failure(self):
+        outcome, _ = self.run(self.OTHER, COMMIT)
+
+        assert isinstance(outcome, verify_published_image.VerifyError)
+        assert f"not for commit {COMMIT}" in str(outcome), outcome
+        assert "published before CORE #361" in str(outcome)
+
+    def test_a_digest_published_before_the_change_is_rejected(self):
+        outcome, _ = self.run(None, COMMIT)
+
+        assert isinstance(outcome, verify_published_image.VerifyError)
+        assert "not for commit" in str(outcome)
+
+    def test_a_wrong_role_is_still_blamed_on_the_role(self):
+        fake = AnnotationAwareCosign("web", signed_commit=COMMIT)
+        with pytest.raises(verify_published_image.VerifyError) as error:
+            verify_published_image.verify(
+                DIGEST_REF, "cli", IDENTITY, ISSUER, PREFIX, runner=fake, commit=COMMIT
+            )
+
+        assert "not as role 'cli'" in str(error.value)
+
+    def test_without_a_commit_no_commit_annotation_is_demanded(self):
+        outcome, fake = self.run(None, None)
+
+        assert outcome == PREFIX + "42/attempts/1", outcome
+        assert not any(a.startswith("commit=") for a in fake.calls[0])
+
+    @pytest.mark.parametrize("commit", ["", "abc1234", COMMIT.upper(), COMMIT + "0", "g" * 40])
+    def test_a_malformed_commit_is_a_usage_error_before_cosign_runs(self, commit):
+        fake = AnnotationAwareCosign("api", signed_commit=commit)
+
+        with pytest.raises(verify_published_image.UsageError):
+            verify_published_image.verify(
+                DIGEST_REF, "api", IDENTITY, ISSUER, PREFIX, runner=fake, commit=commit
+            )
 
         assert fake.calls == []
 

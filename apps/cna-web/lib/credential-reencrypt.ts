@@ -180,6 +180,30 @@ function keysetAfter(after: string | undefined): { gt: string } | undefined {
   return after === undefined ? undefined : { gt: after };
 }
 
+function cloudCredentialField(column: "spSecretEnc" | "awsSecretEnc"): EncryptedField {
+  const secretSelect = column === "spSecretEnc" ? { spSecretEnc: true } : { awsSecretEnc: true };
+  return {
+    domain: "cloud",
+    label: `CloudCredential.${column}`,
+    async list(db, after, take) {
+      const rows = await db.cloudCredential.findMany({
+        where: { [column]: { not: null }, id: keysetAfter(after) },
+        select: { id: true, ...secretSelect, updatedAt: true },
+        orderBy: { id: "asc" },
+        take,
+      });
+      return rows.map((r) => ({ ref: r.id, value: r[column], updatedAt: r.updatedAt }));
+    },
+    async write(db, row, next) {
+      const { count } = await db.cloudCredential.updateMany({
+        where: { id: row.ref, [column]: row.value, updatedAt: row.updatedAt },
+        data: { [column]: next, updatedAt: row.updatedAt },
+      });
+      return count === 1;
+    },
+  };
+}
+
 /**
  * EVERY column or row that holds a lib/crypto.ts ciphertext. Found from
  * prisma/schema.prisma and every encrypt() caller:
@@ -189,46 +213,8 @@ function keysetAfter(after: string | undefined): { gt: string } | undefined {
  * lib/credential-reencrypt.test.ts pins this list against the schema.
  */
 export const ENCRYPTED_FIELDS: readonly EncryptedField[] = [
-  {
-    domain: "cloud",
-    label: "CloudCredential.spSecretEnc",
-    async list(db, after, take) {
-      const rows = await db.cloudCredential.findMany({
-        where: { spSecretEnc: { not: null }, id: keysetAfter(after) },
-        select: { id: true, spSecretEnc: true, updatedAt: true },
-        orderBy: { id: "asc" },
-        take,
-      });
-      return rows.map((r) => ({ ref: r.id, value: r.spSecretEnc, updatedAt: r.updatedAt }));
-    },
-    async write(db, row, next) {
-      const { count } = await db.cloudCredential.updateMany({
-        where: { id: row.ref, spSecretEnc: row.value, updatedAt: row.updatedAt },
-        data: { spSecretEnc: next, updatedAt: row.updatedAt },
-      });
-      return count === 1;
-    },
-  },
-  {
-    domain: "cloud",
-    label: "CloudCredential.awsSecretEnc",
-    async list(db, after, take) {
-      const rows = await db.cloudCredential.findMany({
-        where: { awsSecretEnc: { not: null }, id: keysetAfter(after) },
-        select: { id: true, awsSecretEnc: true, updatedAt: true },
-        orderBy: { id: "asc" },
-        take,
-      });
-      return rows.map((r) => ({ ref: r.id, value: r.awsSecretEnc, updatedAt: r.updatedAt }));
-    },
-    async write(db, row, next) {
-      const { count } = await db.cloudCredential.updateMany({
-        where: { id: row.ref, awsSecretEnc: row.value, updatedAt: row.updatedAt },
-        data: { awsSecretEnc: next, updatedAt: row.updatedAt },
-      });
-      return count === 1;
-    },
-  },
+  cloudCredentialField("spSecretEnc"),
+  cloudCredentialField("awsSecretEnc"),
   {
     domain: "byo",
     label: `AppSetting ${BYO_CREDENTIAL_SETTING_PREFIX}<provider>${BYO_CREDENTIAL_SETTING_SUFFIX}`,
@@ -291,6 +277,73 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : "Unknown error";
 }
 
+function prepareRewrite(
+  row: StoredValue,
+  cipher: CredentialCipher,
+  apply: boolean,
+  report: FieldReport,
+  fail: (report: FieldReport, error: unknown) => void,
+): string | undefined {
+  report.scanned += 1;
+  const value = row.value?.trim();
+  if (!value) {
+    report.empty += 1;
+    return;
+  }
+  try {
+    // Authenticate before classifying: a corrupted v2 value with a current
+    // kid must count as failed, not current.
+    const plaintext = cipher.decrypt(value);
+    if (!cipher.needsReencryption(value)) {
+      report.current += 1;
+      return;
+    }
+    report.stale += 1;
+    if (!apply) return;
+
+    const next = cipher.encrypt(plaintext);
+    if (cipher.decrypt(next) !== plaintext) throw new Error("Re-encrypted value did not round-trip");
+    return next;
+  } catch (error) {
+    fail(report, error);
+  }
+}
+
+type ReencryptScan = {
+  db: ReencryptDb;
+  cipher: CredentialCipher;
+  apply: boolean;
+  batchSize: number;
+  fail: (report: FieldReport, error: unknown) => void;
+};
+
+async function scanField(field: EncryptedField, scan: ReencryptScan): Promise<FieldReport> {
+  const report: FieldReport = {
+    label: field.label,
+    scanned: 0,
+    empty: 0,
+    current: 0,
+    stale: 0,
+    rewritten: 0,
+    conflicts: 0,
+    failed: 0,
+  };
+  let after: string | undefined;
+  for (;;) {
+    const rows = await field.list(scan.db, after, scan.batchSize);
+    for (const row of rows) {
+      const next = prepareRewrite(row, scan.cipher, scan.apply, report, scan.fail);
+      if (next === undefined) continue;
+      // A database error aborts the run: it is idempotent, so re-run it.
+      if (await field.write(scan.db, row, next)) report.rewritten += 1;
+      else report.conflicts += 1;
+    }
+    if (rows.length < scan.batchSize) break;
+    after = rows[rows.length - 1].ref;
+  }
+  return report;
+}
+
 export async function reencryptStoredCredentials(
   db: ReencryptDb,
   cipher: CredentialCipher,
@@ -307,62 +360,11 @@ export async function reencryptStoredCredentials(
     failures[message] = (failures[message] ?? 0) + 1;
   };
 
+  const scan = { db, cipher, apply: options.apply, batchSize, fail };
   const fields: FieldReport[] = [];
   for (const field of options.fields ?? ENCRYPTED_FIELDS) {
     if (options.verify && field.domain !== "byo") continue;
-    const report: FieldReport = {
-      label: field.label,
-      scanned: 0,
-      empty: 0,
-      current: 0,
-      stale: 0,
-      rewritten: 0,
-      conflicts: 0,
-      failed: 0,
-    };
-    let after: string | undefined;
-    for (;;) {
-      const rows = await field.list(db, after, batchSize);
-      for (const row of rows) {
-        report.scanned += 1;
-        const value = row.value?.trim();
-        if (!value) {
-          report.empty += 1;
-          continue;
-        }
-        let plaintext: string;
-        try {
-          // Decrypt first: needsReencryption() classifies a v2 value by its key
-          // id alone, so a corrupted current-key value would otherwise count as
-          // current and the completion check would read clean.
-          plaintext = cipher.decrypt(value);
-          if (!cipher.needsReencryption(value)) {
-            report.current += 1;
-            continue;
-          }
-        } catch (error) {
-          fail(report, error);
-          continue;
-        }
-        report.stale += 1;
-        if (!options.apply) continue;
-
-        let next: string;
-        try {
-          next = cipher.encrypt(plaintext);
-          if (cipher.decrypt(next) !== plaintext) throw new Error("Re-encrypted value did not round-trip");
-        } catch (error) {
-          fail(report, error);
-          continue;
-        }
-        // A database error aborts the run: it is idempotent, so re-run it.
-        if (await field.write(db, row, next)) report.rewritten += 1;
-        else report.conflicts += 1;
-      }
-      if (rows.length < batchSize) break;
-      after = rows[rows.length - 1].ref;
-    }
-    fields.push(report);
+    fields.push(await scanField(field, scan));
   }
   return { mode: options.apply ? "apply" : options.verify ? "verify" : "dry-run", currentKeyId, fields, failures };
 }
@@ -406,6 +408,16 @@ export const USAGE =
   "       reencrypt-credentials.mjs --check-keyrings (no database; both keyrings required)\n" +
   "Default: cloud only, dry run. --migrate-byo --apply requires --quiesced.";
 
+function validateRotationOptions(scope: Scope, apply: boolean, quiesced: boolean): string | undefined {
+  if (apply && (scope === "verify-byo" || scope === "check-keyrings")) {
+    return "Cannot apply in a read-only mode";
+  }
+  if (quiesced && scope !== "migrate-byo") return "--quiesced is only for BYO cutover";
+  if (scope === "migrate-byo" && apply && !quiesced) {
+    return "Drain all BYO readers and writers before --apply, then pass --quiesced";
+  }
+}
+
 /** Parses argv after the script path. Unknown arguments are refused. */
 export function parseArgs(
   args: readonly string[],
@@ -425,12 +437,6 @@ export function parseArgs(
     // secret into the container log.
     else return { error: "Unknown argument" };
   }
-  if (apply && (scope === "verify-byo" || scope === "check-keyrings")) {
-    return { error: "Cannot apply in a read-only mode" };
-  }
-  if (quiesced && scope !== "migrate-byo") return { error: "--quiesced is only for BYO cutover" };
-  if (scope === "migrate-byo" && apply && !quiesced) {
-    return { error: "Drain all BYO readers and writers before --apply, then pass --quiesced" };
-  }
-  return { apply, scope };
+  const error = validateRotationOptions(scope, apply, quiesced);
+  return error ? { error } : { apply, scope };
 }

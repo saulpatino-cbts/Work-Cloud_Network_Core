@@ -608,12 +608,11 @@ const BYO_KEY_MISSING_MESSAGE: Record<ByoProvider, string> = {
  * is an engine configuration failure, not a transient provider error: it must
  * fail the run rather than be retried into placeholder sections. The message
  * names the provider only — never the blob or the decrypt error text. It sends
- * the admin to the encryption keyring first (PR #305 review): after a key
- * rotation the usual cause is a missing previous key, which re-saving every
- * provider key would only paper over.
+ * the admin to the dedicated BYO keyring and cutover check first. Resaving a
+ * provider key does not repair a misconfigured keyring or a missing migration.
  */
 const BYO_KEY_UNREADABLE_REMEDY =
-  "An admin should first check the credential-encryption configuration: CREDENTIAL_ENCRYPTION_KEY and CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS must be set, and the same, on the web and api containers. If they are correct, save the key again on the AI Engine page.";
+  "An admin should first check that CNA_BYO_KEY_ENCRYPTION_KEY and any needed CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS match on the web and api containers, then verify the BYO cutover or rotation with --verify. Only if the configuration is correct and this key is confirmed unrecoverable should an admin save the key again on the AI Engine page.";
 
 export const BYO_KEY_UNREADABLE_MESSAGE: Record<ByoProvider, string> = {
   anthropic: `Stored Anthropic API key cannot be decrypted. ${BYO_KEY_UNREADABLE_REMEDY}`,

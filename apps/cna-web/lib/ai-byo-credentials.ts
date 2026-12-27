@@ -2,7 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 
 import type { Prisma } from "@prisma/client";
 
-import { decrypt, encrypt } from "./crypto";
+import { byoCipher } from "./crypto";
+import { BYO_CONFIG_EPOCH_KEY, runByoCredentialTransaction } from "./credential-reencrypt";
 import { prisma } from "./prisma";
 import { recordAuditEvent } from "./audit";
 import { BYO_PROBE_BUDGET, createAnthropicClient, createOpenAiClient } from "./ai-provider-clients";
@@ -16,11 +17,19 @@ import {
   type ByoProvider,
 } from "./ai-engine-rules";
 
+export {
+  BYO_ACK_LOCK_TIMEOUT_MS,
+  BYO_ACK_STATEMENT_TIMEOUT_MS,
+  BYO_ACK_TRANSACTION_TIMEOUT_MS,
+  BYO_CONFIG_EPOCH_KEY,
+  BYO_CONFIG_LOCK_NAMESPACE,
+} from "./credential-reencrypt";
+
 /**
  * Bring-your-own AI provider keys — the only secrets an admin enters in the
  * app UI. Stored as AppSetting rows (global singletons, like ai.activeEngine),
- * AES-256-GCM encrypted with the same lib/crypto.ts helper the cloud
- * credentials use. cna-api reads the same rows and decrypts them with
+ * AES-256-GCM encrypted with a dedicated BYO keyring in lib/crypto.ts.
+ * cna-api reads the same rows and decrypts them with
  * cna/core/credential_crypto.py — keep the key names in sync with
  * apps/cna-api/routers/chat.py.
  *
@@ -139,7 +148,7 @@ export async function setByoApiKey(
   if (options.probe ?? true) await probeByoApiKey(provider, key);
 
   const hint = key.slice(-4);
-  const encrypted = encrypt(key);
+  const encrypted = byoCipher.encrypt(key);
   // Lock order (CORE #318, R4): epoch row -> key rows -> ack row.
   return runByoTransaction(async (tx) => {
     await mintConfigEpochInTx(tx, current);
@@ -238,9 +247,6 @@ export async function clearByoApiKey(provider: ByoProvider): Promise<ByoKeyChang
  *   admin acknowledges again (availability, not consent, is lost).
  */
 export const BYO_DATA_EGRESS_ACK_KEY = "ai.byo.dataEgressAck";
-/** The configuration epoch row (CORE #318). Same key as chat.py BYO_CONFIG_EPOCH_KEY. */
-export const BYO_CONFIG_EPOCH_KEY = "ai.byo.configEpoch";
-export const BYO_CONFIG_LOCK_NAMESPACE = "cna.app-setting";
 /** Optional deploy-supplied epoch; must be identical on web and api. */
 export const AI_CONFIG_EPOCH_ENV = "CNA_AI_CONFIG_EPOCH";
 const DEPLOY_EPOCH_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -441,16 +447,6 @@ export const ACK_WITHDRAWN_BY_CONFIG_INVALID = "config-invalid";
 export const SYSTEM_AUDIT_ROLE = "system";
 /** Upper bound on the startup observation, so an unreachable database cannot delay boot. */
 export const BYO_ACK_STARTUP_TIMEOUT_MS = 5_000;
-/**
- * Local lock and statement timeouts on every BYO configuration and ack
- * transaction (PR #305 review), so a held row lock fails the call instead of
- * hanging a request. Same values as BYO_ACK_LOCK_TIMEOUT_MS /
- * BYO_ACK_STATEMENT_TIMEOUT_MS in apps/cna-api/routers/chat.py.
- */
-export const BYO_ACK_LOCK_TIMEOUT_MS = 5_000;
-export const BYO_ACK_STATEMENT_TIMEOUT_MS = 5_000;
-/** Prisma's own bound on those transactions; above the statement timeout. */
-export const BYO_ACK_TRANSACTION_TIMEOUT_MS = 10_000;
 /** Background observation retry (CORE #318, R6): 5 s doubling, capped at 300 s. */
 export const BYO_OBSERVE_RETRY_INITIAL_MS = 5_000;
 export const BYO_OBSERVE_RETRY_MAX_MS = 300_000;
@@ -461,16 +457,7 @@ type Tx = Prisma.TransactionClient;
 
 /** One interactive transaction under SET LOCAL lock and statement timeouts. */
 function runByoTransaction<T>(fn: (tx: Tx) => Promise<T>): Promise<T> {
-  return prisma.$transaction(
-    async (tx) => {
-      // set_config(..., true) is SET LOCAL: it ends with this transaction.
-      await tx.$queryRaw`SELECT set_config('lock_timeout', ${`${BYO_ACK_LOCK_TIMEOUT_MS}ms`}, true), set_config('statement_timeout', ${`${BYO_ACK_STATEMENT_TIMEOUT_MS}ms`}, true)`;
-      // A row lock cannot serialize first insertion with a withdrawal that sees no row.
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${BYO_CONFIG_LOCK_NAMESPACE}), hashtext(${BYO_CONFIG_EPOCH_KEY}))`;
-      return fn(tx);
-    },
-    { timeout: BYO_ACK_TRANSACTION_TIMEOUT_MS },
-  );
+  return runByoCredentialTransaction(prisma, fn);
 }
 
 function epochRowValue(config: { providers: readonly string[]; deployEpoch: string | null }, epoch: string): string {
@@ -939,7 +926,7 @@ export async function getAcknowledgedByoKeyBlob(
 
 /** Server-only: plaintext of a blob read by getAcknowledgedByoKeyBlob(). */
 export function decryptByoApiKey(encryptedKey: string): string {
-  return decrypt(encryptedKey);
+  return byoCipher.decrypt(encryptedKey);
 }
 
 const STALE = Symbol("stale");

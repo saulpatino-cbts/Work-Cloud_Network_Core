@@ -124,6 +124,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Separate BYO provider keys from cloud credentials (CORE #346).** Web and
+  API use the dedicated BYO keyring; the API no longer needs the cloud keyring.
+  Existing BYO rows require a quiesced re-encrypt before the new release serves
+  traffic. See the runtime inventory for the cutover and rollback constraints.
+
 - **A one-off job removes legacy provider error text from stored rows (CORE
   #324 item 3).** Runs before CORE #312 / #316 stored raw provider exception
   text (account ids, ARNs, request ids) in `DiscoveryJob.errorMessage`,

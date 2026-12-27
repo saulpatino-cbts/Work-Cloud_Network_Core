@@ -5,10 +5,10 @@ import type { Prisma, PrismaClient } from "@prisma/client";
 /**
  * Credential re-encryption job (CORE #165, DATA-006).
  *
- * Rewrites every stored encrypted value the current CREDENTIAL_ENCRYPTION_KEY
- * does not already hold, so a retired key can be removed from
- * CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS. Which values count is decided by
- * lib/crypto.ts needsReencryption(): in Phase 1 of the two-phase rollout
+ * Rotates stored credentials under the current key of their own domain.
+ * The cutover command (CORE #346) selects only BYO rows and opens pre-cutover
+ * ciphertext with the cloud keyring. Which values count is decided by
+ * lib/crypto.ts: in Phase 1 of the two-phase rollout
  * (CIPHERTEXT_WRITE_FORMAT = "legacy") it moves values from a previous key to
  * the current key and leaves current-key values untouched, so it never writes
  * a format a rollback image cannot read. Runner: scripts/reencrypt-credentials.mjs,
@@ -33,7 +33,9 @@ import type { Prisma, PrismaClient } from "@prisma/client";
  *   rewrite, an ack whose binding matched the blobs before the rewrite is
  *   rebound to the blobs after it, guarded by the ack's value and `updatedAt`.
  *   A stale ack stays stale; an ack changed concurrently rolls the rewrite
- *   back and counts as a conflict.
+ *   back and counts as a conflict. The shared epoch advisory lock serializes
+ *   BYO rewrites with each other and with config/key/ack writers before any
+ *   row lock or consent read.
  * - Reports counts only. Plaintext and ciphertext are never returned or
  *   logged; failures are aggregated by error message, which the crypto module
  *   guarantees contains neither (at most a non-secret key id).
@@ -52,9 +54,35 @@ export type CredentialCipher = {
 
 export type ReencryptDb = Pick<PrismaClient, "cloudCredential" | "appSetting" | "$transaction">;
 
+// Shared by web BYO writers, the epoch observer and BYO rotation. Python uses
+// the same PostgreSQL lock tuple and local timeouts (routers/chat.py).
+export const BYO_CONFIG_EPOCH_KEY = "ai.byo.configEpoch";
+export const BYO_CONFIG_LOCK_NAMESPACE = "cna.app-setting";
+export const BYO_ACK_LOCK_TIMEOUT_MS = 5_000;
+export const BYO_ACK_STATEMENT_TIMEOUT_MS = 5_000;
+export const BYO_ACK_TRANSACTION_TIMEOUT_MS = 10_000;
+
+export function runByoCredentialTransaction<T>(
+  db: Pick<ReencryptDb, "$transaction">,
+  fn: (tx: Prisma.TransactionClient) => Promise<T>,
+): Promise<T> {
+  return db.$transaction(
+    async (tx) => {
+      // SET LOCAL, bounded even if the epoch lock is already held.
+      await tx.$queryRaw`SELECT set_config('lock_timeout', ${`${BYO_ACK_LOCK_TIMEOUT_MS}ms`}, true), set_config('statement_timeout', ${`${BYO_ACK_STATEMENT_TIMEOUT_MS}ms`}, true)`;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${BYO_CONFIG_LOCK_NAMESPACE}), hashtext(${BYO_CONFIG_EPOCH_KEY}))`;
+      return fn(tx);
+    },
+    // Read the committed state after acquiring the lock, not the snapshot
+    // from when this transaction began waiting for the previous writer.
+    { timeout: BYO_ACK_TRANSACTION_TIMEOUT_MS, isolationLevel: "ReadCommitted" },
+  );
+}
+
 type StoredValue = { ref: string; value: string | null; updatedAt: Date };
 
 type EncryptedField = {
+  domain: "cloud" | "byo";
   label: string;
   list(db: ReencryptDb, after: string | undefined, take: number): Promise<StoredValue[]>;
   /** Write `next` only if the row still holds `row.value` AND `row.updatedAt`;
@@ -162,6 +190,7 @@ function keysetAfter(after: string | undefined): { gt: string } | undefined {
  */
 export const ENCRYPTED_FIELDS: readonly EncryptedField[] = [
   {
+    domain: "cloud",
     label: "CloudCredential.spSecretEnc",
     async list(db, after, take) {
       const rows = await db.cloudCredential.findMany({
@@ -181,6 +210,7 @@ export const ENCRYPTED_FIELDS: readonly EncryptedField[] = [
     },
   },
   {
+    domain: "cloud",
     label: "CloudCredential.awsSecretEnc",
     async list(db, after, take) {
       const rows = await db.cloudCredential.findMany({
@@ -200,6 +230,7 @@ export const ENCRYPTED_FIELDS: readonly EncryptedField[] = [
     },
   },
   {
+    domain: "byo",
     label: `AppSetting ${BYO_CREDENTIAL_SETTING_PREFIX}<provider>${BYO_CREDENTIAL_SETTING_SUFFIX}`,
     async list(db, after, take) {
       const rows = await db.appSetting.findMany({
@@ -220,7 +251,7 @@ export const ENCRYPTED_FIELDS: readonly EncryptedField[] = [
       const value = row.value;
       if (value === null) return false;
       try {
-        return await db.$transaction(async (tx) => {
+        return await runByoCredentialTransaction(db, async (tx) => {
           const { count } = await tx.appSetting.updateMany({
             where: { key: row.ref, value, updatedAt: row.updatedAt },
             data: { value: next, updatedAt: row.updatedAt },
@@ -249,7 +280,7 @@ export type FieldReport = {
 };
 
 export type ReencryptReport = {
-  mode: "dry-run" | "apply";
+  mode: "dry-run" | "apply" | "verify";
   currentKeyId: string;
   fields: FieldReport[];
   /** Failure count by error message (no plaintext, no ciphertext). */
@@ -263,8 +294,9 @@ function messageOf(error: unknown): string {
 export async function reencryptStoredCredentials(
   db: ReencryptDb,
   cipher: CredentialCipher,
-  options: { apply: boolean; batchSize?: number; fields?: readonly EncryptedField[] },
+  options: { apply: boolean; verify?: boolean; batchSize?: number; fields?: readonly EncryptedField[] },
 ): Promise<ReencryptReport> {
+  if (options.verify && options.apply) throw new Error("Verification is read-only");
   // Fails closed on a malformed keyring before any row is touched.
   const currentKeyId = cipher.currentKeyId();
   const batchSize = options.batchSize ?? REENCRYPT_BATCH_SIZE;
@@ -277,6 +309,7 @@ export async function reencryptStoredCredentials(
 
   const fields: FieldReport[] = [];
   for (const field of options.fields ?? ENCRYPTED_FIELDS) {
+    if (options.verify && field.domain !== "byo") continue;
     const report: FieldReport = {
       label: field.label,
       scanned: 0,
@@ -331,12 +364,14 @@ export async function reencryptStoredCredentials(
     }
     fields.push(report);
   }
-  return { mode: options.apply ? "apply" : "dry-run", currentKeyId, fields, failures };
+  return { mode: options.apply ? "apply" : options.verify ? "verify" : "dry-run", currentKeyId, fields, failures };
 }
 
-/** Non-zero when anything needs attention: a failure, or a conflict to re-run. */
+/** Verify also fails on stale values; plain dry runs keep their usual exit semantics. */
 export function reportExitCode(report: ReencryptReport): number {
-  return report.fields.some((f) => f.failed > 0 || f.conflicts > 0) ? 1 : 0;
+  return report.fields.some((f) => f.failed > 0 || f.conflicts > 0 || (report.mode === "verify" && f.stale > 0))
+    ? 1
+    : 0;
 }
 
 export function formatReport(report: ReencryptReport): string {
@@ -357,19 +392,45 @@ export function formatReport(report: ReencryptReport): string {
   return lines.join("\n");
 }
 
-export const USAGE = "Usage: reencrypt-credentials.mjs [--apply]  (dry run unless --apply)";
+type Scope = "cloud" | "byo" | "migrate-byo" | "verify-byo" | "check-keyrings";
+const EXPLICIT_SCOPES = new Map<string, Scope>([
+  ["--byo", "byo"],
+  ["--migrate-byo", "migrate-byo"],
+  ["--verify", "verify-byo"],
+  ["--check-keyrings", "check-keyrings"],
+]);
+
+export const USAGE =
+  "Usage: reencrypt-credentials.mjs [--byo | --migrate-byo] [--apply] [--quiesced]\n" +
+  "       reencrypt-credentials.mjs --verify         (read-only BYO completion check)\n" +
+  "       reencrypt-credentials.mjs --check-keyrings (no database; both keyrings required)\n" +
+  "Default: cloud only, dry run. --migrate-byo --apply requires --quiesced.";
 
 /** Parses argv after the script path. Unknown arguments are refused. */
 export function parseArgs(
   args: readonly string[],
-): { apply: boolean } | { help: true } | { error: string } {
+): { apply: boolean; scope: Scope } | { help: true } | { error: string } {
   let apply = false;
+  let scope: Scope = "cloud";
+  let quiesced = false;
   for (const arg of args) {
+    const requested = EXPLICIT_SCOPES.get(arg);
     if (arg === "--apply") apply = true;
-    else if (arg === "--help" || arg === "-h") return { help: true };
+    else if (arg === "--quiesced") quiesced = true;
+    else if (requested) {
+      if (scope !== "cloud") return { error: "Select only one mode" };
+      scope = requested;
+    } else if (arg === "--help" || arg === "-h") return { help: true };
     // The argument is not echoed: a mistyped invocation must not copy a pasted
     // secret into the container log.
-    else return { error: "Unknown argument; only --apply and --help are accepted" };
+    else return { error: "Unknown argument" };
   }
-  return { apply };
+  if (apply && (scope === "verify-byo" || scope === "check-keyrings")) {
+    return { error: "Cannot apply in a read-only mode" };
+  }
+  if (quiesced && scope !== "migrate-byo") return { error: "--quiesced is only for BYO cutover" };
+  if (scope === "migrate-byo" && apply && !quiesced) {
+    return { error: "Drain all BYO readers and writers before --apply, then pass --quiesced" };
+  }
+  return { apply, scope };
 }

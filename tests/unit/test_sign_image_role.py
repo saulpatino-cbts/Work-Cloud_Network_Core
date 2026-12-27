@@ -435,7 +435,7 @@ class TestTheVerifierFailsClosedOnTheRole:
         # at Rekor. The cause must be named.
         outcome, fake = run_verify("web", "cli")
 
-        assert "not with role=cli" in str(outcome), outcome
+        assert "not as role 'cli'" in str(outcome), outcome
         assert "published before CORE #207" in str(outcome)
         # Attribution costs one extra call, and only on the failure path.
         assert any("-a" not in call for call in fake.calls), fake.calls
@@ -448,7 +448,7 @@ class TestTheVerifierFailsClosedOnTheRole:
         with pytest.raises(verify_published_image.VerifyError) as error:
             verify_published_image.verify(DIGEST_REF, "cli", IDENTITY, ISSUER, PREFIX, runner=fake)
 
-        assert "not with role" not in str(error.value), error.value
+        assert "not as role" not in str(error.value), error.value
 
     @pytest.mark.parametrize("role", ROLES)
     def test_a_correctly_signed_digest_passes_for_each_role(self, role):
@@ -497,14 +497,14 @@ class TestTheVerifierFailsClosedOnTheCommit:
         outcome, _ = self.run(self.OTHER, COMMIT)
 
         assert isinstance(outcome, verify_published_image.VerifyError)
-        assert f"not with role=api, commit={COMMIT}" in str(outcome), outcome
-        assert "CORE #361 (no commit annotation)" in str(outcome)
+        assert f"not for commit {COMMIT}" in str(outcome), outcome
+        assert "published before CORE #361" in str(outcome)
 
     def test_a_digest_published_before_the_change_is_rejected(self):
         outcome, _ = self.run(None, COMMIT)
 
         assert isinstance(outcome, verify_published_image.VerifyError)
-        assert "CORE #361 (no commit annotation)" in str(outcome)
+        assert "not for commit" in str(outcome)
 
     def test_a_wrong_role_is_still_blamed_on_the_role(self):
         fake = AnnotationAwareCosign("web", signed_commit=COMMIT)
@@ -513,7 +513,38 @@ class TestTheVerifierFailsClosedOnTheCommit:
                 DIGEST_REF, annotations("cli", COMMIT), (IDENTITY, ISSUER, PREFIX), fake
             )
 
-        assert "not with role=cli" in str(error.value)
+        assert "not as role 'cli'" in str(error.value)
+
+    def test_a_role_cannot_smuggle_a_commit_pair(self):
+        fake = AnnotationAwareCosign("api", signed_commit=COMMIT)
+
+        with pytest.raises(verify_published_image.UsageError):
+            verify_published_image.verify_annotated(
+                DIGEST_REF, {"role": f"api,commit={COMMIT}"}, (IDENTITY, ISSUER, PREFIX), fake
+            )
+
+        assert fake.calls == []
+
+    def test_unknown_keys_are_a_usage_error(self):
+        with pytest.raises(verify_published_image.UsageError):
+            verify_published_image.verify_annotated(
+                DIGEST_REF, {"role": "api", "branch": "main"}, (IDENTITY, ISSUER, PREFIX)
+            )
+
+    def test_annotations_are_signed_in_a_fixed_order(self):
+        fake = AnnotationAwareCosign("api", signed_commit=COMMIT)
+
+        verify_published_image.verify_annotated(
+            DIGEST_REF, {"commit": COMMIT, "role": "api"}, (IDENTITY, ISSUER, PREFIX), fake
+        )
+
+        pairs = [fake.calls[0][i + 1] for i, a in enumerate(fake.calls[0]) if a == "-a"]
+        assert pairs == ["role=api", f"commit={COMMIT}"]
+
+    def test_a_role_only_failure_does_not_mention_the_commit(self):
+        outcome, _ = run_verify("web", "cli")
+
+        assert "commit" not in str(outcome).split("cosign said:")[0], outcome
 
     def test_without_a_commit_no_commit_annotation_is_demanded(self):
         outcome, fake = self.run(None, None)

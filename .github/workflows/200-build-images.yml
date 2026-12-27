@@ -332,6 +332,8 @@ jobs:
       # repository and one signed subject name — the digest is the only thing that
       # differs, and the role tags are applied later by `tag-images`, so without
       # this the signature says nothing about which image a digest is (CORE #207).
+      # The script also signs `-a commit=<github.sha>` (CORE #361), so the build
+      # commit the `*-sha-<7>` tag names is signed material too.
       - name: Sign and attest ${{ matrix.name }} image
         env:
           DIGEST: ${{ steps.build.outputs.digest }}

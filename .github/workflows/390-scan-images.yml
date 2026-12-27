@@ -132,6 +132,7 @@ jobs:
     outputs:
       matrix: ${{ steps.resolve.outputs.matrix }}
       has_targets: ${{ steps.resolve.outputs.has_targets }}
+      commit: ${{ steps.resolve.outputs.commit }}
     steps:
       # A workflow_dispatch can select any branch, and that run would execute the
       # branch's copy of this file (and mint an OIDC token for it). Scan from main
@@ -179,6 +180,7 @@ jobs:
     env:
       IMAGE_REF: ${{ matrix.ref }}
       IMAGE_KEY: ${{ matrix.key }}
+      IMAGE_COMMIT: ${{ needs.targets.outputs.commit }}
     steps:
       - name: Checkout main
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -225,8 +227,14 @@ jobs:
       # not merely an image this repository signed (CORE #207). Digests published
       # before #207 carry no role annotation and fail here; 390 runs after 200 has
       # published, so that detects rather than gates.
+      #
+      # IMAGE_COMMIT is the manifest's 40-hex `commit`, which 200 signs on every
+      # digest as `commit=<sha>` (CORE #361). Passing it proves the digest was built
+      # from the commit its `*-sha-<7>` tag names, not merely labelled so. Digests
+      # published before #361 carry no commit annotation and fail here, likewise
+      # detective only.
       - name: Verify signature, role and provenance
-        run: python3 scripts/ci/verify_published_image.py "$IMAGE_REF" "$IMAGE_KEY"
+        run: python3 scripts/ci/verify_published_image.py "$IMAGE_REF" "$IMAGE_KEY" "$IMAGE_COMMIT"
 
       # The scan runs twice over the same immutable digest because the action emits
       # ONE format per invocation, and the two outputs need different things:

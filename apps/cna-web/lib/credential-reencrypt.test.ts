@@ -140,7 +140,8 @@ function seed() {
   const v2Old = crypto.encryptAs("v2", "azure-sp-secret-fixture");
   // A legacy (pre-keyring) value: iv:tag:ct with no AAD, built like the old lib/crypto.ts did.
   const legacy = legacyEncrypt(OLD_KEY, "aws-secret-fixture");
-  const byo = crypto.encrypt("sk-byo-fixture");
+  // A pre-cutover BYO value under the cloud keyring, in the legacy form Phase 1 wrote.
+  const byo = crypto.encryptAs("legacy", "sk-byo-fixture");
   const creds: CredRow[] = [
     { id: "c1", spSecretEnc: v2Old, awsSecretEnc: null, updatedAt: T0 },
     { id: "c2", spSecretEnc: null, awsSecretEnc: legacy, updatedAt: T0 },

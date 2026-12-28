@@ -4,8 +4,10 @@ import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("./crypto", () => ({
-  encrypt: vi.fn((value: string) => `sealed(${value.length})`),
-  decrypt: vi.fn(),
+  byoCipher: {
+    encrypt: vi.fn((value: string) => `sealed(${value.length})`),
+    decrypt: vi.fn(),
+  },
 }));
 
 /**
@@ -508,7 +510,10 @@ describe("configuration epoch: observation (CORE #318 item 1)", () => {
   it("runs under local lock and statement timeouts with the transaction bound", async () => {
     await observeByoConfig();
     expect(db.state.setConfigArgs).toEqual([[`${BYO_ACK_LOCK_TIMEOUT_MS}ms`, `${BYO_ACK_STATEMENT_TIMEOUT_MS}ms`]]);
-    expect(db.state.transactionOptions).toEqual([{ timeout: BYO_ACK_TRANSACTION_TIMEOUT_MS }]);
+    expect(db.state.transactionOptions).toEqual([{
+      timeout: BYO_ACK_TRANSACTION_TIMEOUT_MS,
+      isolationLevel: "ReadCommitted",
+    }]);
     expect(db.state.log.slice(0, 5)).toEqual([
       "begin",
       "set_config",

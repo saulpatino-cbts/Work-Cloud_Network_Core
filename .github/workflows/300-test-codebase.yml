@@ -509,26 +509,64 @@ jobs:
           echo "OK: none present"
 
       # CORE #165. The credential re-encrypt job ships in the web image as
-      # type-stripped .ts plus an .mjs entry point that imports @prisma/client;
-      # nothing else exercises that path. `--help` proves every module resolves
-      # and loads (the imports are static); running with no keyring proves the
-      # job refuses (exit 2) before it opens any database connection.
+      # type-stripped .ts plus an .mjs entry point. `--help` loads the static
+      # modules; no keyring must be refused before database access. A throwaway
+      # keyring with no database URL exercises the dynamic Prisma client import.
       - name: Smoke test — web image's credential re-encrypt job loads
         if: matrix.key == 'web'
         run: |
           set -euo pipefail
           docker run --rm --entrypoint node cna-ci:web \
             credential-tools/scripts/reencrypt-credentials.mjs --help
+          smoke_key=$(openssl rand -base64 32)
           set +e
           docker run --rm --entrypoint node -e CREDENTIAL_ENCRYPTION_KEY= cna-ci:web \
             credential-tools/scripts/reencrypt-credentials.mjs
           status=$?
+          out=$(CREDENTIAL_ENCRYPTION_KEY="$smoke_key" docker run --rm --entrypoint node --network none \
+            -e CREDENTIAL_ENCRYPTION_KEY -e CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS= \
+            -e DATABASE_URL= cna-ci:web credential-tools/scripts/reencrypt-credentials.mjs 2>&1)
+          db_status=$?
           set -e
           if [ "$status" -ne 2 ]; then
             echo "FAIL: expected exit 2 (refused: no keyring), got $status"
             exit 1
           fi
           echo "OK: refused without a keyring"
+          if [ "$db_status" -ne 2 ] || ! grep -q "aborted: database error" <<<"$out"; then
+            echo "FAIL: expected Prisma to load and abort on the missing database URL (exit 2), got $db_status"
+            exit 1
+          fi
+
+      # CORE #324. The legacy provider text scrub ships the same way, with the
+      # display-redaction modules it reuses. `--help` proves the module closure
+      # resolves under type stripping (the entry point imports it before parsing
+      # arguments); no CNA_APPLIANCE_CLOUD must be refused (exit 2) before any
+      # database access; with a cloud but no DATABASE_URL it must load
+      # @prisma/client and abort on the database (exit 2, "aborted").
+      - name: Smoke test — web image's legacy provider text scrub loads
+        if: matrix.key == 'web'
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint node cna-ci:web \
+            provider-text-tools/scripts/scrub-legacy-provider-text.mjs --help
+          set +e
+          docker run --rm --entrypoint node -e CNA_APPLIANCE_CLOUD= cna-ci:web \
+            provider-text-tools/scripts/scrub-legacy-provider-text.mjs
+          status=$?
+          out=$(docker run --rm --entrypoint node -e CNA_APPLIANCE_CLOUD=azure -e DATABASE_URL= cna-ci:web \
+            provider-text-tools/scripts/scrub-legacy-provider-text.mjs 2>&1)
+          db_status=$?
+          set -e
+          if [ "$status" -ne 2 ]; then
+            echo "FAIL: expected exit 2 (refused: no appliance cloud), got $status"
+            exit 1
+          fi
+          if [ "$db_status" -ne 2 ] || ! grep -q "aborted: database error" <<<"$out"; then
+            echo "FAIL: expected exit 2 with a database abort, got $db_status: $out"
+            exit 1
+          fi
+          echo "OK: refused without a cloud; loads @prisma/client and aborts without a database"
 
   # ------------------------------------------------------------------
   # 5c. Prisma migrations against a real PostgreSQL (TODO.md T-716)
@@ -601,6 +639,11 @@ jobs:
         # `migrate deploy` level shows up here, not in production.
         run: sh prisma/migrate.sh
 
+      - name: Removing LOCAL_ADMIN_PASSWORD revokes break-glass (CORE #322)
+        # Seeds a local admin and a session, re-runs the seed with the variable
+        # unset, and fails unless both are revoked.
+        run: bash ../../scripts/ci/check_break_glass_revocation.sh
+
       - name: BYO configuration epoch against real PostgreSQL (CORE #318)
         # The unit suite drives lib/ai-byo-credentials.ts against an in-memory
         # fake; only a real Postgres shows the row locks, ON CONFLICT and
@@ -613,6 +656,16 @@ jobs:
         env:
           CNA_PG_INTEGRATION: "1"
         run: npx vitest run lib/ai-byo-credentials.pg.test.ts
+
+      - name: Credential re-encrypt job against real PostgreSQL (CORE #309)
+        # credential-reencrypt.test.ts uses an in-memory fake; this runs the
+        # job's real Prisma filters, `updatedAt` compare-and-swap and explicit
+        # `updatedAt` preservation against the migrated schema. Same opt-in and
+        # loopback/disposable-database guard as the step above; it refuses to
+        # run if the database holds CloudCredential rows it did not create.
+        env:
+          CNA_PG_INTEGRATION: "1"
+        run: npx vitest run lib/credential-reencrypt.pg.test.ts
 
       - name: PostgreSQL rate-limit integration test
         env:

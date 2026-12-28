@@ -1,4 +1,5 @@
 import { createCipheriv, randomBytes } from "crypto";
+import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync, statSync } from "fs";
 import { join, relative } from "path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -106,6 +107,8 @@ function fakeDb(
         return { count: 1 };
       }),
     },
+    $queryRaw: vi.fn(async () => []),
+    $executeRaw: vi.fn<(sql: TemplateStringsArray, ...values: unknown[]) => Promise<number>>(async () => 0),
     // Interactive transaction: the callback gets this db; a throw undoes the
     // settings writes it made (the only table written inside one).
     $transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => {
@@ -137,7 +140,8 @@ function seed() {
   const v2Old = crypto.encryptAs("v2", "azure-sp-secret-fixture");
   // A legacy (pre-keyring) value: iv:tag:ct with no AAD, built like the old lib/crypto.ts did.
   const legacy = legacyEncrypt(OLD_KEY, "aws-secret-fixture");
-  const byo = crypto.encrypt("sk-byo-fixture");
+  // A pre-cutover BYO value under the cloud keyring, in the legacy form Phase 1 wrote.
+  const byo = crypto.encryptAs("legacy", "sk-byo-fixture");
   const creds: CredRow[] = [
     { id: "c1", spSecretEnc: v2Old, awsSecretEnc: null, updatedAt: T0 },
     { id: "c2", spSecretEnc: null, awsSecretEnc: legacy, updatedAt: T0 },
@@ -189,11 +193,10 @@ describe("credential re-encrypt job", () => {
     expect(report.fields.map((f) => f.rewritten)).toEqual([1, 1, 1]);
     expect(reportExitCode(report)).toBe(0);
 
-    // Phase 1: every value is now legacy-format under the new key — readable by
-    // a pre-keyring image holding NEW_KEY — and the old key can be dropped.
+    // Phase 2: every value is now v2 under the new key id, and the old key can be dropped.
     setKeys(NEW_KEY);
     for (const value of [creds[0].spSecretEnc!, creds[1].awsSecretEnc!, settings[0].value]) {
-      expect(value.split(":")).toHaveLength(3);
+      expect(value.split(":").slice(0, 2)).toEqual(["v2", crypto.currentKeyId()]);
       expect(crypto.needsReencryption(value)).toBe(false);
     }
     expect(crypto.decrypt(creds[0].spSecretEnc!)).toBe("azure-sp-secret-fixture");
@@ -315,12 +318,12 @@ describe("credential re-encrypt job", () => {
     expect(db.cloudCredential.findMany).not.toHaveBeenCalled();
   });
 
-  it("Phase 1: leaves values the current key already opens byte-for-byte untouched", async () => {
+  it("Phase 2: converts current-key legacy values to v2 and leaves current-key v2 untouched", async () => {
     setKeys(NEW_KEY);
-    const currentLegacy = crypto.encrypt("already-current");
-    const currentV2 = crypto.encryptAs("v2", "already-current-v2");
+    const currentLegacy = crypto.encryptAs("legacy", "already-current");
+    const currentV2 = crypto.encrypt("already-current-v2");
     setKeys(OLD_KEY);
-    const previousLegacy = crypto.encrypt("under-previous-key");
+    const previousLegacy = crypto.encryptAs("legacy", "under-previous-key");
     const creds: CredRow[] = [
       { id: "a", spSecretEnc: currentLegacy, awsSecretEnc: null, updatedAt: T0 },
       { id: "b", spSecretEnc: currentV2, awsSecretEnc: null, updatedAt: T0 },
@@ -329,12 +332,13 @@ describe("credential re-encrypt job", () => {
     setKeys(NEW_KEY, OLD_KEY);
     const db = fakeDb(creds, []);
     const report = await reencryptStoredCredentials(db as unknown as ReencryptDb, cipher, { apply: true });
-    expect(report.fields[0]).toMatchObject({ scanned: 3, current: 2, stale: 1, rewritten: 1 });
-    expect(creds[0].spSecretEnc).toBe(currentLegacy);
+    expect(report.fields[0]).toMatchObject({ scanned: 3, current: 1, stale: 2, rewritten: 2 });
     expect(creds[1].spSecretEnc).toBe(currentV2);
-    expect(creds[2].spSecretEnc).not.toBe(previousLegacy);
-    expect(creds[2].spSecretEnc!.split(":")).toHaveLength(3);
-    expect(db.cloudCredential.updateMany).toHaveBeenCalledTimes(1);
+    for (const [row, plaintext] of [[creds[0], "already-current"], [creds[2], "under-previous-key"]] as const) {
+      expect(row.spSecretEnc!.split(":").slice(0, 2)).toEqual(["v2", crypto.currentKeyId()]);
+      expect(crypto.decrypt(row.spSecretEnc!)).toBe(plaintext);
+    }
+    expect(db.cloudCredential.updateMany).toHaveBeenCalledTimes(2);
   });
 
   it("pages through rows by keyset", async () => {
@@ -350,7 +354,7 @@ describe("credential re-encrypt job", () => {
     creds.forEach((c, i) => expect(crypto.decrypt(c.spSecretEnc!)).toBe(`s${i}`));
     // A key nobody configured cannot open what the job wrote.
     setKeys(STRANGER_KEY);
-    expect(() => crypto.decrypt(creds[0].spSecretEnc!)).toThrow("Ciphertext is tampered or the key is wrong");
+    expect(() => crypto.decrypt(creds[0].spSecretEnc!)).toThrow("is not in the keyring");
   });
 
   it("keeps scanning when the last row of a batch is deleted between batches", async () => {
@@ -376,12 +380,49 @@ describe("credential re-encrypt job", () => {
     expect(reportExitCode(report)).toBe(0);
   });
 
-  it("parses only --apply and --help, and never echoes an unknown argument", () => {
-    expect(parseArgs([])).toEqual({ apply: false });
-    expect(parseArgs(["--apply"])).toEqual({ apply: true });
+  it("keeps default rotation cloud-only and guards BYO cutover writes", () => {
+    expect(parseArgs([])).toEqual({ scope: "cloud", apply: false });
+    expect(parseArgs(["--apply"])).toEqual({ scope: "cloud", apply: true });
+    expect(parseArgs(["--byo", "--apply"])).toEqual({ scope: "byo", apply: true });
+    expect(parseArgs(["--migrate-byo"])).toEqual({ scope: "migrate-byo", apply: false });
+    expect(parseArgs(["--migrate-byo", "--apply"])).toHaveProperty("error");
+    expect(parseArgs(["--apply", "--quiesced"])).toHaveProperty("error");
+    expect(parseArgs(["--byo", "--migrate-byo", "--quiesced"])).toHaveProperty("error");
+    expect(parseArgs(["--migrate-byo", "--quiesced", "--apply"]))
+      .toEqual({ scope: "migrate-byo", apply: true });
+    expect(parseArgs(["--verify"])).toEqual({ scope: "verify-byo", apply: false });
+    expect(parseArgs(["--check-keyrings"])).toEqual({ scope: "check-keyrings", apply: false });
+    for (const flags of [["--verify", "--apply"], ["--verify", "--migrate-byo"], ["--check-keyrings", "--apply"]]) {
+      expect(parseArgs(flags)).toHaveProperty("error");
+    }
     expect(parseArgs(["--help"])).toEqual({ help: true });
     const refused = parseArgs(["--key=s3cr3t-pasted"]);
     expect("error" in refused && refused.error).not.toContain("s3cr3t");
+  });
+
+  it("checks cross-ring overlap without a database and prints no key material", () => {
+    const script = join(__dirname, "../scripts/reencrypt-credentials.mjs");
+    const env = { ...process.env };
+    delete env.DATABASE_URL;
+    const check = (prev: string) => spawnSync(process.execPath, [script, "--check-keyrings"], {
+      encoding: "utf8",
+      env: {
+        ...env,
+        CREDENTIAL_ENCRYPTION_KEY: OLD_KEY,
+        CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS: NEW_KEY,
+        CNA_BYO_KEY_ENCRYPTION_KEY: STRANGER_KEY,
+        CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS: prev,
+      },
+    });
+    const clean = check("");
+    expect(clean.status).toBe(0);
+    expect(clean.stdout).toContain("keyrings are valid and disjoint");
+    const overlap = check(NEW_KEY);
+    expect(overlap.status).toBe(2);
+    expect(overlap.stderr).toContain("must not overlap");
+    for (const key of [OLD_KEY, NEW_KEY, STRANGER_KEY]) {
+      expect(clean.stdout + clean.stderr + overlap.stdout + overlap.stderr).not.toContain(key);
+    }
   });
 });
 
@@ -404,6 +445,83 @@ describe("re-encryption keeps a valid BYO data-egress acknowledgement (CORE #179
   });
   const ackOf = (settings: SettingRow[]) =>
     JSON.parse(settings.find((r) => r.key === BYO_DATA_EGRESS_ACK_KEY)!.value) as Record<string, unknown>;
+
+  it("cuts over only BYO rows, preserves epoch and consent, and reruns cleanly", async () => {
+    const { creds, settings } = seed();
+    const legacy = settings[0].value;
+    const v2 = crypto.encryptAs("v2", "second-byo-fixture");
+    settings.find((r) => r.key === "ai.byo.openai.apiKey")!.value = v2;
+    const ack = ackRow(settings, byoCredentialVersion(PROVIDERS, blobsOf(settings)));
+    ack.value = JSON.stringify({ ...JSON.parse(ack.value), configEpoch: "epoch-fixture" });
+    const epoch = { key: "ai.byo.configEpoch", value: '{"epoch":"epoch-fixture"}', updatedAt: T0 };
+    settings.push(ack, epoch);
+    const db = fakeDb(creds, settings);
+    vi.stubEnv("CNA_BYO_KEY_ENCRYPTION_KEY", STRANGER_KEY);
+    vi.stubEnv("CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS", "");
+    setKeys(NEW_KEY, OLD_KEY);
+    const fields = ENCRYPTED_FIELDS.filter((field) => field.domain === "byo");
+    const run = (apply: boolean, selected = crypto.createByoMigrationCipher()) =>
+      reencryptStoredCredentials(db as unknown as ReencryptDb, selected, { apply, fields });
+
+    // Neither runtime nor ordinary BYO rotation falls back, even when both
+    // cloud keys are present. Only the cutover can open both old formats.
+    expect((await run(false, crypto.byoCipher)).fields[0]).toMatchObject({ failed: 2 });
+    expect((await run(false)).fields[0]).toMatchObject({ stale: 2, failed: 0, rewritten: 0 });
+    expect(settings[0].value).toBe(legacy);
+    expect((await run(true)).fields[0]).toMatchObject({ rewritten: 2, failed: 0, conflicts: 0 });
+    expect(db.$executeRaw.mock.calls[0]?.[0].join("?")).toContain("pg_advisory_xact_lock");
+    expect(db.$executeRaw.mock.calls[0]?.slice(1)).toEqual(["cna.app-setting", "ai.byo.configEpoch"]);
+    expect(db.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(db.appSetting.updateMany.mock.invocationCallOrder[0]);
+    expect((await run(true)).fields[0]).toMatchObject({ current: 2, stale: 0, rewritten: 0 });
+    expect(db.cloudCredential.findMany).not.toHaveBeenCalled();
+    expect(db.cloudCredential.updateMany).not.toHaveBeenCalled();
+    expect(() => crypto.decrypt(settings[0].value)).toThrow();
+    expect(epoch).toEqual({ key: "ai.byo.configEpoch", value: '{"epoch":"epoch-fixture"}', updatedAt: T0 });
+    expect(ackOf(settings)).toMatchObject({
+      credentialVersion: byoCredentialVersion(PROVIDERS, blobsOf(settings)),
+      configEpoch: "epoch-fixture",
+    });
+    vi.stubEnv("CREDENTIAL_ENCRYPTION_KEY", undefined);
+    vi.stubEnv("CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS", undefined);
+    expect((await run(false, crypto.byoCipher)).fields[0]).toMatchObject({ current: 2, stale: 0, failed: 0 });
+    expect(crypto.byoCipher.decrypt(settings[0].value)).toBe("sk-byo-fixture");
+    expect(crypto.byoCipher.decrypt(settings.find((r) => r.key === "ai.byo.openai.apiKey")!.value))
+      .toBe("second-byo-fixture");
+  });
+
+  it("rejects any source/destination overlap, including decrypt-only keys", () => {
+    setKeys(NEW_KEY, OLD_KEY);
+    vi.stubEnv("CNA_BYO_KEY_ENCRYPTION_KEY", STRANGER_KEY);
+    vi.stubEnv("CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS", OLD_KEY);
+    expect(() => crypto.createByoMigrationCipher()).toThrow("Cloud and BYO keyrings must not overlap");
+  });
+
+  it("verification refuses stale or unreadable BYO rows without writing", async () => {
+    vi.stubEnv("CNA_BYO_KEY_ENCRYPTION_KEY", OLD_KEY);
+    vi.stubEnv("CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS", "");
+    const { creds, settings } = seed();
+    settings[0].value = crypto.byoCipher.encrypt("verify-fixture");
+    const fields = ENCRYPTED_FIELDS.filter((field) => field.domain === "byo");
+    const db = fakeDb(creds, settings);
+    const verify = () => reencryptStoredCredentials(db as unknown as ReencryptDb, crypto.byoCipher, {
+      apply: false, verify: true, fields,
+    });
+    const clean = await verify();
+    expect(clean.mode).toBe("verify");
+    expect(reportExitCode(clean)).toBe(0);
+    expect(reportExitCode({ ...clean, fields: [{ ...clean.fields[0], conflicts: 1 }] })).toBe(1);
+    vi.stubEnv("CNA_BYO_KEY_ENCRYPTION_KEY", NEW_KEY);
+    vi.stubEnv("CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS", OLD_KEY);
+    const stale = await verify();
+    expect(stale.fields[0]).toMatchObject({ stale: 1, failed: 0 });
+    expect(reportExitCode(stale)).toBe(1);
+    vi.stubEnv("CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS", "");
+    const unreadable = await verify();
+    expect(unreadable.fields[0]).toMatchObject({ failed: 1 });
+    expect(reportExitCode(unreadable)).toBe(1);
+    expect(db.$transaction).not.toHaveBeenCalled();
+    expect(db.cloudCredential.findMany).not.toHaveBeenCalled();
+  });
 
   it("uses the same ack key and credential version as the web tier", () => {
     expect(BYO_DATA_EGRESS_ACK_SETTING_KEY).toBe(BYO_DATA_EGRESS_ACK_KEY);

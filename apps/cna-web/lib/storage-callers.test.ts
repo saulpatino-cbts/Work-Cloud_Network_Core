@@ -64,7 +64,7 @@ import {
 } from "../app/(dashboard)/engagements/[id]/client-deliverables/actions";
 import { uploadDocument } from "../app/(dashboard)/engagements/[id]/documents/actions";
 import { saveDiagramSource } from "../app/(dashboard)/engagements/[id]/diagram/actions";
-import { PORTAL_BASE_URL_UNAVAILABLE } from "./portal-token";
+import { PORTAL_BASE_URL_UNAVAILABLE, portalSigningKeyId } from "./portal-token";
 
 function form() {
   const data = new FormData();
@@ -280,6 +280,13 @@ describe.each(["aws", "azure"])("%s API portal publishing", (cloud) => {
     const sent = publishBody().portal_link_base as string;
     const payload = sent.split("/api/portal/")[1].split(".")[1];
     expect(JSON.parse(Buffer.from(payload, "base64url").toString("utf8")).jti).toBe(data.id);
+  });
+
+  it("records which key signed the token, so a key switch can be flagged (CORE #308)", async () => {
+    mocks.fetch.mockResolvedValue(publishResponse());
+    await publishClientPortal("eng-a");
+    const data = mocks.createPortalToken.mock.calls[0][0].data as { signingKeyId: string };
+    expect(data.signingKeyId).toBe(portalSigningKeyId());
   });
 
   it("SUPERSEDES every older live link for the engagement when it republishes", async () => {

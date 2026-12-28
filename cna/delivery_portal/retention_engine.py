@@ -91,16 +91,32 @@ class RetentionEngine:
 
         Call this when the retention window has expired.
         Logs deletion before executing — irreversible operation.
+
+        Refuses (FirstDeliveryError) unless a valid first-delivery marker is
+        recorded: deleting a legacy delivery's portal page without one would
+        let a fresh artifact republish it into a new window (board CORE #350).
         """
+        from cna.delivery_portal.first_delivery import MARKER_NAME, read_anchor
+
+        if read_anchor(deployer, engagement_id, datetime.now(UTC)) is None:
+            from cna.delivery_portal.first_delivery import FirstDeliveryError
+
+            raise FirstDeliveryError(
+                f"Engagement {engagement_id} has no first-delivery record; record a reviewed "
+                "backfill (`cna publish backfill-first-delivery`) before retention cleanup."
+            )
         logger.warning(
             "RETENTION ENFORCEMENT: Deleting all remote storage for [%s] on %s.",
             engagement_id,
             cloud,
         )
+        # The write-once first-delivery marker survives (board CORE #350): without
+        # it a fresh artifact could republish the engagement into a new window.
+        keep = frozenset({MARKER_NAME})
         if cloud == "aws":
-            deployer.delete_prefix(prefix=engagement_id)
+            deployer.delete_prefix(prefix=engagement_id, keep=keep)
         elif cloud == "azure":
-            deployer.delete_container()
+            deployer.delete_blobs(keep=keep)
         else:
             raise ValueError(f"Unknown cloud provider: {cloud!r}")
         logger.info("RETENTION ENFORCEMENT COMPLETE: [%s] on %s.", engagement_id, cloud)

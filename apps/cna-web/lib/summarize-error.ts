@@ -13,7 +13,7 @@ export const MAX_LEN = 220;
 // tests/fixtures/discovery_block_reasons.json).
 export const CATEGORIZED_REASON_MAX_LEN = 1000;
 // cna/api_errors.py deliberately omits the SDK cause from this message.
-const AWS_SANITIZED_DOWNSTREAM_ERROR = "A downstream AWS service request failed. See the API logs for details.";
+export const AWS_SANITIZED_DOWNSTREAM_ERROR = "A downstream AWS service request failed. See the API logs for details.";
 const AWS_AUTHORIZATION_ERROR = /\b(?:AccessDenied(?:Exception)?|UnauthorizedOperation)\b|not authorized to perform|access denied/i;
 export const AZURE_ACCESS_DENIED_ADVICE = `Access denied by Azure — grant the service principal ${AZURE_DISCOVERY_REQUIRED_ROLE} on this subscription, then re-run discovery.`;
 export const AWS_ACCESS_DENIED_ADVICE =

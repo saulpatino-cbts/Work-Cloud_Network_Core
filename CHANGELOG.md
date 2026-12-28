@@ -9,7 +9,104 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.0.0] - 2026-12-26
+### Added
+
+- **The trusted engagement bundle for portal publication (CORE #351).** An
+  appliance's `320` downloaded the bundle from its own run, which never produced
+  one, and nothing proved which workflow made it. The Core now owns the format
+  and both ends:
+  - `cna bundle create --engagement-id --environment --output-dir` writes a
+    deterministic `engagement-bundle-<engagement_id>-<environment>.tar.gz`
+    (gzip `mtime` 0, sorted members, `created_at` from `SOURCE_DATE_EPOCH` or
+    the newest source file, never the wall clock) holding `bundle-manifest.json`
+    (`schema_version` 1, `kind`, `engagement_id`, `environment`, `created_at`,
+    `cna_version`, `build_sha`, and a `path`/`sha256`/`size` list),
+    `<engagement_id>/reports/deliverable_manifest.json` marked
+    `"path_base": "engagement"` with engagement-relative paths, the optional
+    `reports/findings_report.json` and the deliverables. It reads the store's
+    own layout (working-directory-relative record paths included), refuses a
+    deliverable outside the engagement directory, refuses a record naming the
+    access record (a hard-link alias included), and refuses inputs over the
+    limits `extract` enforces. It prints one
+    JSON line with `artifact_name`, `archive`, `sha256` and `file_count`.
+  - `cna bundle extract --archive --engagement-id --environment
+    --expected-sha256 --dest` checks the digest, lists every member before
+    writing, and refuses absolute paths, `..`, backslashes, members outside
+    `<engagement_id>/`, symlinks, hard links, devices, FIFOs, duplicates,
+    unlisted files, oversize archives, and any engagement, environment,
+    schema, size or digest mismatch. It extracts only into an empty root and
+    removes what it wrote on refusal. A missing, truncated or corrupt archive
+    and a member colliding with another on disk are refusals too. Refusals
+    exit 3.
+  - `cna publish run` rebases the record paths of a manifest marked
+    `"path_base": "engagement"`, so it runs unchanged with `--data-dir <dest>`;
+    any other manifest keeps its path format.
+
+  The appliances own the plumbing: one approved producer workflow on
+  `refs/heads/main` that uploads and attests the archive, and a `320` that takes
+  the producer `run_id`, verifies the attestation, then extracts — all before
+  any cloud login (saulpatino-cbts/Work-Cloud_Network_Azure_Appliance#167,
+  saulpatino-cbts/Work-Cloud_Network_AWS_Appliance#225). `CLAUDE.md` records it
+  as contract item 6.
+
+### Changed
+
+- **Build catalog v2: a digest-only, per-role contract for vendor registries
+  (CORE #354).** `latest-build.json` gains `schema_version: 2`,
+  `registries.dockerhub` and `evidence{}` (`role_annotation`, `provenance:
+  slsaprovenance02`, `sbom: buildkit-spdx`, `signature_storage:
+  oci-referrers`). Every v1 key is unchanged, so `390`,
+  `370` and the appliances' current readers are unaffected. The schema is
+  `.deployment-catalog/latest-build.schema.json`. `CLAUDE.md` contract item 2
+  records the rules for the vendor registries:
+  - a digest is identical in every registry;
+  - signatures and attestations are copied with the digest as OCI referrers
+    (the pinned cosign v3 writes Sigstore bundles there; legacy `.sig` / `.att`
+    tags of older digests are copied too), never re-signed;
+  - an SBOM is required from v2;
+  - the Docker Hub fallback is bounded and never automatic;
+  - v1 digests can be rollback targets only from Docker Hub.
+
+  The mirror job that copies to vendor ECR and ACR and adds
+  `registries.ecr` / `registries.acr` is a follow-up. It needs the vendor
+  registries and their push trust first. Appliances:
+  saulpatino-cbts/Work-Cloud_Network_AWS_Appliance#174,
+  saulpatino-cbts/Work-Cloud_Network_Azure_Appliance#134.
+
+- **DD-019 retention runs from a write-once first-delivery date (CORE #350).**
+  `cna publish run` used to anchor the 90-day window on the local access
+  record's `issued_at`, which every republish rewrote and which an appliance
+  `320` run (a fresh artifact) did not carry. The anchor is now
+  `.cna-first-delivery.json` in the publish storage, beside the deliverables
+  (`{"schema_version": 1, "engagement_id", "first_delivered_at"}`), created
+  once with create-if-absent (S3 `If-None-Match: *`; Azure
+  `upload_blob(overwrite=False)`; an S3 409 conflict is retried) and never
+  rewritten. A first delivery records it only after the portal page is
+  uploaded, so a failed publish starts no window, and retention enforcement
+  deletes everything but the marker (and refuses to delete anything while
+  the marker is missing, so a legacy delivery needs a reviewed backfill
+  first). Every publish checks it after signing is
+  prepared and before any upload (and again, with a fresh clock, right before
+  uploading), re-reads it before refusing so a concurrent first delivery is
+  adopted, and exits **3** with a
+  URL-free message when the window has closed, when the marker is unparsable,
+  names another engagement or lies more than five minutes in the future, or
+  when it is missing although the engagement was delivered before (a remote
+  `index.html` or a local access record). The access record and
+  `--record-file` gain `first_delivered_at`. Legacy deliveries use the new
+  `cna publish backfill-first-delivery`: a dry run proposes the earliest
+  trusted `--evidence` instant, refuses missing, unparsable or future evidence,
+  and `--apply` needs `--board-decision` and never overwrites; evidence
+  earlier than an existing marker is refused for a board decision. The API's own
+  publish path already anchored on its earliest, append-only
+  `PortalPublication` row and is unchanged. Appliances: `320` passes the CLI's
+  exit status through (saulpatino-cbts/Work-Cloud_Network_Azure_Appliance#166,
+  saulpatino-cbts/Work-Cloud_Network_AWS_Appliance#225); the publish identity
+  needs read on the marker, which blob read grants on Azure. On AWS it also
+  needs `s3:ListBucket` on the engagement prefix: without it a missing marker
+  reads as 403, which fails closed (exit 3), not as a first delivery. Any
+  storage failure on the marker is a sanitized exit-3 refusal, and the
+  recorded instant is taken after the portal upload, not at link issuance.
 
 ### Removed
 
@@ -24,6 +121,77 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   topologies still load; nothing fills it. To collect security findings again,
   wire a collector first, settle its data classification, and only then ask the
   appliance for the grant.
+
+### Security
+
+- **Every published digest is signed with its build commit (CORE #361).**
+  `scripts/ci/sign_image.sh` now signs `cosign sign -a role=<role> -a
+  commit=<GITHUB_SHA>`, so the commit the `*-sha-<7>` tag and the catalog
+  `commit` name becomes signed material, as the role did in CORE #207.
+  `390-scan-images` re-verifies it with `-a commit=<manifest commit>`
+  (`verify_published_image.py` takes the commit as an optional third argument
+  and names a commit mismatch as such). This closes, on the core side, the gap
+  the appliances' `check_rollback_schema_floor.py` documents: it read the floor
+  commit from the tag, which the signature does not bind. Digests published
+  before this change carry no commit annotation. The appliances' side is pending,
+  tracked in saulpatino-cbts/Work-Cloud_Network_AWS_Appliance#238 and
+  saulpatino-cbts/Work-Cloud_Network_Azure_Appliance#193: until those land and
+  `REQUIRE_SIGNED_IMAGE_COMMIT` is turned on, the floor check still reads the tag.
+
+- **Stored credentials are written as v2 ciphertext (CORE #304, Phase 2).**
+  Both tiers now write `v2:<kid>:<iv>:<tag>:<ct>`, binding the key id into the
+  GCM tag. Legacy values stay readable, and the re-encrypt job now also converts
+  current-key legacy values; run it (dry run, then `--apply`, then a dry run
+  with `stale=0 failed=0`) once every replica runs this release. Safe because
+  both appliances' 210/220 rollback floor now refuses any digest older than the
+  #306 v2 reader (`9aab3d5`; AWS #229, Azure #186). A rollback below this
+  release is still possible down to that floor; nothing older can be deployed.
+
+- **Separate BYO provider keys from cloud credentials (CORE #346).** Web and
+  API use the dedicated BYO keyring; the API no longer needs the cloud keyring.
+  Existing BYO rows require a quiesced re-encrypt before the new release serves
+  traffic. See the runtime inventory for the cutover and rollback constraints.
+
+- **Break-glass stays revoked after a redeploy (CORE #341).** The migrator
+  records revocation in the same transaction as credential and session removal.
+  Restoring a revoked login requires a separate, audited migrator command with
+  an approved change reference; setting the secret on a regular deploy no longer
+  restores access.
+
+- **A one-off job removes legacy provider error text from stored rows (CORE
+  #324 item 3).** Runs before CORE #312 / #316 stored raw provider exception
+  text (account ids, ARNs, request ids) in `DiscoveryJob.errorMessage`,
+  `progressLog` and topology `block_reason`, and in blocked-subscription
+  `Finding.description`. Display has redacted it since CORE #319; the new
+  `node provider-text-tools/scripts/scrub-legacy-provider-text.mjs` in the web
+  image rewrites the stored values (`lib/legacy-provider-text-scrub.ts`).
+  Error messages and progress logs become what the pages already show, stored
+  only when the page shows that unchanged in turn; the one exception is a legacy
+  sanitized AWS downstream error, stored as the message the API writes today,
+  which the page then shows without its AWS service health advice. A
+  `block_reason` becomes a fixed value with the same reason category (or none),
+  checked to render the same advice, so the inventory banner's precedence
+  across subscriptions is unchanged; a blocked finding becomes the description the
+  API writes today, keeping only the subscription id and reason category.
+  Dry run unless `--apply`; QUEUED and RUNNING jobs are skipped; each write is
+  guarded by the values and `updatedAt` read, and keeps `updatedAt`; it refuses
+  without `CNA_APPLIANCE_CLOUD` set to exactly `aws` or `azure`; output is counts and fixed messages
+  only. It writes production data, so it runs only in an owner-scheduled window,
+  after a backup and a reviewed dry run. `300-test-codebase` smoke-tests it in
+  the built web image.
+
+- **Removing `LOCAL_ADMIN_PASSWORD` now revokes break-glass (CORE #322, Azure
+  #38).** `.env.example` already said "blank = feature off", but the migrator's
+  `prisma/seed-local-admin.js` only skipped when the variable was unset. A local
+  admin seeded by an earlier deploy kept its password and its sessions, so
+  removing the secret did not turn the feature off. Now a deploy with the
+  variable unset or blank clears the password hash of every local admin account
+  and deletes their sessions in one transaction, and logs a warning with the
+  counts. Where no local admin was ever seeded nothing changes. CORE #341
+  supersedes the original secret-and-redeploy re-enable behavior. The `migrations` CI job
+  checks the revocation against PostgreSQL 16. Appliance action: none for the
+  code. Operators should know that removing the secret and running `210`
+  revokes break-glass.
 
 ### Security
 
@@ -253,12 +421,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   swapped or stripped header fails the tag. Decrypt selects the key by `kid` (an
   unknown one is named, the keyring never is); legacy `iv:tag:ct` values still
   decrypt, trying the current key and then each retired one, so nothing already
-  stored breaks on upgrade. **Two-phase rollout:** this release (Phase 1,
-  `CIPHERTEXT_WRITE_FORMAT = "legacy"` in both tiers) still writes the legacy form
-  under the current key, so an incident rollback to an older image reads every
-  value; a later release (Phase 2, tracked as core #304) flips the constant to
-  `v2` once the oldest rollback-reachable image reads v2. The v2 writer is
-  implemented and tested now. Rolling the image back during a rotation is
+  stored breaks on upgrade. **Two-phase rollout:** Phase 1 (this entry,
+  `CIPHERTEXT_WRITE_FORMAT = "legacy"` in both tiers) wrote the legacy form
+  under the current key, so an incident rollback to an older image could read
+  every value. Phase 2 (core #304, the v2 entry above) now writes `v2`; both
+  appliances' rollback floor refuses any image older than this reader
+  (`9aab3d5`). Rolling the image back during a rotation is
   unsupported (an older image reads only `CREDENTIAL_ENCRYPTION_KEY`). To revert
   safely, and only if the old key is not suspected compromised (if it may be,
   finish re-encryption under the new key instead): first withdraw every
@@ -275,8 +443,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `scripts/reencrypt-credentials.mjs` in a checkout) is a dry run by default and
   rewrites with `--apply`. It covers every encrypted store, declared once in
   `ENCRYPTED_FIELDS` and pinned to the schema and to every caller of `encrypt()` by
-  tests. In Phase 1 it moves only values the current key cannot open (those under
-  a retired key) and leaves current-key values byte-for-byte untouched. It pages by
+  tests. In Phase 1 it moved only values the current key could not open
+  (those under a retired key); since Phase 2 it also converts current-key legacy
+  values to v2 and leaves current-key v2 values byte-for-byte untouched. It pages by
   keyset, so a row deleted mid-run cannot end the scan early. It is idempotent,
   writes row by row only where the stored value AND the row's `updatedAt` are still
   the ones it read (any concurrent save to the row, even one to the other secret
@@ -296,8 +465,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   must be republished; the Client deliverables panel still labels a publication
   from before the switch "Portal live" until it expires (it does not yet record
   the signing key). Node and Python vectors are pinned in both directions, and
-  tests pin that what `encrypt()` writes is readable by the pre-keyring decrypt
-  logic. The web image smoke test in `300-test-codebase.yml` runs the job's `--help`
+  tests pin that what `encrypt_as("legacy", ...)` writes is readable by the
+  pre-keyring decrypt logic. The web image smoke test in `300-test-codebase.yml` runs the job's `--help`
   so the image path is exercised, and asserts the job exits 2 (refused) when
   `CREDENTIAL_ENCRYPTION_KEY` is empty. At server start (Node runtime only) the web
   app logs one keyring line: an info line naming the current key id, or an error
@@ -309,6 +478,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   behaviour.
 
 ### Changed
+
+- **Regenerating the interactive assessment keeps the published one until the
+  replacement completes (CORE #310).** `createInteractiveAssessment` used to
+  delete the published assessment before generating its replacement, so a
+  failed generation (key not decryptable, acknowledgement withdrawn, provider
+  down) left the client with nothing. The replacement is now created
+  unpublished; on COMPLETED one lease-guarded transaction
+  (`completeAndPublishReplacing` in `lib/job-lease.ts`) publishes it and deletes
+  the previous rows, and their blobs are removed after the commit. A failed or
+  lost-lease generation changes nothing published, and neither does a
+  replacement with failed sections: the orchestrator turns a provider outage
+  into placeholder sections rather than an error, so when a published
+  assessment exists such a replacement is marked FAILED instead
+  (`lib/interactive-assessment-publish.ts`). The client deliverables page
+  and the presentation gate now select the published, completed assessment
+  first, and the client deliverables page offers **Regenerate** next to a
+  published assessment, so regenerating no longer means delete-then-create.
+  It also shows a running or failed first generation instead of "No
+  interactive assessment created".
 
 - **Web: one live discovery job per credential, Cancel, and deliverables that cannot
   spin forever (CORE #164 / CORE T-706, part 2).** Starting discovery takes a per-credential
@@ -477,6 +665,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reads both build forms, so it keeps watching the workflow that publishes.
 
 ### Added
+
+- **The credential re-encrypt job now runs against real PostgreSQL in CI (CORE #309).**
+  `lib/credential-reencrypt.pg.test.ts`, in the `migrations` job of
+  `300-test-codebase` after `migrate.sh`, seeds Azure and AWS `CloudCredential`
+  secrets and a BYO key under an old key, runs `--apply` with the real keyring,
+  and asserts the plaintext and `updatedAt` are unchanged, a save injected
+  between the job's read and write is kept and reported as a conflict, and every
+  value still decrypts once the old key is dropped. Same opt-in
+  (`CNA_PG_INTEGRATION=1`) and disposable-loopback-database guard as the BYO
+  epoch test.
+
+- **The client portal panel flags a link a key switch has invalidated (CORE #308).**
+  Portal tokens are signed only with a key derived from the current
+  `CREDENTIAL_ENCRYPTION_KEY`, so after a switch every outstanding link fails
+  verification while the panel kept saying "Portal live". Each new
+  `PortalAccessToken` row now records `signingKeyId`, a non-secret 16-hex HKDF
+  fingerprint of the signing key (migration `20261226000022`), and the panel
+  shows "Republish needed" when the live link's signer differs from the current
+  key. The fingerprint lives on the token row, not `PortalPublication`: the web
+  tier holds the key and writes the token; the API, which writes the
+  publication row, never sees it. Links issued before this release have no
+  signer record and are not flagged.
 
 - **`cna publish run --expires-at <RFC 3339>` and `--record-file <path>`: one real
   expiry per publication (CORE #317, for AWS #165 / Azure #148).** Before, the CLI

@@ -17,6 +17,7 @@
 #   attestation type       slsaprovenance02 (https://slsa.dev/provenance/v0.2)
 #   predicate.builder.id   https://github.com/<owner>/<core>/actions/runs/<run_id>/attempts/<n>
 #   signature annotation   role=<cli|api|web|migrator>   (CORE #207, see below)
+#   signature annotation   commit=<40-hex core commit>   (CORE #361, see below)
 #
 # ── Why the role is signed (CORE #207) ───────────────────────────────────────
 # All four images are pushed by digest into the ONE repository docker.io/<ns>/cna
@@ -42,7 +43,8 @@
 #   "Annotations made in the original signature (`cosign sign -a foo=bar`) are
 #   present under the `Optional` section of the payload" and, for verify, "every
 #   specified key-value pair must exist and match in the verified payload"
-#   (error `no matching claims: invalid or missing annotation in claim`)
+#   (documented error `no matching claims: invalid or missing annotation in claim`;
+#   the pinned v3.1.6 claim verifier says `missing or incorrect annotation`)
 #     https://docs.sigstore.dev/cosign/verifying/verify/
 #   `cosign attest` has NO `-a` flag, so `sign` is the only route for this pair
 #     https://github.com/sigstore/cosign/blob/main/doc/cosign_attest.md
@@ -56,6 +58,19 @@
 # back to any of them. Phase 2 (one issue per appliance) turns the requirement
 # on behind an opt-in variable, once the oldest rollback-reachable digest has
 # the annotation.
+#
+# ── Why the build commit is signed (CORE #361) ───────────────────────────────
+# The appliances' rollback-floor check (scripts/ci/check_rollback_schema_floor.py)
+# decides whether an image contains a floor commit from the reference's TAG
+# `<role>-sha-<7>`, while the signature binds only the digest. A reference whose
+# tag names a post-floor commit but whose digest is a pre-floor image would pass.
+# Signing `commit=<GITHUB_SHA>` makes the build commit signed material, so a
+# verifier can read the commit from the verified signature (or demand it with
+# `cosign verify -a commit=<sha>`) instead of trusting the tag. GITHUB_SHA is the
+# commit this run built: the same value as the `CNA_BUILD_SHA` build argument, the
+# `*-sha-<7>` tags (docker/metadata-action `type=sha`) and the manifest `commit`.
+# Like the role, this is phase 1: digests published before it carry no commit
+# annotation, so an appliance requires it only behind an opt-in variable.
 #
 # The provenance predicate is BuildKit's own (build-push-action
 # `provenance: true`), read back from the attestation manifest buildx attached
@@ -78,19 +93,26 @@ if ! [[ "$ROLE" =~ ^(cli|api|web|migrator)$ ]]; then
   echo "::error::sign_image.sh expects a role of cli, api, web or migrator as its second argument (got '${ROLE}')." >&2
   exit 1
 fi
-for v in GITHUB_SERVER_URL GITHUB_REPOSITORY GITHUB_RUN_ID; do
+for v in GITHUB_SERVER_URL GITHUB_REPOSITORY GITHUB_RUN_ID GITHUB_SHA; do
   if [ -z "${!v:-}" ]; then
     echo "::error::${v} is not set; sign_image.sh runs inside GitHub Actions only." >&2
     exit 1
   fi
 done
+# The commit is signed too, so it is closed to a full lowercase SHA-1: a short or
+# padded value would publish a signature no appliance can match.
+COMMIT="$GITHUB_SHA"
+if ! [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "::error::GITHUB_SHA must be a 40-hex commit to sign as commit=<sha> (got '${COMMIT}')." >&2
+  exit 1
+fi
 EXPECTED_BUILDER_PREFIX="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/"
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-echo "Signing ${REF} as role ${ROLE}"
-cosign sign --yes -a role="$ROLE" "$REF"
+echo "Signing ${REF} as role ${ROLE}, commit ${COMMIT}"
+cosign sign --yes -a role="$ROLE" -a commit="$COMMIT" "$REF"
 
 # BuildKit stores the provenance as an in-toto statement in an attestation
 # manifest next to the image; imagetools unwraps it. A single-platform build
@@ -121,4 +143,4 @@ fi
 
 echo "Attesting SLSA provenance (builder ${BUILDER_ID})"
 cosign attest --yes --type slsaprovenance02 --predicate "$WORK/predicate.json" "$REF"
-echo "Signed and attested ${REF} as role ${ROLE}"
+echo "Signed and attested ${REF} as role ${ROLE}, commit ${COMMIT}"

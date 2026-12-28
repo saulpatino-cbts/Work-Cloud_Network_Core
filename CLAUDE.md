@@ -82,6 +82,30 @@ or leave linked board issues open naming them — never leave one side implied.
    `docker.io/<ns>/cna:<role>-sha-<7>@sha256:<64>` — tag for people and for the
    web tier's image-update check, digest as the authoritative pull. Floating
    `*-latest` tags are never deployed.
+   **Catalog v2** (board CORE #354; schema `.deployment-catalog/latest-build.schema.json`)
+   adds `schema_version: 2`, `registries{}` and `evidence{}` without changing any
+   v1 key. The `sha256` in `digests.<role>` is the role's identity in every
+   registry. `registries.dockerhub` is the source. `registries.ecr` and
+   `registries.acr` (vendor-owned) appear only once a mirror has copied each
+   digest byte-for-byte, *copying* its OCI referrers with it and re-reading
+   each destination digest. The pinned cosign (v3) stores the signature and
+   attestation as Sigstore bundles attached as OCI 1.1 referrers
+   (`evidence.signature_storage`: through the Referrers API, or the
+   referrers-tag fallback `sha256-<hex>` index on a registry without it), so
+   the mirror copies with referrers (e.g. `oras cp -r`, `regctl image copy
+   --referrers`) and also copies any legacy `sha256-<hex>.sig` / `.att` tags an
+   older digest carries. Nothing is re-signed, so one signer identity (item 5)
+   covers every registry. A consumer pulls `<registry>@<digest>` and compares
+   the digest it resolves. `evidence{}` states that every v2 digest carries the
+   signed role annotation, SLSA v0.2 provenance and BuildKit's SPDX SBOM inside
+   the signed index, and where the signature is stored; consumers require all
+   of it from v2 on. Docker Hub is a
+   fallback only when no registry is listed for the appliance's cloud or an
+   explicit per-run fallback flag is set — never automatically after a failed
+   vendor pull. A rollback target must be a digest `200` published (git
+   history of this file). A v1 entry is served from Docker Hub only, and it is
+   deployable only while the appliance's role requirement is off. The catalog
+   is data, never a trust root.
 3. **`repository_dispatch` event `cna-image-published`** with the manifest as
    `client_payload`, sent by `200-build-images.yml` to every repository listed in
    the `APPLIANCE_REPOS` variable (comma-separated names under this owner). It is
@@ -94,12 +118,16 @@ or leave linked board issues open naming them — never leave one side implied.
    with a compatible default; ignored in `saas`), the SaaS engine variables
    (`AZURE_OPENAI_*` on Azure, `CNA_BEDROCK_*` on AWS), and
    `CREDENTIAL_ENCRYPTION_KEY` and the optional decrypt-only keyring
-   `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` (both: web always; api in `byo-api`;
-   change web and api together, and roll a new key out decrypt-only to every
-   replica of both tiers before making it current, or a replica cannot read what
+   `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` (web only), and the independent
+   `CNA_BYO_KEY_ENCRYPTION_KEY` and optional `CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS`
+   (web and API in `byo-api`, CORE #346). Do not give the API the cloud keyring.
+   For either keyring, roll a new key out decrypt-only to every
+   consuming replica before making it current, or a replica cannot read what
    another wrote; a rotation is finished only when every old-key replica is
    drained and a re-encrypt dry run started after that exits 0 with `stale=0`
-   and `failed=0`; runbook in `.env.example`), and the image-update
+   and `failed=0`. Existing BYO rows require a quiesced re-encrypt from the cloud
+   keyring before resuming service; see `.env.example` for the runbooks. The
+   runtime contract also includes the image-update
    check inputs the web tier reads (`CNA_WEB_IMAGE`, `CNA_IMAGE_REGISTRY_USERNAME`,
    `CNA_IMAGE_REGISTRY_TOKEN`, `CNA_APPLIANCE_REPO`, optional
    `CNA_IMAGE_UPDATE_CHECK_INTERVAL_MINUTES`), and the web tier's opt-in
@@ -125,6 +153,13 @@ or leave linked board issues open naming them — never leave one side implied.
    `cosign attest` has no `-a` flag, so `sign` is the only carrier; the
    attestation cannot assert the role. The core's own `390-scan-images`
    re-verifies with `cosign verify -a role=<manifest key>`, which fails closed.
+   Since CORE #361 `200` also signs `-a commit=<full core sha>` (the commit the
+   `*-sha-<7>` tag and the catalog `commit` name), and `390` re-verifies it with
+   `-a commit=<manifest commit>`, so an appliance can bind its schema-floor check
+   to the signed commit instead of the tag. Like the role, an appliance requires
+   the commit only behind an opt-in variable (`REQUIRE_SIGNED_IMAGE_COMMIT`,
+   default off; AWS #238, Azure #193) until every rollback-reachable digest
+   carries the annotation, because pre-#361 digests have none.
    **Requiring the role in an appliance is a separate, opt-in phase.** Every
    digest published before CORE #207 carries no annotation, so an appliance that
    demanded one could not deploy or roll back to any of them — an unprovable
@@ -155,6 +190,22 @@ or leave linked board issues open naming them — never leave one side implied.
    not repositories: the count was once documented as four (each appliance
    counted once), and the AWS appliance's `320` pin then sat unnoticed in a
    job's `env` and drifted a release behind while every guard stayed green.
+6. **Portal publication inputs (`320`).** The engagement bundle is
+   `engagement-bundle-<engagement_id>-<environment>.tar.gz` from `cna bundle
+   create`, run by one approved producer workflow on `refs/heads/main` in each
+   appliance, uploaded as the artifact of that name and attested with
+   `actions/attest-build-provenance`. `320` takes the producer `run_id`,
+   downloads only from that run, runs `gh attestation verify --signer-workflow
+   … --source-ref refs/heads/main`, then `cna bundle extract --expected-sha256`
+   before any cloud login (board CORE #351). `cna publish run` then reads the
+   write-once DD-019 anchor `.cna-first-delivery.json` in the publish storage
+   and exits 3 on any refusal (board CORE #350). The bundle schema
+   (`bundle-manifest.json`, `schema_version` 1; the deliverable manifest at
+   `<engagement_id>/reports/deliverable_manifest.json`, marked
+   `"path_base": "engagement"`), the command names and exit status are the
+   contract; `cna/delivery_portal/engagement_bundle.py`,
+   `bundle_extract.py` and
+   `first_delivery.py` are authoritative.
 
 ## AI engine rules
 

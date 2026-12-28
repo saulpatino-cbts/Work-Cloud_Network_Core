@@ -154,12 +154,16 @@ describe("BYO data-egress acknowledgement gate", () => {
       expect(mocks.createAnthropicClient).not.toHaveBeenCalled();
     });
 
-    it("points admins at the encryption keyring before re-saving the key (PR #305 review)", () => {
+    it("points admins at the dedicated keyring and cutover verification before re-saving", () => {
       for (const message of Object.values(BYO_KEY_UNREADABLE_MESSAGE)) {
-        const keyring = message.indexOf("CREDENTIAL_ENCRYPTION_KEY and CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS");
+        const keyring = message.indexOf("CNA_BYO_KEY_ENCRYPTION_KEY");
+        const verify = message.indexOf("--verify");
         expect(keyring).toBeGreaterThan(0);
+        expect(message).toContain("CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS");
+        expect(message).not.toMatch(/\bCREDENTIAL_ENCRYPTION_KEY(?:S_PREVIOUS)?\b/);
         expect(message).toContain("web and api");
-        expect(message.indexOf("save the key again")).toBeGreaterThan(keyring);
+        expect(verify).toBeGreaterThan(keyring);
+        expect(message.indexOf("save the key again")).toBeGreaterThan(verify);
       }
     });
 

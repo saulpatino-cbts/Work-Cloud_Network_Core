@@ -421,6 +421,8 @@ def read_inventory(path: Path) -> set[str]:
 # a broken exclusion rule or a moved source root — which would otherwise make the guard vacuous.
 SCAN_SENTINELS = {
     "CREDENTIAL_ENCRYPTION_KEY",  # apps/cna-web/lib/crypto.ts, cna/core/credential_crypto.py
+    "CNA_BYO_KEY_ENCRYPTION_KEY",  # both tiers, separate from the cloud credential keyring
+    "CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS",
     "CNA_STORAGE_BUCKET",  # apps/cna-web/lib/storage.ts
     "CNA_DB_POOL_MAX",  # apps/cna-api/db.py, through a wrapper
     "CNA_BYO_AI_PROVIDERS",  # both sides, through a string constant
@@ -450,6 +452,12 @@ def test_the_scan_reaches_the_shipped_source(scan: tuple[set[str], set[str]]) ->
         "The scan did not find variables that are definitely read; it is not reaching the source "
         f"(check EXCLUDED_DIR_NAMES and the source roots): {missing}"
     )
+
+
+def test_byo_keyring_is_used_in_both_tiers() -> None:
+    byo_keyring = {"CNA_BYO_KEY_ENCRYPTION_KEY", "CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS"}
+    assert byo_keyring <= scan_python()[0]
+    assert byo_keyring <= scan_typescript()[0]
 
 
 def test_every_variable_the_code_reads_is_documented(scan: tuple[set[str], set[str]]) -> None:

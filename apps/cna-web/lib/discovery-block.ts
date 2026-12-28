@@ -21,12 +21,16 @@ export function blockedFindingPromptDescription(reason: string): string {
 
 // A finding description fit for a model prompt: a blocked-subscription finding
 // is rebuilt from fixed text and at most its category; others pass unchanged.
+// The category a blocked-subscription finding description carries, if any.
+export function blockedFindingCategory(description: string): DiscoveryReasonCategory | undefined {
+  const match = BLOCKED_DESCRIPTION_CATEGORY.exec(description);
+  return match ? ((match[1] ?? match[2]) as DiscoveryReasonCategory) : undefined;
+}
+
 export function promptSafeFindingDescription(title: string | null | undefined, description: string | null | undefined): string {
   const text = description ?? "";
   if (!(title ?? "").startsWith(DISCOVERY_BLOCKED_TITLE_PREFIX)) return text;
-  const match = BLOCKED_DESCRIPTION_CATEGORY.exec(text);
-  const category = match ? (match[1] ?? match[2]) : undefined;
-  return blockedFindingPromptDescription(category ?? BLOCKED_FINDING_UNKNOWN_REASON);
+  return blockedFindingPromptDescription(blockedFindingCategory(text) ?? BLOCKED_FINDING_UNKNOWN_REASON);
 }
 
 // The descriptions apps/cna-api writes for a blocked subscription
@@ -74,6 +78,11 @@ const CURRENT_BLOCKED_DESCRIPTION = new RegExp(
   ].join("|")})$`,
 );
 
+// True for a blocked-subscription description exactly as apps/cna-api writes it now.
+export function isCurrentBlockedFindingDescription(text: string): boolean {
+  return CURRENT_BLOCKED_DESCRIPTION.test(text);
+}
+
 // A finding description fit for a page or export (CORE #319). A blocked-
 // subscription finding stored by an earlier run can carry raw provider text, so
 // it is rebuilt from fixed text and at most its category; a current one and
@@ -81,7 +90,7 @@ const CURRENT_BLOCKED_DESCRIPTION = new RegExp(
 export function displaySafeFindingDescription(title: string | null | undefined, description: string | null | undefined): string {
   const text = description ?? "";
   if (!(title ?? "").startsWith(DISCOVERY_BLOCKED_TITLE_PREFIX)) return text;
-  if (CURRENT_BLOCKED_DESCRIPTION.test(text)) return text;
+  if (isCurrentBlockedFindingDescription(text)) return text;
   return promptSafeFindingDescription(title, text);
 }
 

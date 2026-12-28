@@ -8,7 +8,8 @@ workflow (COSIGN_VERSION). A pass proves exactly this, using that cosign release
        carries exactly IMAGE_SIGNING_IDENTITY and SIGSTORE_OIDC_ISSUER, the signed
        payload names the digest being checked, and the signed payload carries the
        annotation `role=<role>` for the role this digest is listed under in the
-       build manifest (CORE #207).
+       build manifest (CORE #207) and, when a commit is given, `commit=<sha>` for
+       the manifest's 40-hex `commit` (CORE #361).
     2. `cosign verify-attestation --type slsaprovenance02` finds a SLSA v0.2
        provenance attestation under the same identity.
     3. One of those statements has the digest as its subject and a
@@ -40,6 +41,13 @@ it fails check 1 here — correctly, because the role genuinely was never signed
 block a deploy. The appliances are a different matter: requiring the role there must be
 opt-in, because an appliance that demanded it could not roll back to an older digest.
 
+The build commit is enforced the same way, with `-a commit=<sha>` (CORE #361):
+200-build-images signs `commit=<GITHUB_SHA>`, the commit the `*-sha-<7>` tag and the
+manifest `commit` also name, so a pass proves the digest was signed as built from
+the commit given (this script does not compare it with any tag). Digests published
+before CORE #361 carry no commit annotation and fail here when a commit is given,
+with the same detective-only effect.
+
 cosign 3 accepts exactly one proof of signing time per verification: an RFC 3161
 signed timestamp (`--use-signed-timestamps`) or Rekor's integrated timestamp (the
 default). The appliances accept either, so this script tries the timestamp form
@@ -52,16 +60,17 @@ the image or the manifest):
     EXPECTED_BUILDER_PREFIX https://github.com/<owner>/<repo>/actions/runs/
 
 Usage:
-    verify_published_image.py docker.io/<namespace>/cna@sha256:<64 hex> <role>
+    verify_published_image.py docker.io/<namespace>/cna@sha256:<64 hex> <role> [<commit>]
 
 where <role> is the manifest key the digest is listed under: cli, api, web or
 migrator (the `digests{}`/`images{}` keys of .deployment-catalog/latest-build.json,
-which 390 hands in as the scan matrix's `key`).
+which 390 hands in as the scan matrix's `key`), and <commit> is the manifest's 40-hex
+`commit` (390 passes it; omitting it skips only the commit check).
 
 cosign needs Docker CLI registry credentials (a global `docker login`) to read the
 signature and attestation from the private repository.
 
-Exit 0: signature, role, attestation, subject and builder all verified by cosign.
+Exit 0: signature, role (and commit, when given), attestation, subject and builder all verified by cosign.
 Exit 1: any check failed.
 Exit 2: the script was invoked with missing or malformed input.
 """
@@ -90,6 +99,21 @@ PREFIX_PATTERN = re.compile(
 # Closed on purpose: a role this script would accept but sign_image.sh would refuse
 # could never verify, and a typo must fail here rather than in an appliance.
 ROLES = ("cli", "api", "web", "migrator")
+# The annotations a signature may be required to carry, in signing order, each with
+# the only values sign_image.sh signs: the role (CORE #207) and, optionally, the build
+# commit as a full lowercase SHA-1 (CORE #361). Any other key or value is a usage error.
+ANNOTATION_PATTERNS = {
+    "role": re.compile(rf"^({'|'.join(ROLES)})$"),
+    "commit": re.compile(r"^[0-9a-f]{40}$"),
+}
+# The pattern an unknown annotation key is checked against: nothing matches it.
+NEVER_MATCHES = re.compile(r"(?!)")
+# cosign's error when a required `-a` pair is absent or different. The pinned release
+# (COSIGN_VERSION v3.1.6) returns "missing or incorrect annotation" from its claim
+# verifiers (pkg/cosign/verifiers.go); the documentation quotes "invalid or missing
+# annotation in claim" (https://docs.sigstore.dev/cosign/verifying/verify/). Either
+# confirms a mismatch; any other failure of a retry may be a timeout or a registry error.
+ANNOTATION_MISMATCH = re.compile(r"(missing or incorrect|invalid or missing) annotation")
 PROVENANCE_TYPE = "slsaprovenance02"
 PROVENANCE_PREDICATE = "https://slsa.dev/provenance/v0.2"
 TIMESTAMP_FLAG = "--use-signed-timestamps"
@@ -215,6 +239,78 @@ def check_attestations(stdout: str, digest: str, builder_prefix: str) -> tuple[s
     )
 
 
+def valid_annotations(annotations: Mapping[str, str]) -> bool:
+    """`role` is required; every key must be known and its value well formed.
+
+    A missing role is checked as the empty string, which its pattern rejects.
+    """
+    return all(
+        ANNOTATION_PATTERNS.get(key, NEVER_MATCHES).fullmatch(value)
+        for key, value in {"role": "", **annotations}.items()
+    )
+
+
+def verify_error(runner: Runner, args: Sequence[str]) -> VerifyError | None:
+    """The failure of one cosign verification, or None when it passed."""
+    try:
+        cosign_with_either_timestamp(runner, args)
+    except VerifyError as failure:
+        return failure
+    return None
+
+
+def attribute_failure(
+    runner: Runner,
+    identity_args: Sequence[str],
+    ref: str,
+    annotations: Mapping[str, str],
+    failure: VerifyError,
+) -> VerifyError:
+    """Name the annotation that made the annotated `cosign verify` fail.
+
+    `cosign_with_either_timestamp` retries under both signing-time policies, so its
+    message blames the timestamp, which for the expected causes here (a digest
+    published before CORE #207 or #361, a role transposition, a digest built from
+    another commit) points an operator at Rekor instead of at the annotation. These
+    extra calls run on the failure path only. When even the unannotated verify fails,
+    the original failure stands: the digest is not ours, a more serious finding. A
+    retry that fails cannot tell a mismatch from a registry or timeout error, so its
+    error is reported next to the original unless cosign's own message confirms an
+    annotation mismatch.
+    """
+    if verify_error(runner, ["verify", *identity_args, "--output", "json", ref]):
+        return failure
+    role = annotations["role"]
+    role_mismatch = VerifyError(
+        f"{ref} is signed by the expected identity but not as role {role!r}: the "
+        "signature carries no matching `role` annotation. Either the digest was "
+        "published before CORE #207 (no annotation at all) or it is the image of "
+        f"another role. cosign said:\n{failure}"
+    )
+    if "commit" not in annotations:
+        return role_mismatch
+    commit = annotations["commit"]
+    role_only = ["verify", *identity_args, "-a", f"role={role}", "--output", "json", ref]
+    role_failure = verify_error(runner, role_only)
+    if role_failure and ANNOTATION_MISMATCH.search(str(role_failure)):
+        return role_mismatch
+    if role_failure:
+        return VerifyError(
+            f"{ref} is signed by the expected identity but not with role {role!r} and "
+            f"commit {commit}, and a role-only verification failed too: either the role "
+            "does not match (published before CORE #207, or another role's image) or that "
+            f"retry itself failed. cosign said:\n{failure}\n--- role-only verification:\n"
+            f"{role_failure}"
+        )
+    return VerifyError(
+        f"{ref} is signed by the expected identity as role {role!r} but not for commit "
+        f"{commit}: the signature carries no matching `commit` annotation. Either the "
+        "digest was published before CORE #361 (no annotation at all) or it was built "
+        f"from another commit, so the manifest's commit does not describe it. cosign "
+        f"said:\n{failure}"
+    )
+
+
 def verify(
     ref: str,
     role: str,
@@ -223,41 +319,47 @@ def verify(
     builder_prefix: str,
     runner: Runner = subprocess.run,
 ) -> str:
-    """Run every check; return the verified builder id. Raises VerifyError."""
+    """Run every check with the role annotation only; return the verified builder id."""
+    return verify_annotated(ref, {"role": role}, (identity, issuer, builder_prefix), runner)
+
+
+def verify_annotated(
+    ref: str,
+    annotations: Mapping[str, str],
+    policy: tuple[str, str, str],
+    runner: Runner = subprocess.run,
+) -> str:
+    """Run every check, requiring each signed annotation; return the builder id.
+
+    `annotations` holds `role` (required) and optionally `commit` (CORE #361);
+    `policy` is `(identity, issuer, builder_prefix)`. Raises VerifyError.
+    """
+    identity, issuer, builder_prefix = policy
     match = REF_PATTERN.fullmatch(ref)
     if not match:
         raise UsageError(f"expected docker.io/<namespace>/cna@sha256:<64 hex>, got {ref!r}")
-    if role not in ROLES:
-        raise UsageError(f"expected a role of {', '.join(ROLES)}, got {role!r}")
+    if not valid_annotations(annotations):
+        raise UsageError(
+            f"expected a role of {', '.join(ROLES)} and optionally a 40-hex lowercase "
+            f"commit, got {dict(annotations)!r}"
+        )
+    pairs = [f"{key}={annotations[key]}" for key in ANNOTATION_PATTERNS if key in annotations]
     digest = match.group(1)
     identity_args = ["--certificate-identity", identity, "--certificate-oidc-issuer", issuer]
+    annotation_args = [arg for pair in pairs for arg in ("-a", pair)]
 
-    print(f"verifying signature on {ref} as role {role}")
-    # `-a role=<role>` is the role check: cosign itself rejects a payload whose
-    # annotation is absent or different, so this does not depend on the shape or
-    # key casing of `--output json`. Dropping it would silently restore the gap
-    # CORE #207 closed — any role would pass for any digest.
+    print(f"verifying signature on {ref} with {', '.join(pairs)}")
+    # `-a role=<role>` (and `-a commit=<sha>`) are the checks: cosign itself rejects a
+    # payload whose annotation is absent or different, so this does not depend on the
+    # shape or key casing of `--output json`. Dropping either would silently restore
+    # the gap CORE #207 (role) or CORE #361 (commit) closed.
     try:
         stdout = cosign_with_either_timestamp(
-            runner, ["verify", *identity_args, "-a", f"role={role}", "--output", "json", ref]
+            runner, ["verify", *identity_args, *annotation_args, "--output", "json", ref]
         )
     except VerifyError as annotated_failure:
-        # Attribute the failure before reporting it. `cosign_with_either_timestamp`
-        # retries under both signing-time policies, so its message blames the
-        # timestamp, which for the two expected causes here — a digest published
-        # before CORE #207, and a genuine role transposition — points an operator
-        # at Rekor instead of at the role. One extra call, on the failure path only.
-        try:
-            cosign_with_either_timestamp(
-                runner, ["verify", *identity_args, "--output", "json", ref]
-            )
-        except VerifyError:
-            raise annotated_failure from None
-        raise VerifyError(
-            f"{ref} is signed by the expected identity but not as role {role!r}: the "
-            "signature carries no matching `role` annotation. Either the digest was "
-            "published before CORE #207 (no annotation at all) or it is the image of "
-            f"another role. cosign said:\n{annotated_failure}"
+        raise attribute_failure(
+            runner, identity_args, ref, annotations, annotated_failure
         ) from None
     check_signatures(stdout, digest)
 
@@ -292,13 +394,14 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
     args = sys.argv[1:] if argv is None else argv
     environment = os.environ if env is None else env
     try:
-        if len(args) != 2:
+        if len(args) not in (2, 3):
             raise UsageError(
                 "usage: verify_published_image.py docker.io/<namespace>/cna@sha256:<64 hex> "
-                f"<{'|'.join(ROLES)}>"
+                f"<{'|'.join(ROLES)}> [<40-hex commit>]"
             )
         identity, issuer, prefix = read_settings(environment)
-        builder_id = verify(args[0], args[1], identity, issuer, prefix)
+        annotations = dict(zip(("role", "commit"), args[1:], strict=False))
+        builder_id = verify_annotated(args[0], annotations, (identity, issuer, prefix))
     except UsageError as exc:
         print(f"::error::{escape_data(str(exc))}")
         return 2
@@ -306,7 +409,7 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
         print(f"::error title=Image signature or provenance not verified::{escape_data(str(exc))}")
         return 1
     print(
-        f"signature, role {args[1]} and provenance verified - "
+        f"signature with annotations {annotations} and provenance verified - "
         f"identity {identity}, builder {builder_id}"
     )
     return 0

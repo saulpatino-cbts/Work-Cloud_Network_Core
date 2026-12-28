@@ -33,7 +33,7 @@ import { pgIntegrationTargetProblem } from "./pg-integration-target";
  *
  * Modules are imported inside beforeAll, so a skipped run never loads Prisma.
  * Only process.env changes between tests (CNA_AI_MODE, CNA_BYO_AI_PROVIDERS,
- * CNA_AI_CONFIG_EPOCH, CREDENTIAL_ENCRYPTION_KEY — a random key generated
+ * CNA_AI_CONFIG_EPOCH, CNA_BYO_KEY_ENCRYPTION_KEY — a random key generated
  * here, never stored anywhere).
  */
 
@@ -48,8 +48,8 @@ const ENV_KEYS = [
   "CNA_AI_MODE",
   "CNA_BYO_AI_PROVIDERS",
   "CNA_AI_CONFIG_EPOCH",
-  "CREDENTIAL_ENCRYPTION_KEY",
-  "CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS",
+  "CNA_BYO_KEY_ENCRYPTION_KEY",
+  "CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS",
 ] as const;
 const A = ["anthropic"] as const;
 const AB = ["anthropic", "openai"] as const;
@@ -148,8 +148,8 @@ describe.skipIf(!PG_ENABLED)("BYO configuration epoch against PostgreSQL (CORE #
   }, LONG);
 
   beforeEach(async () => {
-    process.env.CREDENTIAL_ENCRYPTION_KEY = randomBytes(32).toString("base64");
-    delete process.env.CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS;
+    process.env.CNA_BYO_KEY_ENCRYPTION_KEY = randomBytes(32).toString("base64");
+    delete process.env.CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS;
     setConfig({});
     await cleanTables();
   });
@@ -591,14 +591,14 @@ describe.skipIf(!PG_ENABLED)("BYO configuration epoch against PostgreSQL (CORE #
     async () => {
       setConfig({ providers: A });
       await storeKey("anthropic");
-      const byoField = reencrypt.ENCRYPTED_FIELDS.filter((field) => field.label.startsWith("AppSetting"));
+      const byoField = reencrypt.ENCRYPTED_FIELDS.filter((field) => field.domain === "byo");
       expect(byoField).toHaveLength(1);
       // Real AES-GCM with the test key; every blob counts as stale, so each
       // round really rewrites the key row (and rebinds a valid ack).
       const cipher = {
         currentKeyId: () => "pg-test",
-        decrypt: cryptoLib.decrypt,
-        encrypt: cryptoLib.encrypt,
+        decrypt: cryptoLib.byoCipher.decrypt,
+        encrypt: cryptoLib.byoCipher.encrypt,
         needsReencryption: () => true,
       };
       const outcomes = { staleConfirm: 0, rewritten: 0, conflicts: 0 };

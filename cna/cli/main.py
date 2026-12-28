@@ -4,6 +4,7 @@ from rich.console import Console
 from cna import __version__
 from cna.cli.analyze import analyze
 from cna.cli.batch import batch_group
+from cna.cli.bundle import bundle_group
 from cna.cli.commands import diagram_cmd, module_cmd
 from cna.cli.discover import discover
 from cna.cli.init import init
@@ -32,6 +33,7 @@ cli.add_command(review_group)
 cli.add_command(report_group)
 cli.add_command(publish_group)
 cli.add_command(batch_group)
+cli.add_command(bundle_group)
 # `cna module list` reads the real registry (CORE T-714); `module install` and
 # the diagram group are still stubs.
 cli.add_command(diagram_cmd.diagram)

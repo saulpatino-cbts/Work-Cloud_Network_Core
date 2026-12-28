@@ -1,10 +1,12 @@
 """BYO chat settings are fetched and decrypted only for explicitly allowed providers."""
 
 import asyncio
+import base64
 import gc
 import hashlib
 import json
 import logging
+import os
 import re
 import sys
 import threading
@@ -20,6 +22,8 @@ sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(API_ROOT))
 
 from routers import chat as chat_router  # noqa: E402
+
+from cna.core import credential_crypto  # noqa: E402
 
 # Shared credential-version vector (CORE #179): the web tier's
 # lib/ai-byo-credentials.test.ts pins the same canonical input.
@@ -159,6 +163,33 @@ def test_chat_decrypts_only_allowlisted_provider_keys(monkeypatch):
     assert decrypted == ["anthropic-ciphertext"]
     assert keys == {"anthropic": "cleartext-key"}
     assert models == {"anthropic": "claude-test"}
+
+
+def test_chat_decrypts_byo_key_without_consulting_cloud_keyring(monkeypatch):
+    monkeypatch.setenv("CNA_AI_MODE", "byo-api")
+    monkeypatch.setenv("CNA_BYO_AI_PROVIDERS", '["anthropic"]')
+    cloud_key, previous_byo, current_byo = (os.urandom(32) for _ in range(3))
+    monkeypatch.setenv(credential_crypto.KEY_ENV, base64.b64encode(cloud_key).decode())
+    monkeypatch.setenv(credential_crypto.BYO_KEY_ENV, base64.b64encode(current_byo).decode())
+    monkeypatch.setenv(
+        credential_crypto.BYO_PREVIOUS_KEYS_ENV, base64.b64encode(previous_byo).decode()
+    )
+
+    def settings_for(key: bytes) -> dict[str, str]:
+        blob = credential_crypto._seal(key, os.urandom(12), "test-provider-key", "legacy")
+        version = hashlib.sha256(f"anthropic:{blob}".encode()).hexdigest()
+        return {
+            "ai.byo.anthropic.apiKey": blob,
+            "ai.byo.dataEgressAck": _ack(["anthropic"], version),
+            "ai.byo.configEpoch": EPOCH_ROW_ANTHROPIC,
+        }
+
+    with pytest.raises(credential_crypto.CredentialCryptoError, match="tampered"):
+        chat_router._load_byo_credentials(settings_for(cloud_key), ("anthropic",))
+    monkeypatch.delenv(credential_crypto.KEY_ENV)
+    for key in (previous_byo, current_byo):
+        keys, _ = chat_router._load_byo_credentials(settings_for(key), ("anthropic",))
+        assert keys == {"anthropic": "test-provider-key"}
 
 
 def test_saas_does_not_decrypt_or_require_byo_provider_config(monkeypatch):
@@ -759,15 +790,18 @@ def test_ack_epoch_binding_vectors(vector):
 
 def _ts_string_const(source: str, name: str) -> str:
     match = re.search(rf'export const {name} = "([^"]*)";', source)
-    assert match, f"{name} not found in {WEB_BYO_CREDENTIALS_TS.name}"
+    assert match, f"{name} not found in the expected web source"
     return match.group(1)
 
 
 def test_config_epoch_names_match_the_web_tier():
     source = WEB_BYO_CREDENTIALS_TS.read_text(encoding="utf-8")
-    assert _ts_string_const(source, "BYO_CONFIG_EPOCH_KEY") == chat_router.BYO_CONFIG_EPOCH_KEY
+    lock_source = WEB_BYO_CREDENTIALS_TS.with_name("credential-reencrypt.ts").read_text(
+        encoding="utf-8"
+    )
+    assert _ts_string_const(lock_source, "BYO_CONFIG_EPOCH_KEY") == chat_router.BYO_CONFIG_EPOCH_KEY
     assert (
-        _ts_string_const(source, "BYO_CONFIG_LOCK_NAMESPACE")
+        _ts_string_const(lock_source, "BYO_CONFIG_LOCK_NAMESPACE")
         == chat_router.BYO_CONFIG_LOCK_NAMESPACE
     )
     assert (

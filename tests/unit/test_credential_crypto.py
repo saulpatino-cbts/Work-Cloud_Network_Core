@@ -18,6 +18,8 @@ import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from cna.core.credential_crypto import (
+    BYO_KEY_ENV,
+    BYO_PREVIOUS_KEYS_ENV,
     CIPHERTEXT_WRITE_FORMAT,
     KEY_ENV,
     PREVIOUS_KEYS_ENV,
@@ -25,6 +27,7 @@ from cna.core.credential_crypto import (
     _seal,
     current_key_id,
     decrypt,
+    decrypt_byo,
     encrypt,
     encrypt_as,
     key_id,
@@ -45,6 +48,25 @@ PYTHON_PLAINTEXT = "sk-python-fixture-not-a-real-key"  # pragma: allowlist secre
 FIXTURE_KEY_ID = NODE_V2_BLOB.split(":")[1]
 FIXTURE_KEY_2_ID = PYTHON_V2_BLOB.split(":")[1]
 TAMPERED = "tampered or the key is wrong"
+
+
+def test_byo_reads_shared_vectors_only_with_its_own_keyring(monkeypatch, keyring):
+    keyring(FIXTURE_KEY_B64)
+    monkeypatch.delenv(BYO_KEY_ENV, raising=False)
+    monkeypatch.delenv(BYO_PREVIOUS_KEYS_ENV, raising=False)
+    with pytest.raises(CredentialCryptoError, match=f"{BYO_KEY_ENV} is not set"):
+        decrypt_byo(NODE_LEGACY_BLOB)
+    monkeypatch.setenv(BYO_KEY_ENV, FIXTURE_KEY_2_B64)
+    with pytest.raises(CredentialCryptoError, match=TAMPERED):
+        decrypt_byo(NODE_LEGACY_BLOB)
+    with pytest.raises(CredentialCryptoError, match="not in the keyring"):
+        decrypt_byo(NODE_V2_BLOB)
+
+    monkeypatch.delenv(KEY_ENV)
+    monkeypatch.setenv(BYO_PREVIOUS_KEYS_ENV, FIXTURE_KEY_B64)
+    assert decrypt_byo(NODE_LEGACY_BLOB) == NODE_PLAINTEXT
+    assert decrypt_byo(NODE_V2_BLOB) == NODE_PLAINTEXT
+    assert decrypt_byo(PYTHON_V2_BLOB) == PYTHON_PLAINTEXT
 
 
 def _pre_keyring_decrypt(blob: str) -> str:
@@ -100,16 +122,16 @@ def test_python_vector_is_what_node_decrypts(keyring):
     assert decrypt(PYTHON_V2_BLOB) == PYTHON_PLAINTEXT
 
 
-def test_phase_one_writes_legacy_readable_by_pre_keyring_release(fixture_key):
-    assert CIPHERTEXT_WRITE_FORMAT == "legacy"
+def test_phase_two_writes_v2_and_converts_current_key_legacy(fixture_key):
+    assert CIPHERTEXT_WRITE_FORMAT == "v2"
     blob = encrypt("hello, appliance")
-    assert len(blob.split(":")) == 3
+    assert blob.split(":")[:2] == ["v2", FIXTURE_KEY_ID]
     assert decrypt(blob) == "hello, appliance"
-    assert _pre_keyring_decrypt(blob) == "hello, appliance"
-    assert _pre_keyring_decrypt(NODE_LEGACY_BLOB) == NODE_PLAINTEXT
-    # Values the current key opens are left alone in Phase 1.
     assert not needs_reencryption(blob)
-    assert not needs_reencryption(NODE_LEGACY_BLOB)
+    # Legacy stays readable, and the re-encrypt job now converts it.
+    assert decrypt(NODE_LEGACY_BLOB) == NODE_PLAINTEXT
+    assert needs_reencryption(NODE_LEGACY_BLOB)
+    assert _pre_keyring_decrypt(encrypt_as("legacy", "x")) == "x"
 
 
 def test_v2_writer_for_phase_two(fixture_key):

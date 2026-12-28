@@ -12,12 +12,14 @@ Design contracts:
   - Credentials from environment / instance profile / STS — never hardcoded
 
 Required IAM permissions for CNA-Publish role:
-  s3:PutObject         — upload deliverables
+  s3:PutObject         — upload deliverables, and create the write-once DD-019
+                         first-delivery marker (conditional If-None-Match: *)
   s3:PutBucketCors     — CORS configuration; NOT needed when the caller passes
                          configure_cors_on_upload=False. The appliance API does,
                          because its task role deliberately holds no such grant
                          and a shared bucket's CORS is not one publish's to write
-  s3:GetObject         — pre-signed URL generation
+  s3:GetObject         — pre-signed URL generation; reading the first-delivery
+                         marker and checking for an earlier portal page
   s3:DeleteObject      — retention cleanup (called by RetentionEngine)
   s3:ListBucket        — status checks
 """
@@ -38,6 +40,9 @@ from cna.delivery_portal.access_manager import (
 from cna.delivery_portal.portal_generator import CONTENT_TYPES
 
 logger = logging.getLogger("cna.portal.s3")
+
+#: Attempts at a conditional create that S3 answers with 409 ConditionalRequestConflict.
+_CONDITIONAL_WRITE_ATTEMPTS = 3
 
 _MAX_PRESIGNED_TTL_SECONDS = 7 * 24 * 3600  # 7 days hard cap
 _DEFAULT_PRESIGNED_TTL_SECONDS = 7 * 24 * 3600
@@ -235,12 +240,79 @@ class S3Deployer:
                 return url
         raise SigningWindowError("could not sign a pre-signed URL to the exact deadline")
 
-    def delete_prefix(self, prefix: str) -> int:
-        """Delete all objects under prefix. Used by RetentionEngine. Returns count deleted."""
+    # ── Write-once objects (DD-019 first-delivery anchor, board CORE #350) ──
+
+    def _named_key(self, name: str) -> str:
+        return f"{self._prefix}/{name}" if self._prefix else name
+
+    @staticmethod
+    def _error_code(err: Exception) -> str:
+        return str(getattr(err, "response", {}).get("Error", {}).get("Code", ""))
+
+    def read_object(self, name: str) -> bytes | None:
+        """The object's bytes, or None when it does not exist."""
+        from botocore.exceptions import ClientError
+
+        try:
+            response = self._client.get_object(Bucket=self._bucket, Key=self._named_key(name))
+        except ClientError as err:
+            if self._error_code(err) in {"NoSuchKey", "404", "NotFound"}:
+                return None
+            raise
+        return response["Body"].read()
+
+    def object_exists(self, name: str) -> bool:
+        from botocore.exceptions import ClientError
+
+        try:
+            self._client.head_object(Bucket=self._bucket, Key=self._named_key(name))
+        except ClientError as err:
+            if self._error_code(err) in {"NoSuchKey", "404", "NotFound"}:
+                return False
+            raise
+        return True
+
+    def create_object_if_absent(self, name: str, body: bytes) -> bool:
+        """Create the object only if absent (``If-None-Match: *``). False if it exists."""
+        from botocore.exceptions import ClientError
+
+        conflict: ClientError | None = None
+        for _ in range(_CONDITIONAL_WRITE_ATTEMPTS):
+            try:
+                self._client.put_object(
+                    Bucket=self._bucket,
+                    Key=self._named_key(name),
+                    Body=body,
+                    ContentType="application/json",
+                    IfNoneMatch="*",
+                )
+            except ClientError as err:
+                code = self._error_code(err)
+                if code in {"PreconditionFailed", "412"}:
+                    return False
+                # 409: a concurrent conditional write was in flight; S3 asks for a retry.
+                if code != "ConditionalRequestConflict":
+                    raise
+                conflict = err
+                continue
+            return True
+        assert conflict is not None
+        raise conflict
+
+    def delete_prefix(self, prefix: str, keep: frozenset[str] = frozenset()) -> int:
+        """Delete all objects under prefix except names in ``keep``. Returns count deleted.
+
+        RetentionEngine keeps the DD-019 first-delivery marker, so an expired
+        engagement cannot be republished into a fresh window (board CORE #350).
+        """
         paginator = self._client.get_paginator("list_objects_v2")
         deleted = 0
         for page in paginator.paginate(Bucket=self._bucket, Prefix=prefix):
-            objects = [{"Key": obj["Key"]} for obj in page.get("Contents", [])]
+            objects = [
+                {"Key": obj["Key"]}
+                for obj in page.get("Contents", [])
+                if obj["Key"].rsplit("/", 1)[-1] not in keep
+            ]
             if objects:
                 self._client.delete_objects(
                     Bucket=self._bucket,

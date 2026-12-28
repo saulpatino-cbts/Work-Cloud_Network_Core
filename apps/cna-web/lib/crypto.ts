@@ -7,10 +7,12 @@ import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "crypto"
  *
  * KEYRING (CORE #165, DATA-006)
  * -----------------------------
- * `CREDENTIAL_ENCRYPTION_KEY` is the CURRENT key: every new value is encrypted
- * with it. `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` (optional, comma-separated,
- * empty or unset = none) holds decrypt-only keys (retired, or staged before a switch) only ever used to
- * DECRYPT. Every key is base64 decoding to exactly 32 bytes; a malformed,
+ * Cloud credentials use `CREDENTIAL_ENCRYPTION_KEY` and
+ * `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS`. AI provider credentials use only
+ * `CNA_BYO_KEY_ENCRYPTION_KEY` and `CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS`.
+ * Each current key encrypts new values in its domain. Previous keys (optional,
+ * comma-separated; empty or unset = none) only decrypt. Every key is base64
+ * decoding to exactly 32 bytes; a malformed,
  * empty or duplicate entry fails closed. Error messages name the variable and
  * the entry position, never a key.
  *
@@ -35,13 +37,15 @@ import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "crypto"
  * incident rollback to an older digest could not read any credential saved
  * since the upgrade, turning the rollback into an outage. So:
  *
- *   Phase 1 (this release): CIPHERTEXT_WRITE_FORMAT = "legacy". encrypt()
- *     writes `iv:tag:ct` under the current key, readable by every older image.
+ *   Phase 1 (#306): CIPHERTEXT_WRITE_FORMAT = "legacy". encrypt()
+ *     writes `iv:tag:ct` under the current key. This preserves cloud format
+ *     compatibility; pre-#346 readers still cannot read BYO-key ciphertext.
  *     The re-encrypt job moves values from a previous key to the current key
  *     and leaves values the current key already opens untouched.
- *   Phase 2 (core issue #304; a later release, once the oldest
- *     rollback-reachable digest reads v2): flip the constant to "v2". encrypt() then writes v2, and the job
- *     also converts current-key legacy values.
+ *   Phase 2 (this release, core issue #304): CIPHERTEXT_WRITE_FORMAT = "v2".
+ *     Both appliances' 210/220 rollback floor refuses any digest older than
+ *     the #306 reader (9aab3d5), so every rollback target reads v2. encrypt()
+ *     writes v2, and the job also converts current-key legacy values.
  *
  * The constant is code, not configuration, on purpose: which format is safe to
  * write depends on which images can be rolled back to, which is a release
@@ -60,9 +64,9 @@ const BASE64_PATTERN =
 export type CiphertextWriteFormat = "legacy" | "v2";
 /**
  * Format encrypt() writes. See TWO-PHASE ROLLOUT above before changing it.
- * Phase 2 (switch to "v2") is tracked as core issue #304.
+ * Phase 2 (core issue #304): v2.
  */
-export const CIPHERTEXT_WRITE_FORMAT: CiphertextWriteFormat = "legacy";
+export const CIPHERTEXT_WRITE_FORMAT: CiphertextWriteFormat = "v2";
 
 export const CIPHERTEXT_VERSION = "v2";
 /** HKDF `info` label for the key id; changing it orphans every v2 value. */
@@ -101,18 +105,23 @@ function parseKey(b64: string, name: string): Buffer {
   return key;
 }
 
-function loadKeyring(): Keyring {
-  const currentB64 = process.env.CREDENTIAL_ENCRYPTION_KEY?.trim();
-  if (!currentB64) throw new Error("CREDENTIAL_ENCRYPTION_KEY is not set");
-  const currentKey = parseKey(currentB64, "CREDENTIAL_ENCRYPTION_KEY");
+function parseKeyring(
+  currentRaw: string | undefined,
+  previousRaw: string | undefined,
+  currentName: string,
+  previousName: string,
+): Keyring {
+  const currentB64 = currentRaw?.trim();
+  if (!currentB64) throw new Error(`${currentName} is not set`);
+  const currentKey = parseKey(currentB64, currentName);
   const current = { id: keyId(currentKey), key: currentKey };
 
-  const previousRaw = process.env.CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS?.trim() ?? "";
+  const retired = previousRaw?.trim();
   const seen = new Set<string>([current.id]);
   const previous: KeyEntry[] = [];
-  if (previousRaw) {
-    previousRaw.split(PREVIOUS_KEYS_SEPARATOR).forEach((entry, index) => {
-      const name = `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS entry ${index + 1}`;
+  if (retired) {
+    retired.split(PREVIOUS_KEYS_SEPARATOR).forEach((entry, index) => {
+      const name = `${previousName} entry ${index + 1}`;
       const trimmed = entry.trim();
       if (!trimmed) throw new Error(`${name} is empty`);
       const key = parseKey(trimmed, name);
@@ -125,6 +134,24 @@ function loadKeyring(): Keyring {
     });
   }
   return { current, previous };
+}
+
+function loadKeyring(): Keyring {
+  return parseKeyring(
+    process.env.CREDENTIAL_ENCRYPTION_KEY,
+    process.env.CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS,
+    "CREDENTIAL_ENCRYPTION_KEY",
+    "CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS",
+  );
+}
+
+function loadByoKeyring(): Keyring {
+  return parseKeyring(
+    process.env.CNA_BYO_KEY_ENCRYPTION_KEY,
+    process.env.CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS,
+    "CNA_BYO_KEY_ENCRYPTION_KEY",
+    "CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS",
+  );
 }
 
 /**
@@ -184,7 +211,10 @@ function open(key: Buffer, parsed: ParsedCiphertext, aad: Buffer | null): string
  * encrypt(); this exists so the Phase 2 (v2) writer stays exercised by tests.
  */
 export function encryptAs(format: CiphertextWriteFormat, plaintext: string): string {
-  const { current } = loadKeyring();
+  return seal(format, plaintext, loadKeyring().current);
+}
+
+function seal(format: CiphertextWriteFormat, plaintext: string, current: KeyEntry): string {
   const iv = randomBytes(IV_BYTES);
   const cipher = createCipheriv(ALGO, current.key, iv);
   if (format === "v2") cipher.setAAD(headerFor(current.id));
@@ -195,7 +225,7 @@ export function encryptAs(format: CiphertextWriteFormat, plaintext: string): str
 
 /**
  * Encrypt a plaintext string with AES-256-GCM under the current key, in
- * CIPHERTEXT_WRITE_FORMAT (Phase 1: legacy "ivB64:tagB64:ciphertextB64").
+ * CIPHERTEXT_WRITE_FORMAT (Phase 2: "v2:<kid>:ivB64:tagB64:ciphertextB64").
  */
 export function encrypt(plaintext: string): string {
   return encryptAs(CIPHERTEXT_WRITE_FORMAT, plaintext);
@@ -206,8 +236,10 @@ export function encrypt(plaintext: string): string {
  * authenticates it.
  */
 export function decrypt(ciphertext: string): string {
-  const parsed = parseCiphertext(ciphertext);
-  const keyring = loadKeyring();
+  return decryptWith(parseCiphertext(ciphertext), loadKeyring());
+}
+
+function decryptWith(parsed: ParsedCiphertext, keyring: Keyring): string {
   const all = [keyring.current, ...keyring.previous];
   if (parsed.kid !== null) {
     const entry = all.find((candidate) => candidate.id === parsed.kid);
@@ -234,8 +266,14 @@ export function decrypt(ciphertext: string): string {
  * Throws on a malformed value or keyring.
  */
 export function needsReencryptionFor(format: CiphertextWriteFormat, ciphertext: string): boolean {
-  const parsed = parseCiphertext(ciphertext);
-  const { current } = loadKeyring();
+  return needsReencryptionWith(format, parseCiphertext(ciphertext), loadKeyring().current);
+}
+
+function needsReencryptionWith(
+  format: CiphertextWriteFormat,
+  parsed: ParsedCiphertext,
+  current: KeyEntry,
+): boolean {
   if (parsed.kid !== null) return parsed.kid !== current.id;
   if (open(current.key, parsed, null) === null) return true;
   return format === "v2";
@@ -244,4 +282,47 @@ export function needsReencryptionFor(format: CiphertextWriteFormat, ciphertext: 
 /** needsReencryptionFor() for the format this release writes. */
 export function needsReencryption(ciphertext: string): boolean {
   return needsReencryptionFor(CIPHERTEXT_WRITE_FORMAT, ciphertext);
+}
+
+/** BYO runtime and normal rotation never consult the cloud keyring. */
+export const byoCipher = {
+  currentKeyId: () => loadByoKeyring().current.id,
+  decrypt: (ciphertext: string) => decryptWith(parseCiphertext(ciphertext), loadByoKeyring()),
+  encrypt: (plaintext: string) => seal(CIPHERTEXT_WRITE_FORMAT, plaintext, loadByoKeyring().current),
+  needsReencryption: (ciphertext: string) =>
+    needsReencryptionWith(CIPHERTEXT_WRITE_FORMAT, parseCiphertext(ciphertext), loadByoKeyring().current),
+};
+
+function loadDisjointKeyrings() {
+  const destination = loadByoKeyring();
+  const source = loadKeyring();
+  const sourceIds = new Set([source.current, ...source.previous].map((entry) => entry.id));
+  if ([destination.current, ...destination.previous].some((entry) => sourceIds.has(entry.id))) {
+    throw new Error("Cloud and BYO keyrings must not overlap");
+  }
+  return { destination, source };
+}
+
+/** Trusted web-side preflight: validate both rings without encrypting or opening anything. */
+export function validateSeparateKeyrings(): void {
+  loadDisjointKeyrings();
+}
+
+/** Only the explicitly selected BYO cutover command calls this. */
+export function createByoMigrationCipher() {
+  const { destination, source } = loadDisjointKeyrings();
+  return {
+    currentKeyId: () => destination.current.id,
+    decrypt(ciphertext: string) {
+      const parsed = parseCiphertext(ciphertext);
+      try {
+        return decryptWith(parsed, destination);
+      } catch {
+        return decryptWith(parsed, source);
+      }
+    },
+    encrypt: (plaintext: string) => seal(CIPHERTEXT_WRITE_FORMAT, plaintext, destination.current),
+    needsReencryption: (ciphertext: string) =>
+      needsReencryptionWith(CIPHERTEXT_WRITE_FORMAT, parseCiphertext(ciphertext), destination.current),
+  };
 }

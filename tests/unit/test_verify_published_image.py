@@ -308,7 +308,8 @@ class TestEntryPoint:
         [
             [],
             [REF],
-            [REF, ROLE, ROLE],
+            [REF, ROLE, "abc1234"],
+            [REF, ROLE, "f" * 40, "extra"],
             ["docker.io/acme-org/cna:latest", ROLE],
             [REF, "clie"],
             [REF, ""],

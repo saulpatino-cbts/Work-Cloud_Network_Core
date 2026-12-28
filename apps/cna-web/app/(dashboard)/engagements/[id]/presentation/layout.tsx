@@ -16,17 +16,30 @@ export default async function PresentationLayout({ children, params }: LayoutPro
 
   const base = `/engagements/${id}/presentation`;
 
-  // The presentation site stays gated until the assessment has finished
-  // generating — a RUNNING or FAILED row is not a usable assessment.
+  // The presentation site stays gated until an assessment has finished
+  // generating — a RUNNING or FAILED row is not a usable assessment. CORE #310:
+  // the published, completed assessment wins, so a replacement that is still
+  // generating, or failed, leaves the site on the one the client already has.
   let existing: { id: string; status: string } | null = null;
   try {
     // CORE #164: reap an interrupted generation so the gate does not spin forever.
     await reapStaleDeliverables({ engagementId: id, type: "INTERACTIVE_ASSESSMENT" }).catch(() => 0);
-    existing = await prisma.deliverable.findFirst({
-      where: { engagementId: id, type: "INTERACTIVE_ASSESSMENT" },
-      orderBy: { createdAt: "desc" },
-      select: { id: true, status: true },
-    });
+    existing =
+      (await prisma.deliverable.findFirst({
+        where: {
+          engagementId: id,
+          type: "INTERACTIVE_ASSESSMENT",
+          status: "COMPLETED",
+          publishedAt: { not: null },
+        },
+        orderBy: { createdAt: "desc" },
+        select: { id: true, status: true },
+      })) ??
+      (await prisma.deliverable.findFirst({
+        where: { engagementId: id, type: "INTERACTIVE_ASSESSMENT" },
+        orderBy: { createdAt: "desc" },
+        select: { id: true, status: true },
+      }));
   } catch { /* migration pending */ }
 
   if (existing?.status !== "COMPLETED") {
@@ -46,7 +59,11 @@ export default async function PresentationLayout({ children, params }: LayoutPro
             : "Create an interactive assessment to enable this presentation site."}
         </p>
         <div className="mt-6">
-          <CreateInteractiveAssessmentButton engagementId={id} existing={existing} />
+          <CreateInteractiveAssessmentButton
+            engagementId={id}
+            existing={existing}
+            label="Create Interactive Assessment"
+          />
         </div>
       </div>
     );

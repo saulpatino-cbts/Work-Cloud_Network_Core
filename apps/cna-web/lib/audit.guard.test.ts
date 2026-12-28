@@ -11,8 +11,9 @@ vi.mock("@/lib/prisma", () => ({ prisma: {} }));
  * `audit.test.ts` proves `lib/audit.ts` holds its contract. This file proves
  * nothing goes around it:
  *
- *   1. No shipped file but `lib/audit.ts` may touch `prisma.auditEvent`. The
- *      trail is append-only by convention, and a stray `deleteMany` or
+ *   1. Only the web audit module and the transactional break-glass migrator
+ *      may access the audit event model. The trail is append-only by
+ *      convention, and a stray `deleteMany` or
  *      `update` elsewhere is exactly how that convention would quietly end.
  *   2. No `recordAuditEvent(` call may mention an identifier that holds a
  *      plaintext secret in this codebase. A secret value cannot reach the
@@ -45,8 +46,8 @@ const SKIPPED_DIRECTORIES = new Set([
 const SOURCE_SUFFIXES = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
 const TEST_FILE = /\.(test|spec)\.[tj]sx?$/;
 
-/** The one module allowed to reach the table. */
 const AUDIT_MODULE = join("lib", "audit.ts");
+const MIGRATOR_AUDIT_MODULE = join("prisma", "seed-local-admin.js");
 
 /**
  * Every call form that puts a row in the table.
@@ -146,17 +147,25 @@ describe("audit trail guard", () => {
     expect(FILES.some((f) => f.key === AUDIT_MODULE)).toBe(true);
   });
 
-  it("lets nothing but lib/audit.ts touch prisma.auditEvent", () => {
+  it("restricts audit event model access to the web audit module and migrator", () => {
     const offenders = FILES.filter(
-      (f) => f.key !== AUDIT_MODULE && /\bprisma\s*\.\s*auditEvent\b/.test(f.source),
+      (f) => f.key !== AUDIT_MODULE && f.key !== MIGRATOR_AUDIT_MODULE &&
+        /\.\s*auditEvent\b/.test(stripLiterals(f.source)),
     ).map((f) => f.relative);
     expect(offenders).toEqual([]);
+  });
+
+  it("allows only append access in the break-glass migrator", () => {
+    const migrator = FILES.find((f) => f.key === MIGRATOR_AUDIT_MODULE);
+    expect(migrator).toBeDefined();
+    const accesses = [...stripLiterals(migrator!.source).matchAll(/\.\s*auditEvent\b(?:\s*\.\s*(\w+))?/g)];
+    expect(accesses.map((match) => match[1])).toEqual(["create"]);
   });
 
   it("passes no secret-bearing identifier into any audit call", () => {
     const offenders: string[] = [];
     for (const file of FILES) {
-      for (const call of AUDIT_CALLS) {
+      for (const call of [...AUDIT_CALLS, "recordLocalAdminAudit("]) {
         for (const args of argumentsOf(stripLiterals(file.source), call)) {
           for (const identifier of SECRET_IDENTIFIERS) {
             if (new RegExp(`\\b${identifier}\\b`).test(args)) {

@@ -221,16 +221,16 @@ wheels = [
 
 [[package]]
 name = "azure-mgmt-network"
-version = "33.2.0"
+version = "34.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "azure-mgmt-core" },
     { name = "isodate" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/f9/f0/45a38cff20cfed2028133b7f27d7ccadae4abe6f6597f3da9b0b18ad3695/azure_mgmt_network-33.2.0.tar.gz", hash = "sha256:f0d55d02685217eb4f019bc2c5954311bb21db6f39fe49acf07fd64931c61384", size = 1128344, upload-time = "2026-11-26T06:20:17.886Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/37/8b/0983e8fdc0a2f86689c81aedcbbd2da266c3b096afce0e750c391057d58f/azure_mgmt_network-34.0.0.tar.gz", hash = "sha256:e2e2f252ddf68e5b8537232881da2a10fcd88ab7b918454b9a1948b0b7893d2c", size = 1150845, upload-time = "2026-12-24T07:25:09.562Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/26/b4/43627b9bbdc6032317ede0bbee8f361538ec1314fcd7f648ee5c37420697/azure_mgmt_network-33.2.0-py3-none-any.whl", hash = "sha256:69aa151e4853b7219d670e67f740f0ea67dab8226e874a0b9c91f96df169408b", size = 930388, upload-time = "2026-11-26T06:20:19.763Z" },
+    { url = "https://files.pythonhosted.org/packages/ff/bc/0594c655c904820dac8c44c155e18048519f0e9c3212f58a4d75dce996af/azure_mgmt_network-34.0.0-py3-none-any.whl", hash = "sha256:7df69db39e72be1f29ec4fd5ac3e781e52d7969fcd9b6ee1ca8fd0cc9e484512", size = 951215, upload-time = "2026-12-24T07:25:11.482Z" },
 ]
 
 [[package]]
@@ -842,7 +842,7 @@ requires-dist = [
     { name = "azure-mgmt-managementgroups", marker = "extra == 'enrichment'", specifier = ">=2.0.0,<3" },
     { name = "azure-mgmt-monitor", marker = "extra == 'api'", specifier = ">=7.0.0,<8" },
     { name = "azure-mgmt-monitor", marker = "extra == 'enrichment'", specifier = ">=7.0.0,<8" },
-    { name = "azure-mgmt-network", specifier = ">=33.2.0" },
+    { name = "azure-mgmt-network", specifier = ">=34.0.0" },
     { name = "azure-mgmt-privatedns", marker = "extra == 'enrichment'", specifier = ">=2.0.0,<3" },
     { name = "azure-mgmt-resource", specifier = ">=26.0.0" },
     { name = "azure-mgmt-security", marker = "extra == 'enrichment'", specifier = ">=7.0.0,<8" },

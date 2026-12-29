@@ -1,7 +1,9 @@
 # Release workflow
 # Triggered when a version tag v*.*.* is pushed.
-# Builds the Docker image, pushes to Docker Hub, creates a GitHub Release
-# with auto-generated changelog from PRs merged since last tag.
+# Gives the image 200-build-images already built, signed and attested for the tagged
+# commit its version tag on Docker Hub, then creates a GitHub Release with an
+# auto-generated changelog from PRs merged since last tag. It builds nothing: tag a
+# commit whose 200 run on main has finished.
 #
 # Required repository variables (no stored credential; the Docker Hub login is keyless OIDC):
 #   DOCKERHUB_NAMESPACE / DOCKERHUB_OIDC_CONNECTIONID — Docker Hub image push
@@ -10,7 +12,7 @@
 #   Actions > General > Workflow permissions: Read and write
 name: "310 · Release CLI Tool"
 
-# Runs on GitHub-hosted runners (ubuntu-latest): the release builds and pushes
+# Runs on GitHub-hosted runners (ubuntu-latest): the release tags the image
 # through a keyless Docker Hub OIDC login and creates the GitHub Release with GITHUB_TOKEN;
 # no private network or cloud credentials are involved. The self-hosted runner
 # the original repository used is retired.
@@ -22,7 +24,7 @@ on:
 
 permissions:
   contents: write    # create GitHub Release
-  id-token: write    # keyless Docker Hub OIDC login (and future Cosign signing)
+  id-token: write    # keyless Docker Hub OIDC login
 
 # One release run per tag — don't let a re-pushed tag race a still-running
 # release; serialize rather than cancel so a partial GitHub Release isn't left.
@@ -56,10 +58,10 @@ jobs:
         run: python3 scripts/ci/check_release_version.py --require-ancestor-of refs/remotes/origin/main
 
   release:
-    name: Build, Push, Release
+    name: Tag Image, Release
     needs: preflight
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
     env:
       REGISTRY: docker.io
       DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE }}
@@ -87,45 +89,37 @@ jobs:
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
         env:
           DOCKERHUB_OIDC_CONNECTIONID: ${{ vars.DOCKERHUB_OIDC_CONNECTIONID }}
-          # Default is 300 s, shorter than a multi-platform build: the push at the end
-          # would fail with "401 incorrect username or password".
-          DOCKERHUB_OIDC_EXPIREIN: "3600"
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ vars.DOCKERHUB_NAMESPACE }}
-          # Buildx-only credential: the only registry write is the Buildx push below and
-          # no later step needs Docker CLI credentials. It keeps the OIDC token off the
-          # public base/helper-image pulls (same reason as 200-build-images).
-          scope: ${{ vars.DOCKERHUB_NAMESPACE }}/${{ env.IMAGE_REPOSITORY }}@push
+          # No Buildx scope, as in 200's tag-images job: `imagetools` reads and tags
+          # through the Docker CLI credential.
 
-      # Docker Buildx for multi-platform + cache
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
 
-      # Build & push image: latest + version tag
-      - name: Build and push
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
-        with:
-          context: .
-          push: true
-          platforms: linux/amd64,linux/arm64
-          tags: |
-            ${{ env.REGISTRY }}/${{ env.DOCKERHUB_NAMESPACE }}/${{ env.IMAGE_REPOSITORY }}:latest
-            ${{ env.REGISTRY }}/${{ env.DOCKERHUB_NAMESPACE }}/${{ env.IMAGE_REPOSITORY }}:${{ steps.version.outputs.VERSION }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          build-args: |
-            CNA_VERSION=${{ steps.version.outputs.VERSION }}
+      # The released image is the signed one, byte for byte. Building here again would
+      # publish an unsigned digest that the appliances refuse.
+      - name: Tag the signed image with the release version
+        id: promote
+        env:
+          VERSION: ${{ steps.version.outputs.VERSION }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: >-
+          scripts/ci/promote_release_image.sh
+          "${REGISTRY}/${DOCKERHUB_NAMESPACE}/${IMAGE_REPOSITORY}" "$RELEASE_SHA" "$VERSION"
 
       # GitHub Release with auto-generated changelog
       - name: Create GitHub Release
         uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5  # v3.0.6
         with:
+          name: CNA Platform ${{ github.ref_name }}
           generate_release_notes: true
           body: |
             ## CNA Platform ${{ github.ref_name }}
 
             Docker image: `${{ env.REGISTRY }}/${{ env.DOCKERHUB_NAMESPACE }}/${{ env.IMAGE_REPOSITORY }}:${{ steps.version.outputs.VERSION }}`
+            Digest: `${{ steps.promote.outputs.digest }}`
 
             ```bash
             docker pull ${{ env.REGISTRY }}/${{ env.DOCKERHUB_NAMESPACE }}/${{ env.IMAGE_REPOSITORY }}:${{ steps.version.outputs.VERSION }}

@@ -9,7 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.0.0] - 2026-12-28
+## [1.0.0] - 2026-12-29
+
+### Fixed
+
+- **The release publishes the signed image instead of building a second one (`310-release-version`).**
+  The first `v1.0.0` run failed: it also built `linux/arm64`, and the draw.io package in the
+  image exists for amd64 only. Had it passed, it would have put an unsigned digest on `latest`,
+  because only `200-build-images` signs. `310` now gives the digest `200` built, signed and
+  attested for the tagged commit its version tag (`scripts/ci/promote_release_image.sh`) and
+  leaves `latest` alone. It refuses a commit `200` has not published and an image whose revision
+  label names another commit. Tag a release only after `200` is green on that commit.
 
 ### Added
 

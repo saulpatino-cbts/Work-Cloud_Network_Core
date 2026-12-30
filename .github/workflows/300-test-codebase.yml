@@ -835,11 +835,11 @@ jobs:
           pillow_versions=$(sed -nE 's/^pillow==([^[:space:];]+).*/\1/p' /tmp/locked.txt | sort -u)
           if [[ "$pillow_versions" == 13.0.0 ]]; then
             today_utc=$(date -u +%Y%m%d)
-            if (( today_utc >= 20270105 )); then
-              echo "::error::Pillow CVE-2026-137940 exception expired on 2027-01-05 UTC; resolve CORE #328."
+            if (( today_utc >= 20270204 )); then
+              echo "::error::Pillow CVE-2026-137940 exception expired on 2027-02-04 UTC; resolve CORE #328."
               exit 1
             fi
-            echo "::warning::Ignoring only CVE-2026-137940 for Pillow 13.0.0 until 2027-01-05 UTC (CORE #328)."
+            echo "::warning::Ignoring only CVE-2026-137940 for Pillow 13.0.0 until 2027-02-04 UTC (CORE #328)."
             audit_args+=(--ignore-vuln CVE-2026-137940)
           fi
           pip-audit --strict --require-hashes -r /tmp/locked.txt "${audit_args[@]}"

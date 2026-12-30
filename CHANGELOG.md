@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The Pillow audit exception now expires on 2027-02-04 UTC, 30 days later than before**
+  (CORE #328). Pillow 13.0.0 is still the newest release and still affected by CVE-2026-137940,
+  with no fixed version published. The exception stays limited to that advisory and that version,
+  and it still fails the audit from the cutoff on. Remove it when a fixed Pillow is locked.
+
 ## [1.0.0] - 2026-12-29
 
 ### Fixed

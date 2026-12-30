@@ -175,3 +175,23 @@ def test_the_release_workflow_promotes_and_never_builds() -> None:
     # The GitHub Release is created only after the tag has been verified.
     assert names.index("docker/login-action") < names.index("promote")
     assert names.index("promote") < names.index("softprops/action-gh-release")
+
+
+def test_no_job_logs_in_globally_before_setting_up_buildx() -> None:
+    """The first tag-triggered run of the promotion failed here.
+
+    `setup-buildx-action` pulls the public `moby/buildkit` image with the global Docker
+    credential, and the keyless token may read only our own repository.
+    """
+    checked = 0
+    for path in sorted(RELEASE_FILE.parent.glob("*.yml")):
+        for job in yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"].values():
+            logged_in = False
+            for step in job.get("steps", []):
+                action = step.get("uses", "").split("@")[0]
+                if action == "docker/login-action" and "scope" not in step.get("with", {}):
+                    logged_in = True
+                elif action == "docker/setup-buildx-action":
+                    checked += 1
+                    assert not logged_in, f"{path.name}: log in after setting up Buildx"
+    assert checked

@@ -84,6 +84,12 @@ jobs:
             exit 1
           fi
 
+      # Before the login, as in 200's tag-images job: this step pulls the public
+      # moby/buildkit image, and the keyless token is scoped to our repository. Once it is
+      # the global credential, that pull fails with "access token has insufficient scopes".
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+
       # Log in to Docker Hub
       - name: Log in to Docker Hub
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
@@ -94,9 +100,6 @@ jobs:
           username: ${{ vars.DOCKERHUB_NAMESPACE }}
           # No Buildx scope, as in 200's tag-images job: `imagetools` reads and tags
           # through the Docker CLI credential.
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
 
       # The released image is the signed one, byte for byte. Building here again would
       # publish an unsigned digest that the appliances refuse.

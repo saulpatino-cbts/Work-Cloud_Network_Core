@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   attested for the tagged commit its version tag (`scripts/ci/promote_release_image.sh`) and
   leaves `latest` alone. It refuses a commit `200` has not published and an image whose revision
   label names another commit. Tag a release only after `200` is green on that commit.
+- **`310` sets up Buildx before it logs in to Docker Hub.** Setting up Buildx pulls the public
+  `moby/buildkit` image. The keyless token covers this repository only, so with the login first
+  that pull was refused and the release stopped before it tagged anything.
 
 ### Added
 

@@ -1,7 +1,7 @@
 """Behaviour tests for the time-boxed Pillow exception in 300's pip-audit job (CORE #328).
 
 The step ignores CVE-2026-137940 only while the locked export resolves to
-exactly one Pillow version, 13.0.0, and only before 2027-01-05 UTC. pip-audit
+exactly one Pillow version, 13.0.0, and only before 2027-02-04 UTC. pip-audit
 ignores an ID globally, so any widening of that condition would silently hide
 the advisory for another Pillow version. These tests run the step's own shell
 body with `uv`, `date` and `pip-audit` replaced by shell functions.
@@ -99,7 +99,7 @@ def test_no_suppression_unless_13_0_0_is_the_only_version(
     assert calls == [strict_call(tmp_path)]
 
 
-@pytest.mark.parametrize("today", ["20270105", "20270106", "20280101"])
+@pytest.mark.parametrize("today", ["20270204", "20270205", "20280101"])
 @needs_bash
 def test_exception_fails_closed_from_the_utc_expiry(
     audit_step: str, tmp_path: Path, today: str
@@ -112,7 +112,7 @@ def test_exception_fails_closed_from_the_utc_expiry(
 
 @needs_bash
 def test_last_day_before_expiry_still_applies(audit_step: str, tmp_path: Path) -> None:
-    result, calls = run_step(audit_step, tmp_path, [PIN], today="20270104")
+    result, calls = run_step(audit_step, tmp_path, [PIN], today="20270203")
     assert result.returncode == 0, result.stderr
     assert calls == [suppressed_call(tmp_path)]
 
